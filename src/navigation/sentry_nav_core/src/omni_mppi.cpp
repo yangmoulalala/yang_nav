@@ -1,0 +1,452 @@
+#include "sentry_nav_core/omni_mppi.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+
+namespace sentry_nav_core {
+
+namespace {
+
+// Closed-form cubic & quartic real-root solvers adapted from tdt-nav-kit KinodynamicAstar
+// for Pontryagin minimum-(accel^2 + time) BVP optimal duration T*.
+std::vector<double> solveCubicReal(double a, double b, double c, double d) {
+  std::vector<double> roots;
+  if (std::abs(a) < 1e-12) return roots;
+  const double a2 = b / a, a1 = c / a, a0 = d / a;
+  const double Q = (3.0 * a1 - a2 * a2) / 9.0;
+  const double R = (9.0 * a1 * a2 - 27.0 * a0 - 2.0 * a2 * a2 * a2) / 54.0;
+  const double D = Q * Q * Q + R * R;
+  if (D > 0.0) {
+    const double sq = std::sqrt(D);
+    roots.push_back(-a2 / 3.0 + std::cbrt(R + sq) + std::cbrt(R - sq));
+  } else if (D == 0.0) {
+    const double S = std::cbrt(R);
+    roots.push_back(-a2 / 3.0 + 2.0 * S);
+    roots.push_back(-a2 / 3.0 - S);
+  } else {
+    const double mq = std::max(1e-15, -Q);
+    const double arg = std::clamp(R / std::sqrt(mq * mq * mq), -1.0, 1.0);
+    const double th = std::acos(arg);
+    const double k = 2.0 * std::sqrt(mq);
+    roots.push_back(k * std::cos(th / 3.0) - a2 / 3.0);
+    roots.push_back(k * std::cos((th + 2.0 * M_PI) / 3.0) - a2 / 3.0);
+    roots.push_back(k * std::cos((th + 4.0 * M_PI) / 3.0) - a2 / 3.0);
+  }
+  return roots;
+}
+
+std::vector<double> solveQuarticReal(double a, double b, double c, double d, double e) {
+  std::vector<double> roots;
+  if (std::abs(a) < 1e-12) return roots;
+  const double a3 = b / a, a2 = c / a, a1 = d / a, a0 = e / a;
+  const auto ys = solveCubicReal(1.0, -a2, a1 * a3 - 4.0 * a0,
+                                 4.0 * a2 * a0 - a1 * a1 - a3 * a3 * a0);
+  if (ys.empty()) return roots;
+  const double y1 = ys.front();
+  const double r = 0.25 * a3 * a3 - a2 + y1;
+  if (r < 0.0) return roots;
+  const double R = std::sqrt(r);
+  double D2 = 0.0, E2 = 0.0;
+  if (R > 1e-12) {
+    const double term = 0.25 * (4.0 * a3 * a2 - 8.0 * a1 - a3 * a3 * a3) / R;
+    D2 = 0.75 * a3 * a3 - R * R - 2.0 * a2 + term;
+    E2 = 0.75 * a3 * a3 - R * R - 2.0 * a2 - term;
+  } else {
+    const double disc = y1 * y1 - 4.0 * a0;
+    if (disc < 0.0) return roots;
+    const double sdisc = 2.0 * std::sqrt(disc);
+    D2 = 0.75 * a3 * a3 - 2.0 * a2 + sdisc;
+    E2 = 0.75 * a3 * a3 - 2.0 * a2 - sdisc;
+  }
+  if (D2 >= 0.0) {
+    const double D = std::sqrt(D2);
+    roots.push_back(-0.25 * a3 + 0.5 * R + 0.5 * D);
+    roots.push_back(-0.25 * a3 + 0.5 * R - 0.5 * D);
+  }
+  if (E2 >= 0.0) {
+    const double E = std::sqrt(E2);
+    roots.push_back(-0.25 * a3 - 0.5 * R + 0.5 * E);
+    roots.push_back(-0.25 * a3 - 0.5 * R - 0.5 * E);
+  }
+  return roots;
+}
+
+double optimalCubicShotTime(const Eigen::Vector2d& p0, const Eigen::Vector2d& v0,
+                            const Eigen::Vector2d& p1, const Eigen::Vector2d& v1,
+                            double vmax, double time_weight = 2.0) {
+  const Eigen::Vector2d dp = p1 - p0;
+  const double c1 = -36.0 * dp.dot(dp);
+  const double c2 = 24.0 * (v0 + v1).dot(dp);
+  const double c3 = -4.0 * (v0.dot(v0) + v0.dot(v1) + v1.dot(v1));
+  auto candidates = solveQuarticReal(time_weight, 0.0, c3, c2, c1);
+  const double lower = std::max(0.15, dp.norm() / std::max(0.25, vmax * 0.9));
+  candidates.push_back(lower);
+  double best_t = lower;
+  double best_cost = std::numeric_limits<double>::infinity();
+  for (double t : candidates) {
+    if (!std::isfinite(t) || t < lower || t > 6.0) continue;
+    const double cost = -c1 / (3.0 * t * t * t) - c2 / (2.0 * t * t) - c3 / t + time_weight * t;
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_t = t;
+    }
+  }
+  return best_t;
+}
+
+}  // namespace
+
+OmniMppiController::OmniMppiController() : rng_(20270303u) {
+  warm_u_.assign(cfg_.horizon_steps, Eigen::Vector3f::Zero());
+}
+
+void OmniMppiController::configure(const MppiConfig& cfg) {
+  cfg_ = cfg;
+  warm_u_.assign(std::max(1, cfg_.horizon_steps), Eigen::Vector3f::Zero());
+}
+
+void OmniMppiController::resetWarmStart() {
+  std::fill(warm_u_.begin(), warm_u_.end(), Eigen::Vector3f::Zero());
+}
+
+MppiOutput OmniMppiController::solve(const MppiInput& in,
+                                     const std::vector<Eigen::Vector2f>& path,
+                                     const LocalCostmap& costmap) {
+  using clock = std::chrono::steady_clock;
+  const auto t0 = clock::now();
+
+  MppiOutput out;
+  if (path.empty()) return out;
+
+  const int H = std::max(1, cfg_.horizon_steps);
+  const float dt = cfg_.dt_s;
+  const bool opt_yaw = (in.mode != PassageMode::FREE_CRUISE);
+
+  float vmax = cfg_.max_vel_xy_mps;
+  if (in.mode == PassageMode::TUNNEL_DUCK) vmax = cfg_.tunnel_max_vel_mps;
+  else if (in.mode == PassageMode::SLOPE_ALIGN) vmax = cfg_.slope_max_vel_mps;
+
+  // Compute spin sweep angle for swept-square ESDF envelope
+  const float spin_sweep = (in.mode == PassageMode::FREE_CRUISE)
+                               ? 1.5707963f
+                               : std::min(1.5707963f, std::abs(in.spin_rate_radps) * cfg_.brake_window_s);
+
+  // Find closest path index & build lookahead goal for deterministic Pure-Pursuit seed
+  size_t closest_i = 0;
+  float best_d2 = 1e9f;
+  for (size_t i = 0; i < path.size(); ++i) {
+    const float d2 = (path[i] - in.pos_map).squaredNorm();
+    if (d2 < best_d2) { best_d2 = d2; closest_i = i; }
+  }
+
+  auto findLookahead = [&](const Eigen::Vector2f& p, size_t start_idx, float dist_m) -> Eigen::Vector2f {
+    float acc = 0.0f;
+    for (size_t i = start_idx; i + 1 < path.size(); ++i) {
+      acc += (path[i + 1] - path[i]).norm();
+      if (acc >= dist_m) return path[i + 1];
+    }
+    return path.back();
+  };
+
+  const Eigen::Vector2f goal_xy = path.back();
+  const float dist_to_goal = (goal_xy - in.pos_map).norm();
+
+  // Shift previous warm-start by 1 step
+  if (static_cast<int>(warm_u_.size()) != H) warm_u_.assign(H, Eigen::Vector3f::Zero());
+  for (int t = 0; t + 1 < H; ++t) warm_u_[t] = warm_u_[t + 1];
+  warm_u_[H - 1] = warm_u_[std::max(0, H - 2)];
+
+  // Build 1 deterministic Pure-Pursuit (+ symmetric yaw P-control) seed sequence
+  std::vector<Eigen::Vector3f> seed_u(H, Eigen::Vector3f::Zero());
+  {
+    Eigen::Vector2f sp = in.pos_map;
+    Eigen::Vector2f sv = in.vel_map;
+    float syaw = in.yaw_base_map;
+    for (int t = 0; t < H; ++t) {
+      const Eigen::Vector2f la = findLookahead(sp, closest_i, 0.55f);
+      Eigen::Vector2f to_la = la - sp;
+      const float d_la = to_la.norm();
+      const float d_goal = (goal_xy - sp).norm();
+      const float speed_cap = std::min(vmax, std::sqrt(2.0f * cfg_.max_acc_xy_mps2 * std::max(0.05f, d_goal)));
+      Eigen::Vector2f v_des = (d_la > 1e-3f) ? Eigen::Vector2f(to_la * (speed_cap / d_la))
+                                             : Eigen::Vector2f(0.f, 0.f);
+
+      // If currently inside obstacle, blend outward Signed ESDF escape gradient into seed!
+      const float cur_cl = costmap.sweptSquareClearance(sp.x(), sp.y(), syaw, spin_sweep);
+      if (cur_cl < 0.0f) {
+        const Eigen::Vector2f grad = costmap.signedGradient(sp.x(), sp.y());
+        if (grad.norm() > 0.05f) {
+          v_des = 0.4f * v_des + 0.6f * grad.normalized() * std::min(vmax, 0.55f);
+        }
+      }
+
+      // Apply world-frame acceleration limit
+      Eigen::Vector2f dv = v_des - sv;
+      const float max_dv = cfg_.max_acc_xy_mps2 * dt;
+      if (dv.norm() > max_dv) dv = dv.normalized() * max_dv;
+      sv += dv;
+      if (sv.norm() > vmax) sv = sv.normalized() * vmax;
+
+      float wr = 0.0f;
+      if (opt_yaw && in.use_axis_prior) {
+        const float err = symmetricYawError90(in.target_axis_rad, syaw);
+        wr = std::clamp(3.2f * err, -cfg_.max_wr_radps, cfg_.max_wr_radps);
+      }
+      seed_u[t] = Eigen::Vector3f(sv.x(), sv.y(), wr);
+      sp += sv * dt;
+      syaw += wr * dt;
+    }
+  }
+
+  // Optional 2nd deterministic seed: Analytical Cubic-Polynomial Optimal-Time Shot
+  // (adapted from tdt-nav-kit KinodynamicAstar::computeShotTraj for smooth cornering & terminal braking;
+  // skipped in TUNNEL_DUCK so narrow-chute ESDF self-centering under SLAM drift stays unconstrained!)
+  std::vector<Eigen::Vector3f> shot_seed_u;
+  const bool use_shot_seed =
+      cfg_.enable_cubic_shot_seed && (in.mode != PassageMode::TUNNEL_DUCK) && dist_to_goal > 0.05f;
+  if (use_shot_seed) {
+    shot_seed_u.assign(H, Eigen::Vector3f::Zero());
+    const float horizon_s = static_cast<float>(H) * dt;
+    const float look_dist = std::min(dist_to_goal, vmax * horizon_s * 0.85f);
+    const Eigen::Vector2f p1 = findLookahead(in.pos_map, closest_i, std::max(0.35f, look_dist));
+    Eigen::Vector2f v1 = Eigen::Vector2f::Zero();
+    const bool terminal_brake = (dist_to_goal <= vmax * horizon_s * 0.95f);
+    if (!terminal_brake) {
+      const Eigen::Vector2f p1_next = findLookahead(in.pos_map, closest_i, std::min(dist_to_goal, look_dist + 0.35f));
+      Eigen::Vector2f tang = p1_next - p1;
+      if (tang.norm() < 1e-3f) tang = p1 - in.pos_map;
+      if (tang.norm() > 1e-3f) v1 = tang.normalized() * (0.75f * vmax);
+    }
+
+    const double T = std::clamp(
+        optimalCubicShotTime(in.pos_map.cast<double>(), in.vel_map.cast<double>(),
+                             p1.cast<double>(), v1.cast<double>(), static_cast<double>(vmax)),
+        static_cast<double>(dt * 3.0f), static_cast<double>(horizon_s * 1.5f));
+    const Eigen::Vector2d dp = (p1 - in.pos_map).cast<double>();
+    const Eigen::Vector2d v0d = in.vel_map.cast<double>();
+    const Eigen::Vector2d dv = v1.cast<double>() - v0d;
+    const Eigen::Vector2d c1 = v0d;
+    const Eigen::Vector2d c2 = 3.0 * (dp - v0d * T) / (T * T) - dv / T;
+    const Eigen::Vector2d c3 = -2.0 * (dp - v0d * T) / (T * T * T) + dv / (T * T);
+
+    Eigen::Vector2f prev_v = in.vel_map;
+    float syaw = in.yaw_base_map;
+    for (int t = 0; t < H; ++t) {
+      const double tau = std::min(T, static_cast<double>(t + 1) * static_cast<double>(dt));
+      Eigen::Vector2f v_des = (tau >= T && terminal_brake)
+                                  ? Eigen::Vector2f(0.f, 0.f)
+                                  : Eigen::Vector2f(((3.0 * c3 * tau + 2.0 * c2) * tau + c1).cast<float>());
+      if (!v_des.allFinite()) v_des = seed_u[t].head<2>();
+      Eigen::Vector2f dvv = v_des - prev_v;
+      const float max_dv = cfg_.max_acc_xy_mps2 * dt;
+      if (dvv.norm() > max_dv) dvv = dvv.normalized() * max_dv;
+      Eigen::Vector2f v = prev_v + dvv;
+      if (v.norm() > vmax) v = v.normalized() * vmax;
+
+      float wr = 0.0f;
+      if (opt_yaw && in.use_axis_prior) {
+        const float err = symmetricYawError90(in.target_axis_rad, syaw);
+        wr = std::clamp(3.2f * err, -cfg_.max_wr_radps, cfg_.max_wr_radps);
+      }
+      shot_seed_u[t] = Eigen::Vector3f(v.x(), v.y(), wr);
+      prev_v = v;
+      syaw += wr * dt;
+    }
+  }
+
+  // Pre-generate Gaussian noise deterministically on main thread, then score all rollouts in parallel!
+  const int K = std::max(16, cfg_.num_samples);
+  const int num_seeds = use_shot_seed ? 2 : 1;
+  const int total_rollouts = K + num_seeds;  // rollout 0 = Pure-Pursuit seed, rollout 1 = Cubic Shot seed!
+  std::normal_distribution<float> norm(0.0f, 1.0f);
+
+  std::vector<Eigen::Vector3f> all_u(static_cast<size_t>(total_rollouts) * H);
+  for (int t = 0; t < H; ++t) all_u[t] = seed_u[t];
+  if (use_shot_seed) {
+    for (int t = 0; t < H; ++t) all_u[static_cast<size_t>(H) + t] = shot_seed_u[t];
+  }
+
+  // Blend warm_u with deterministic seeds so replans & sharp corners respond immediately without lag
+  for (int k = num_seeds; k < total_rollouts; ++k) {
+    const int sample_i = k - num_seeds;
+    const bool around_seed = (sample_i < K / 4);
+    const bool around_shot = use_shot_seed && !around_seed && (sample_i < (3 * K) / 8);
+    Eigen::Vector2f prev_v = in.vel_map;
+    float prev_w = 0.0f;
+    for (int t = 0; t < H; ++t) {
+      const Eigen::Vector3f base = around_seed ? seed_u[t] : (around_shot ? shot_seed_u[t] : warm_u_[t]);
+      Eigen::Vector2f v(
+          base.x() + cfg_.noise_std_vx * norm(rng_),
+          base.y() + cfg_.noise_std_vy * norm(rng_));
+      // Fixed-world acceleration clamp
+      Eigen::Vector2f dv = v - prev_v;
+      const float max_dv = cfg_.max_acc_xy_mps2 * dt;
+      if (dv.norm() > max_dv) dv = dv.normalized() * max_dv;
+      v = prev_v + dv;
+      if (v.norm() > vmax) v = v.normalized() * vmax;
+
+      float w = 0.0f;
+      if (opt_yaw) {
+        w = base.z() + cfg_.noise_std_wr * norm(rng_);
+        const float max_dw = cfg_.max_acc_wr_radps2 * dt;
+        w = std::clamp(w, prev_w - max_dw, prev_w + max_dw);
+        w = std::clamp(w, -cfg_.max_wr_radps, cfg_.max_wr_radps);
+      }
+      all_u[static_cast<size_t>(k) * H + t] = Eigen::Vector3f(v.x(), v.y(), w);
+      prev_v = v;
+      prev_w = w;
+    }
+  }
+
+  // Reference path target points for each rollout step
+  const size_t path_end = path.size() - 1;
+  const Eigen::Vector2f final_look = findLookahead(in.pos_map, closest_i, std::min(dist_to_goal, vmax * H * dt));
+
+  std::vector<float> costs(total_rollouts, 0.0f);
+
+  const auto& moving_obs = costmap.movingObstacles();
+  const float r_pred_robot = (in.mode == PassageMode::FREE_CRUISE) ? 0.42f : 0.31f;
+  // In TUNNEL_DUCK, relax prior path lateral pull so real physical ESDF tunnel walls self-center the robot
+  // cleanly even under 25-35cm tunnel construction error!
+  const float w_path_eff = (in.mode == PassageMode::TUNNEL_DUCK) ? (0.25f * cfg_.weight_path) : cfg_.weight_path;
+  const float safe_margin = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.095f : 0.14f;
+  const float cos_axis = std::cos(in.target_axis_rad);
+  const float sin_axis = std::sin(in.target_axis_rad);
+
+  #pragma omp parallel for schedule(static) num_threads(4)
+  for (int k = 0; k < total_rollouts; ++k) {
+    Eigen::Vector2f p = in.pos_map;
+    float yaw = in.yaw_base_map;
+    Eigen::Vector2f prev_v = in.vel_map;
+    float prev_w = 0.0f;
+    float J = 0.0f;
+    size_t local_idx = closest_i;
+
+    for (int t = 0; t < H; ++t) {
+      const Eigen::Vector3f u = all_u[static_cast<size_t>(k) * H + t];
+      p += u.head<2>() * dt;
+      yaw += u.z() * dt;
+
+      // Advance local path index cheaply
+      float best_pd2 = (path[local_idx] - p).squaredNorm();
+      while (local_idx < path_end) {
+        const float nd2 = (path[local_idx + 1] - p).squaredNorm();
+        if (nd2 <= best_pd2) {
+          best_pd2 = nd2;
+          ++local_idx;
+        } else {
+          break;
+        }
+      }
+
+      // 1. Path tracking cost
+      J += w_path_eff * best_pd2 * dt;
+
+      // 2. Flush-edge overlapping disk Signed ESDF clearance (zero thin-pillar miss + canyon self-centering!)
+      const float cl = costmap.sweptSquareClearance(p.x(), p.y(), yaw, spin_sweep);
+      if (cl < 0.0f) {
+        // Inside obstacle: strong continuous linear+quadratic penalty pushing smoothly outward along gradient!
+        J += cfg_.weight_obstacle * (20.0f + 160.0f * (-cl) + 400.0f * cl * cl) * dt;
+      } else if (cl < safe_margin) {
+        const float pen = (safe_margin - cl) / safe_margin;
+        J += cfg_.weight_obstacle * (pen * pen) * dt;
+        // Smooth deceleration near close obstacles (anti-ramming)
+        const float spd = u.head<2>().norm();
+        const float allowed_v = vmax * std::clamp(cl / safe_margin, 0.25f, 1.0f);
+        if (spd > allowed_v) {
+          J += 12.0f * (spd - allowed_v) * (spd - allowed_v) * dt;
+        }
+      }
+
+      // 2b. Time-indexed predictive avoidance of moving dynamic obstacles (oncoming enemy robots!)
+      if (!moving_obs.empty()) {
+        const float pred_t = static_cast<float>(t + 1) * dt;
+        for (const auto& mo : moving_obs) {
+          if (mo.vel.squaredNorm() < 0.04f) continue;
+          const Eigen::Vector2f pred_p = mo.pos + mo.vel * pred_t;
+          const float d_mo = (p - pred_p).norm() - (r_pred_robot + mo.radius_m);
+          if (d_mo < 0.0f) {
+            J += cfg_.weight_obstacle * (18.0f + 140.0f * (-d_mo)) * dt;
+          } else if (d_mo < 0.25f) {
+            const float pen = (0.25f - d_mo) / 0.25f;
+            J += cfg_.weight_obstacle * 0.9f * (pen * pen) * dt;
+          }
+        }
+      }
+
+      // 3. Smoothness cost
+      J += cfg_.weight_smooth * ((u.head<2>() - prev_v).squaredNorm() + 0.2f * (u.z() - prev_w) * (u.z() - prev_w)) * dt;
+
+      // 4. 3-DOF mode: 90-degree symmetric yaw alignment + gentle slope-axis lateral velocity alignment
+      // (never damp lateral velocity in TUNNEL_DUCK so ESDF canyon self-centering works under 40cm SLAM drift!)
+      if (opt_yaw && in.use_axis_prior) {
+        const float yerr = symmetricYawError90(in.target_axis_rad, yaw);
+        J += cfg_.weight_yaw_align * (yerr * yerr) * dt;
+        if (in.mode == PassageMode::SLOPE_ALIGN && cfg_.weight_passage_axis_vel > 0.0f && cl >= 0.03f) {
+          const float v_perp = -u.x() * sin_axis + u.y() * cos_axis;
+          J += cfg_.weight_passage_axis_vel * (v_perp * v_perp) * dt;
+        }
+      }
+
+      prev_v = u.head<2>();
+      prev_w = u.z();
+    }
+
+    // 5. Terminal progress toward lookahead / goal
+    const float rem = (final_look - p).norm();
+    const float rem_goal = (goal_xy - p).norm();
+    J += cfg_.weight_progress * (rem + 0.5f * rem_goal);
+    costs[k] = J;
+  }
+
+  // Softmax weighted blend (MPPI update)
+  const float min_J = *std::min_element(costs.begin(), costs.end());
+  const float inv_lam = 1.0f / std::max(0.05f, cfg_.temperature);
+  double w_sum = 0.0;
+  std::vector<double> weights(total_rollouts, 0.0);
+  for (int k = 0; k < total_rollouts; ++k) {
+    const double w = std::exp(-static_cast<double>(costs[k] - min_J) * inv_lam);
+    weights[k] = w;
+    w_sum += w;
+  }
+
+  if (w_sum <= 1e-12) {
+    // Ultra-safe deterministic fallback to seed_u
+    warm_u_ = seed_u;
+  } else {
+    for (int t = 0; t < H; ++t) {
+      Eigen::Vector3d acc = Eigen::Vector3d::Zero();
+      for (int k = 0; k < total_rollouts; ++k) {
+        acc += weights[k] * all_u[static_cast<size_t>(k) * H + t].cast<double>();
+      }
+      Eigen::Vector3f u = (acc / w_sum).cast<float>();
+      if (u.head<2>().norm() > vmax) u.head<2>() = u.head<2>().normalized() * vmax;
+      u.z() = opt_yaw ? std::clamp(u.z(), -cfg_.max_wr_radps, cfg_.max_wr_radps) : 0.0f;
+      warm_u_[t] = u;
+    }
+  }
+
+  // Extract output command & rollout preview trajectory
+  out.vel_world = warm_u_[0].head<2>();
+  out.wr_radps = opt_yaw ? warm_u_[0].z() : 0.0f;
+
+  out.best_trajectory.clear();
+  out.best_trajectory.reserve(H + 1);
+  Eigen::Vector2f p = in.pos_map;
+  float yaw = in.yaw_base_map;
+  out.best_trajectory.push_back(p);
+  float min_cl = 10.0f;
+  for (int t = 0; t < H; ++t) {
+    p += warm_u_[t].head<2>() * dt;
+    yaw += warm_u_[t].z() * dt;
+    out.best_trajectory.push_back(p);
+    min_cl = std::min(min_cl, costmap.sweptSquareClearance(p.x(), p.y(), yaw, spin_sweep));
+  }
+  out.min_predicted_clearance_m = min_cl;
+  out.solve_time_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+  return out;
+}
+
+}  // namespace sentry_nav_core

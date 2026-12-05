@@ -1,4 +1,3 @@
-from ctypes import CDLL, get_errno
 from dataclasses import dataclass, replace
 import json
 import os
@@ -29,18 +28,23 @@ LOAD_FIELDS = {'resolution': (0.01, 0.2), 'cloud_res': (0.02, 0.2),
                'cloud_z_min': (-20.0, 20.0), 'cloud_z_max': (-20.0, 20.0),
                'z_max': (0.2, 5.0), 'min_clear': (0.05, 1.0), 'roof_height': (0.1, 3.0)}
 RMUL_STEP_STEM = 'rmul2027_3v3_v1.0.0'
-AT_FDCWD = -100
-RENAME_EXCHANGE = 2
 
 
 def publish_export(staging, destination):
+    """将导出的地形产物按文件原子替换写入目标目录，保留目录中已有无关文件（如 field.stl、prior_low.pcd、*.surf.npz）。"""
     if not destination.exists():
         staging.rename(destination)
         return
-    rename = CDLL(None, use_errno=True).renameat2
-    if rename(AT_FDCWD, os.fsencode(staging), AT_FDCWD, os.fsencode(destination), RENAME_EXCHANGE):
-        error = get_errno()
-        raise OSError(error, os.strerror(error), destination)
+    if not destination.is_dir():
+        raise ValueError('导出目标已存在且不是目录')
+    for src in sorted(staging.rglob('*')):
+        rel = src.relative_to(staging)
+        dst = destination / rel
+        if src.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src, dst)
 
 
 def terrain_sources():
@@ -119,20 +123,25 @@ def load_surface(source, body):
     if source.is_dir():
         if (source / 'keyframes.txt').is_file() and (source / 'clouds').is_dir():
             return Project.from_cloud(load_keyframe_cloud(source), params, str(source))
-        raise ValueError('建图目录需要包含 keyframes.txt 和 clouds/，请选择具体的场地模型文件或建图目录。')
+        for pcd_name in ('prior_low.pcd', 'map.pcd'):
+            candidate = source / pcd_name
+            if candidate.is_file():
+                return Project.from_cloud(read_pcd(candidate), params, str(candidate))
+        raise ValueError('建图目录需要包含 keyframes.txt 与 clouds/，或 prior_low.pcd / map.pcd，请选择具体的场地模型文件或建图目录。')
     suffix = source.suffix.lower()
     if source.is_file() and suffix == '.pcd':
         return Project.from_cloud(read_pcd(source), params, str(source))
     if source.is_file() and suffix in SUFFIXES:
         rmul = suffix in STEP_SUFFIXES and source.stem.casefold() == RMUL_STEP_STEM
-        default_offset = [6000, 0, 4000] if rmul else [0, 1624.3, -1941]
+        # 3v3 (RMUL): 己方视角左下角（补给区转角）为原点，+X 沿 8m 短边向右翼，+Y 沿 12m 长边向敌方（det=+1 右手系）
+        default_offset = [6000, 0, -4000] if rmul else [0, 1624.3, -1941]
         offset = coordinates(body.get('offset', default_offset), [(-100000, 100000)] * 3, 'STEP 原点')
         try:
             mesh = load_mesh(source, offset)
         except ImportError as exc:
             raise ValueError('STEP 解析器不可用。请配置 ~/.venvs/nav-terrain 或 YANG_NAV_WEB_PYTHON 后重启 WebUI。') from exc
         if rmul:
-            mesh = -mesh[..., [0, 2, 1]]
+            mesh = np.stack([mesh[..., 2], -mesh[..., 0], -mesh[..., 1]], axis=-1)
         return Project.from_mesh(mesh, params, str(source))
     raise ValueError(f'不支持的地形文件：{source.name}。支持 STEP、STP、STL、NPZ、PCD 和 .surf.npz。')
 
@@ -347,12 +356,6 @@ class TerrainEditor:
             return dict(message=f'工程已保存到 {destination.relative_to(WORKSPACE)}')
         if operation == 'export':
             destination = map_output(body.get('output'))
-            sources = [*self.documents.values()]
-            if self.map_reference:
-                sources.append(self.map_reference)
-            for item in sources:
-                if item.source.is_relative_to(destination) or (item.archive and item.archive.is_relative_to(destination)):
-                    raise ValueError('导出目录不能覆盖已打开的地形来源或工程文件')
             cfg = ExportConfig(direction_split_deg=number(body.get('direction_split_deg', 20), 1, 180, '方向拆分角'),
                                speed_limits={key: int(number(body.get(key, default), 1, 100, '限速百分比'))
                                              for key, default in (('tunnel', 35), ('slope', 60), ('undulation', 50))})
@@ -362,12 +365,21 @@ class TerrainEditor:
                 meta, zones = project.export(staging, cfg)
                 if map_output(body.get('output')) != destination:
                     raise ValueError('导出路径已变更，请重新提交')
+                sources = [*self.documents.values()]
+                if self.map_reference:
+                    sources.append(self.map_reference)
+                exported_targets = {(destination / p.relative_to(staging)).resolve()
+                                    for p in staging.rglob('*') if p.is_file()}
+                for item in sources:
+                    if item.source.resolve() in exported_targets or (
+                            item.archive and item.archive.resolve() in exported_targets):
+                        raise ValueError('导出文件不能覆盖已打开的地形来源或工程文件')
                 publish_export(staging, destination)
             return dict(message=f'地形已导出到 {destination.relative_to(WORKSPACE)}，共 {len(zones)} 个方向区域，'
                                 f'{meta["unannotated_cells"]} 格未标注，{meta["blocked_cells"]} 格禁止通行',
                         output=str(destination.relative_to(WORKSPACE)))
         response = self.edit(document, operation, body)
-        if operation != 'connected':
+        if operation != 'connected' and response.pop('changed', True):
             document.dirty = True
         return response
 
@@ -431,6 +443,17 @@ class TerrainEditor:
             if 'degrees' not in body:
                 raise ValueError('需要指定参考点朝向')
             project.set_match_yaw(body['degrees'])
+        elif operation == 'set_origin':
+            ox = number(body.get('x', 0.0), -1000.0, 1000.0, '原点 X')
+            oy = number(body.get('y', 0.0), -1000.0, 1000.0, '原点 Y')
+            yaw_deg = number(body.get('yaw_deg', 0.0), -360.0, 360.0, '原点 +X 方向')
+            info = project.set_origin(ox, oy, yaw_deg)
+            document.registered_to = None
+            return dict(
+                message=f'已重设地图原点 ({ox:.2f}, {oy:.2f})、+X 方向 {yaw_deg:.1f}°（网格 {info["width"]}×{info["height"]}）',
+                selected=[],
+                origin_info=info,
+            )
         elif operation == 'annotate':
             changes = {}
             if 'type' in body:
@@ -459,12 +482,13 @@ class TerrainEditor:
             ids = project.flood_level(ids)
         elif operation == 'undo':
             if not project.undo():
-                return dict(message='没有可撤销的操作', selected=ids)
+                return dict(message='没有可撤销的操作', selected=ids, changed=False)
         elif operation == 'redo':
             if not project.redo():
-                return dict(message='没有可重做的操作', selected=ids)
+                return dict(message='没有可重做的操作', selected=ids, changed=False)
         elif operation == 'region':
-            ids = self.region(project, ids, body)
+            ids, region_message = self.region(project, ids, body)
+            return dict(message=region_message, selected=ids)
         elif operation == 'segment':
             project.segment(replace(project.params, **checked_options(body.get('params'), SEGMENT_FIELDS)))
             ids = []
@@ -490,21 +514,28 @@ class TerrainEditor:
     def region(self, project, ids, body):
         height, width = project.shape
         raw = body.get('points')
-        if not isinstance(raw, list) or not 1 <= len(raw) <= 500:
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 4000:
             raise ValueError('绘制区域无效')
         points = np.asarray([coordinates(point, [(0, width - 1), (0, height - 1)], '格子')
                              for point in raw], dtype=np.int32)
         tool = body.get('tool')
+        clip_only = bool(ids and body.get('clip') is True)
         start, end = tuple(points[0]), tuple(points[-1])
         if tool == 'line':
-            result = project.split_line(start, end, ids or None)
+            if len(points) < 2 or start == end:
+                raise ValueError('请按住左键拖拽画一条完整穿过面片的切割线')
+            result = project.split_line(start, end, ids if clip_only else None)
             if not result:
+                if clip_only:
+                    raise ValueError('切割线须完整穿过已选中的面片（可取消勾选“仅限选中面片”以切割任意面片）')
                 raise ValueError('切割线须完整穿过面片')
-            return result
+            return result, f'已分割面片，当前包含 {len(result)} 个面片'
         mask = np.zeros(project.shape, dtype=np.uint8)
         if tool == 'rectangle':
             cv2.rectangle(mask, start, end, 1, -1)
-        elif tool == 'polygon' and len(points) >= 3:
+        elif tool == 'polygon':
+            if len(points) < 3:
+                raise ValueError('多边形套索请按住左键连续拖出闭合区域（至少 3 个格子）')
             cv2.fillPoly(mask, [points], 1)
         elif tool == 'brush':
             radius = int(number(body.get('radius', 3), 1, 50, '画笔半径'))
@@ -514,15 +545,19 @@ class TerrainEditor:
             raise ValueError('绘制工具或点数无效')
         region = mask.astype(bool) & np.isfinite(project.surf.z)
         mode = body.get('mode')
-        if mode != 'join' and ids and body.get('clip') is True:
+        if mode != 'join' and clip_only:
             region &= np.isin(project.owner, ids)
         if not region.any():
+            if mode != 'join' and clip_only:
+                raise ValueError('绘制范围内没有已选中面片的可编辑格子（可取消勾选“仅限选中面片”）')
             raise ValueError('绘制范围内没有可编辑的格子')
         if mode == 'restore':
             project.restore_cells(region)
-            return ids
+            return ids, '已恢复绘制区域的自动分割'
         if mode == 'join' and ids:
-            return [project.paint(region, ids[0])]
+            merged = project.paint(region, ids[0])
+            return [merged], f'已将绘制区域并入面片 #{merged}'
         if mode == 'new':
-            return [project.paint(region, 0)]
+            created = project.paint(region, 0)
+            return [created], f'已新建面片 #{created}'
         raise ValueError('并入前请先选择目标面片')

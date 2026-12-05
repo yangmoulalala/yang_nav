@@ -17,6 +17,7 @@ find_package(OpenMP REQUIRED COMPONENTS CXX)
 find_path(NANOFLANN_INCLUDE_DIR nanoflann.hpp REQUIRED)
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -47,6 +48,7 @@ add_library(zlio
     src/uncertainty.cpp
     src/window.cpp
 )
+set_target_properties(zlio PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(zlio
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -56,6 +58,12 @@ target_include_directories(zlio
 target_compile_features(zlio PUBLIC cxx_std_17)
 target_link_libraries(zlio PUBLIC Eigen3::Eigen PRIVATE Threads::Threads OpenMP::OpenMP_CXX)
 add_library(zlio::zlio ALIAS zlio)
+
+add_library(zlio_component SHARED apps/node.cpp apps/parameters.cpp apps/input.cpp apps/ros.cpp apps/component.cpp)
+target_link_libraries(zlio_component zlio Threads::Threads)
+ament_target_dependencies(zlio_component rclcpp rclcpp_components sensor_msgs nav_msgs std_srvs tf2 tf2_ros
+    localization_interfaces livox_ros_driver2)
+rclcpp_components_register_nodes(zlio_component "zlio::ros::OdometryNode")
 
 add_executable(zlio_node apps/main.cpp apps/node.cpp apps/parameters.cpp apps/input.cpp
     apps/ros.cpp)
@@ -67,6 +75,7 @@ target_include_directories(zlio_visualizer PRIVATE include)
 target_link_libraries(zlio_visualizer Eigen3::Eigen)
 ament_target_dependencies(zlio_visualizer rclcpp sensor_msgs nav_msgs geometry_msgs localization_interfaces)
 
+install(TARGETS zlio_component ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
 install(TARGETS zlio_node zlio_visualizer DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config launch rviz DESTINATION share/${PROJECT_NAME} PATTERN "__pycache__" EXCLUDE)
 ament_export_targets(zlioTargets HAS_LIBRARY_TARGET)

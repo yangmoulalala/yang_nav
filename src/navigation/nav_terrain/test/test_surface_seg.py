@@ -433,3 +433,41 @@ def test_editor_preview_from_stl(tmp_path):
     assert after.shape == (*project.shape, 3)
     assert np.any(after[project.owner[::-1] == ramp] != before[project.owner[::-1] == ramp])
     assert project.arrows(ramp)[0][2] == pytest.approx(30.0)
+
+
+def test_set_origin_lossless_and_arbitrary_angles(tmp_path):
+    # Synthetic 12x8 grid (res=0.5m, W=24, H=16) with tunnel patch at (3.5, 7.5)
+    z = np.zeros((16, 24), np.float32)
+    cl = np.full_like(z, np.inf)
+    cl[14:16, 6:8] = 0.25
+    surf = ss.Surface(z, 0.5, (0.0, 0.0), cl)
+    p = sp.Project(surf, params(), 'field')
+    owner = np.ones((16, 24), np.int32)
+    owner[14:16, 6:8] = 2
+    owner[0, :] = 3
+    p._replace_patches(owner, {1: {'type': FLAT, 'passable': True, 'dir': None, 'rev': False},
+                               2: {'type': TUNNEL, 'passable': True, 'dir': 0.0, 'rev': False},
+                               3: {'type': OBSTACLE, 'passable': False, 'dir': None, 'rev': False}})
+    p.grad = ss.cell_gradient(p.surf, p.params)
+
+    # Exact 3v3 transform: origin=(0, 8), +X along -Y (-90 deg) -> X in [0,8], Y in [0,12]
+    info = p.set_origin(0.0, 8.0, -90.0, log=lambda *_: None)
+    assert (info['width'], info['height']) == (16, 24)
+    assert p.surf.origin == pytest.approx((0.0, 0.0), abs=1e-6)
+    # Old tunnel at x in [3,4], y in [7,8] -> new x = 8 - y in [0,1], new y = x in [3,4]
+    assert pid_at(p, 0.5, 3.5) == 2
+    assert p.a(2)['dir'] == pytest.approx(90.0, abs=1e-5)
+    assert np.count_nonzero(p.owner == 2) == 4
+
+    # Pure translation
+    p.set_origin(0.5, 1.0, 0.0, log=lambda *_: None)
+    assert pid_at(p, 0.0, 2.5) == 2
+    assert p.a(2)['dir'] == pytest.approx(90.0, abs=1e-5)
+
+    # Arbitrary 30 deg rotation + export roundtrip
+    p.set_origin(0.0, 0.0, 30.0, log=lambda *_: None)
+    assert p.a(2)['dir'] == pytest.approx(60.0, abs=1e-5)
+    assert np.count_nonzero(p.owner == 2) >= 2
+    p.export(tmp_path / 'rot_out')
+    assert (tmp_path / 'rot_out' / 'terrain.bin').is_file()
+    assert (tmp_path / 'rot_out' / 'prior_low.pcd').is_file()

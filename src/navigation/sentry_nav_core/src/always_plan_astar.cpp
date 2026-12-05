@@ -1,0 +1,742 @@
+#include "sentry_nav_core/always_plan_astar.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <queue>
+
+namespace sentry_nav_core {
+
+namespace {
+
+inline float pointToSegmentDist(const Eigen::Vector2f& a,
+                                const Eigen::Vector2f& b,
+                                const Eigen::Vector2f& p) {
+  const Eigen::Vector2f ab = b - a;
+  const float len2 = ab.squaredNorm();
+  if (len2 < 1e-8f) return (p - a).norm();
+  const float t = std::clamp((p - a).dot(ab) / len2, 0.0f, 1.0f);
+  return (p - (a + t * ab)).norm();
+}
+
+bool segmentEsdfSafe(const Eigen::Vector2f& a,
+                     const Eigen::Vector2f& b,
+                     float min_sd,
+                     bool allow_nogo,
+                     bool allow_tactical,
+                     const LocalCostmap& costmap,
+                     bool ignore_dynamic) {
+  const float dist = (b - a).norm();
+  const float step = std::max(0.02f, 0.5f * costmap.resolution());
+  const int n = std::max(1, static_cast<int>(std::ceil(dist / step)));
+  for (int i = 0; i <= n; ++i) {
+    const float t = static_cast<float>(i) / static_cast<float>(n);
+    const Eigen::Vector2f p = a + t * (b - a);
+    int c = 0, r = 0;
+    if (costmap.worldToCell(p.x(), p.y(), c, r)) {
+      if (costmap.isCellOccupied(c, r, ignore_dynamic)) return false;
+      if (!allow_nogo && costmap.isCellSoftNoGo(c, r)) return false;
+      if (!allow_tactical && costmap.tacticalMask().isMasked(c, r)) return false;
+    }
+    if (!ignore_dynamic && costmap.signedDistance(p.x(), p.y()) < min_sd) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<Eigen::Vector2f> resampleUniform(const std::vector<Eigen::Vector2f>& pts, float step_m) {
+  if (pts.size() < 2 || step_m <= 1e-3f) return pts;
+  std::vector<Eigen::Vector2f> out;
+  out.reserve(pts.size() * 2);
+  out.push_back(pts.front());
+  float carry = 0.0f;
+  for (size_t i = 0; i + 1 < pts.size(); ++i) {
+    const Eigen::Vector2f a = pts[i];
+    const Eigen::Vector2f b = pts[i + 1];
+    const float seg = (b - a).norm();
+    if (seg < 1e-5f) continue;
+    float d = step_m - carry;
+    while (d < seg) {
+      out.push_back(a + (d / seg) * (b - a));
+      d += step_m;
+    }
+    carry = seg - (d - step_m);
+  }
+  if ((out.back() - pts.back()).norm() > 0.25f * step_m) {
+    out.push_back(pts.back());
+  } else {
+    out.back() = pts.back();
+  }
+  return out;
+}
+
+// Always-smooth, convex-hull-preserving ESDF-safe curve smoother (zero all-or-nothing fallback!).
+// Properties:
+// - Strictly inside or safely repelled from the simplified polyline: never creates Runge overshoot loops.
+// - Straight runs stay straight; every corner smoothly fillets with local adaptive ESDF clamping.
+// - Path length <= polyline length (modulo gentle outward clearance push near tight corners),
+//   and heading changes distribute smoothly across ~0.5m around each corner.
+void smoothPathConvexEsdf(std::vector<Eigen::Vector2f>& pts,
+                          const LocalCostmap& costmap,
+                          bool ignore_dynamic,
+                          float target_clearance_m,
+                          int num_iters,
+                          float resample_step_m) {
+  if (pts.size() < 3 || num_iters <= 0) return;
+
+  const size_t m = pts.size();
+  std::vector<float> orig_sd(m, 10.0f);
+  std::vector<uint8_t> allow_nogo(m, 0);
+  std::vector<uint8_t> allow_tact(m, 0);
+  for (size_t i = 0; i < m; ++i) {
+    orig_sd[i] = costmap.signedDistance(pts[i].x(), pts[i].y());
+    int c = 0, r = 0;
+    if (costmap.worldToCell(pts[i].x(), pts[i].y(), c, r)) {
+      allow_nogo[i] = costmap.isCellSoftNoGo(c, r) ? 1 : 0;
+      allow_tact[i] = costmap.tacticalMask().isMasked(c, r) ? 1 : 0;
+    }
+  }
+
+  auto pointAllowed = [&](const Eigen::Vector2f& cand, size_t i, float min_sd) -> bool {
+    if (!cand.allFinite()) return false;
+    int c = 0, r = 0;
+    if (costmap.worldToCell(cand.x(), cand.y(), c, r)) {
+      if (costmap.isCellOccupied(c, r, ignore_dynamic)) return false;
+      if (!allow_nogo[i] && costmap.isCellSoftNoGo(c, r)) return false;
+      if (!allow_tact[i] && costmap.tacticalMask().isMasked(c, r)) return false;
+    }
+    if (!ignore_dynamic && costmap.signedDistance(cand.x(), cand.y()) < min_sd) {
+      return false;
+    }
+    return true;
+  };
+
+  std::vector<Eigen::Vector2f> next = pts;
+  const int iters = std::clamp(num_iters, 1, 60);
+  for (int iter = 0; iter < iters; ++iter) {
+    next.front() = pts.front();
+    next.back() = pts.back();
+    for (size_t i = 1; i + 1 < m; ++i) {
+      // Keep points inside obstacles monotonic outward only
+      const float cur_sd = costmap.signedDistance(pts[i].x(), pts[i].y());
+      const float min_sd = (orig_sd[i] <= 0.05f)
+                               ? cur_sd
+                               : (std::min(orig_sd[i], target_clearance_m) - 0.02f);
+
+      // Uniform cubic B-spline / 1-2-1 convex smoothing step
+      const Eigen::Vector2f target = 0.5f * pts[i] + 0.25f * (pts[i - 1] + pts[i + 1]);
+      const Eigen::Vector2f delta = target - pts[i];
+      if (delta.squaredNorm() < 1e-9f) {
+        next[i] = pts[i];
+        continue;
+      }
+
+      if (pointAllowed(target, i, min_sd)) {
+        next[i] = target;
+        continue;
+      }
+
+      // Corner is hugging an obstacle: project target smoothly onto the min_sd ESDF isosurface
+      // (elastic-band wrap around pillar/wall corners without pinning kinks!).
+      bool accepted = false;
+      if (!ignore_dynamic && orig_sd[i] > 0.05f) {
+        Eigen::Vector2f proj = target;
+        for (int pstep = 0; pstep < 2; ++pstep) {
+          const float sd_p = costmap.signedDistance(proj.x(), proj.y());
+          if (sd_p >= min_sd) break;
+          const Eigen::Vector2f grad = costmap.signedGradient(proj.x(), proj.y());
+          const float gn = grad.norm();
+          if (gn <= 0.05f) break;
+          const float push = std::min(min_sd - sd_p + 0.006f, 0.08f);
+          proj += (grad / gn) * push;
+        }
+        if ((proj - pts[i]).norm() <= 0.12f && pointAllowed(proj, i, min_sd)) {
+          next[i] = proj;
+          accepted = true;
+        }
+      }
+      if (!accepted) {
+        for (float alpha : {0.5f, 0.25f}) {
+          const Eigen::Vector2f cand = pts[i] + alpha * delta;
+          if (pointAllowed(cand, i, min_sd)) {
+            next[i] = cand;
+            accepted = true;
+            break;
+          }
+        }
+      }
+      if (!accepted) {
+        next[i] = pts[i];
+      }
+    }
+    pts.swap(next);
+  }
+
+  // Final uniform spacing pass so MPPI lookahead sees consistent arc-length step size
+  pts = resampleUniform(pts, resample_step_m);
+}
+
+}  // namespace
+
+void AlwaysPlanAStar::resetRerouteState() {
+  active_path_.clear();
+  active_path_cost_ = 1e9;
+  blocked_since_s_ = -1.0;
+}
+
+Eigen::Vector2f AlwaysPlanAStar::projectGoalToFree(const Eigen::Vector2f& start_xy,
+                                                   const Eigen::Vector2f& goal_xy,
+                                                   const LocalCostmap& costmap,
+                                                   bool& projected) const {
+  projected = false;
+  if (!goal_xy.allFinite()) {
+    projected = true;
+    return start_xy.allFinite() ? start_xy : Eigen::Vector2f(1.25f, 6.75f);
+  }
+  int gc = 0, gr = 0;
+  if (!costmap.worldToCell(goal_xy.x(), goal_xy.y(), gc, gr)) {
+    const int w = costmap.width(), h = costmap.height();
+    gc = std::clamp(gc, 0, std::max(0, w - 1));
+    gr = std::clamp(gr, 0, std::max(0, h - 1));
+    projected = true;
+  }
+  float gx_w = 0.f, gy_w = 0.f;
+  costmap.cellToWorld(gc, gr, gx_w, gy_w);
+  const float raw_sd = costmap.signedDistance(gx_w, gy_w);
+  // Allow valid narrow-corridor / tunnel goals down to 0.30m clearance when the cell itself is free!
+  if (!costmap.isCellOccupied(gc, gr, false) && raw_sd >= 0.30f) {
+    return projected ? Eigen::Vector2f(gx_w, gy_w) : goal_xy;
+  }
+
+  // BFS outward to collect safe reachable cells (sd >= 0.60m) in the closest BFS rings,
+  // then pick the one CLOSEST to start_xy (presses against the front of an enemy instead of circling behind!).
+  projected = true;
+  const int w = costmap.width(), h = costmap.height();
+  const int max_cells = std::max(4, static_cast<int>(cfg_.goal_project_max_radius_m / costmap.resolution()));
+  const size_t n = static_cast<size_t>(w) * h;
+
+  std::vector<uint8_t> local_vis;
+  uint32_t cur_stamp = 0;
+  if (cfg_.reuse_search_buffers) {
+    if (bfs_stamp_buf_.size() != n) {
+      bfs_stamp_buf_.assign(n, 0);
+      bfs_stamp_ = 0;
+    }
+    if (++bfs_stamp_ == 0) {
+      std::fill(bfs_stamp_buf_.begin(), bfs_stamp_buf_.end(), 0);
+      bfs_stamp_ = 1;
+    }
+    cur_stamp = bfs_stamp_;
+  } else {
+    local_vis.assign(n, 0);
+  }
+
+  auto isVisited = [&](size_t idx) -> bool {
+    return cfg_.reuse_search_buffers ? (bfs_stamp_buf_[idx] == cur_stamp) : (local_vis[idx] != 0);
+  };
+  auto markVisited = [&](size_t idx) {
+    if (cfg_.reuse_search_buffers) bfs_stamp_buf_[idx] = cur_stamp;
+    else local_vis[idx] = 1;
+  };
+
+  struct BfsNode { int c, r, dist; };
+  std::queue<BfsNode> q;
+  q.push({gc, gr, 0});
+  markVisited(static_cast<size_t>(gr) * w + gc);
+  static constexpr int dx[4] = {1, -1, 0, 0};
+  static constexpr int dy[4] = {0, 0, 1, -1};
+
+  int found_ring = -1;
+  bool has_safe = false;
+  float best_safe_score = 1e9f;
+  Eigen::Vector2f best_safe_xy = goal_xy;
+
+  bool has_fallback = false;
+  float best_sd = -1e9f;
+  Eigen::Vector2f best_fb_xy = goal_xy;
+
+  while (!q.empty()) {
+    auto [c, r, ring] = q.front();
+    q.pop();
+    if (found_ring >= 0 && ring > found_ring + 3) break;
+    if (!costmap.isCellOccupied(c, r, false)) {
+      float wx = 0.f, wy = 0.f;
+      costmap.cellToWorld(c, r, wx, wy);
+      const float sd = costmap.signedDistance(wx, wy);
+      if (sd >= 0.60f) {
+        if (found_ring < 0) found_ring = ring;
+        const Eigen::Vector2f cand(wx, wy);
+        // Prefer closest to goal first (ring), strongly tie-broken by closest to robot start_xy!
+        const float score = static_cast<float>(ring) * costmap.resolution() * 0.4f + (cand - start_xy).norm();
+        if (score < best_safe_score) {
+          best_safe_score = score;
+          best_safe_xy = cand;
+          has_safe = true;
+        }
+      } else if (!has_safe && sd > best_sd) {
+        best_sd = sd;
+        best_fb_xy = Eigen::Vector2f(wx, wy);
+        has_fallback = true;
+      }
+    }
+    if (ring >= max_cells * 2) continue;
+    for (int k = 0; k < 4; ++k) {
+      const int nc = c + dx[k], nr = r + dy[k];
+      if (nc < 0 || nc >= w || nr < 0 || nr >= h) continue;
+      const size_t nidx = static_cast<size_t>(nr) * w + nc;
+      if (!isVisited(nidx)) {
+        markVisited(nidx);
+        q.push({nc, nr, ring + 1});
+      }
+    }
+  }
+  if (has_safe) return best_safe_xy;
+  return has_fallback ? best_fb_xy : goal_xy;
+}
+
+double AlwaysPlanAStar::evaluatePathCost(const std::vector<Eigen::Vector2f>& path,
+                                         const LocalCostmap& costmap,
+                                         const Eigen::Vector2f& robot_xy) const {
+  if (path.size() < 2) return 1e9;
+  size_t best_i = 0;
+  float best_d2 = 1e9f;
+  for (size_t i = 0; i < path.size(); ++i) {
+    const float d2 = (path[i] - robot_xy).squaredNorm();
+    if (d2 < best_d2) { best_d2 = d2; best_i = i; }
+  }
+  double total = 0.0;
+  for (size_t i = best_i; i + 1 < path.size(); ++i) {
+    const float seg = (path[i + 1] - path[i]).norm();
+    int c = 0, r = 0;
+    float cell_c = 1.0f;
+    if (costmap.worldToCell(path[i + 1].x(), path[i + 1].y(), c, r)) {
+      cell_c = costmap.cellTraversalCost(c, r, /*ignore_dynamic=*/false);
+    }
+    total += static_cast<double>(seg) * static_cast<double>(cell_c);
+  }
+  return total;
+}
+
+bool AlwaysPlanAStar::isPathBlockedByDynamic(const std::vector<Eigen::Vector2f>& path,
+                                             const LocalCostmap& costmap,
+                                             const Eigen::Vector2f& robot_xy) const {
+  if (path.size() < 2) return false;
+  // Find closest waypoint on active path, then scan ahead 4.5m for dynamic blockage
+  size_t best_i = 0;
+  float best_d2 = 1e9f;
+  for (size_t i = 0; i < path.size(); ++i) {
+    const float d2 = (path[i] - robot_xy).squaredNorm();
+    if (d2 < best_d2) { best_d2 = d2; best_i = i; }
+  }
+  float ahead = 0.0f;
+  int dyn_hits = 0;
+  for (size_t i = best_i; i < path.size() && ahead < 4.5f; ++i) {
+    if (i > best_i) ahead += (path[i] - path[i - 1]).norm();
+    int c = 0, r = 0;
+    if (costmap.worldToCell(path[i].x(), path[i].y(), c, r)) {
+      if (costmap.isCellDynamicOccupied(c, r) && ++dyn_hits >= 2) return true;
+    }
+  }
+  return false;
+}
+
+void AlwaysPlanAStar::postProcessPath(const std::vector<Eigen::Vector2f>& raw_path,
+                                      const LocalCostmap& costmap,
+                                      bool ignore_dynamic,
+                                      const TerrainGrid* /*prior_terrain*/,
+                                      std::vector<Eigen::Vector2f>& out_path) const {
+  if (raw_path.size() <= 2) {
+    out_path = raw_path;
+    return;
+  }
+
+  // Legacy baseline path post-processing (kept toggleable for exact ablation!)
+  if (!cfg_.enable_dp_hypot_simplify && !cfg_.enable_curve_smooth) {
+    std::vector<Eigen::Vector2f> thin;
+    thin.reserve(raw_path.size() / 2 + 2);
+    thin.push_back(raw_path.front());
+    for (size_t i = 1; i + 1 < raw_path.size(); i += 2) {
+      thin.push_back(raw_path[i]);
+    }
+    thin.push_back(raw_path.back());
+
+    for (size_t i = 1; i + 1 < thin.size(); ++i) {
+      const Eigen::Vector2f mid = 0.5f * (thin[i - 1] + thin[i + 1]);
+      const Eigen::Vector2f cand = 0.7f * thin[i] + 0.3f * mid;
+      if (costmap.signedDistance(cand.x(), cand.y()) >= costmap.signedDistance(thin[i].x(), thin[i].y()) - 0.02f) {
+        thin[i] = cand;
+      }
+    }
+    out_path = std::move(thin);
+    return;
+  }
+
+  // Precompute per-point ESDF clearance and soft-zone flags on raw_path
+  const size_t n = raw_path.size();
+  std::vector<float> raw_sd(n, 10.0f);
+  std::vector<uint8_t> raw_nogo(n, 0);
+  std::vector<uint8_t> raw_tact(n, 0);
+  std::vector<uint8_t> raw_tunnel(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    raw_sd[i] = costmap.signedDistance(raw_path[i].x(), raw_path[i].y());
+    int c = 0, r = 0;
+    if (costmap.worldToCell(raw_path[i].x(), raw_path[i].y(), c, r)) {
+      raw_nogo[i] = costmap.isCellSoftNoGo(c, r) ? 1 : 0;
+      raw_tact[i] = costmap.tacticalMask().isMasked(c, r) ? 1 : 0;
+      raw_tunnel[i] = costmap.isCellTunnel(c, r) ? 1 : 0;
+    }
+  }
+
+  // 1. ESDF-safe Douglas-Peucker + Directed Chord Pull-Tight (adapted from tdt-nav-kit YAstar)
+  std::vector<Eigen::Vector2f> skeleton;
+  if (cfg_.enable_dp_hypot_simplify) {
+    std::vector<size_t> dp_idx;
+    dp_idx.reserve(32);
+
+    auto dpRecurse = [&](auto&& self, size_t i0, size_t i1) -> void {
+      if (i1 <= i0 + 1) {
+        dp_idx.push_back(i0);
+        return;
+      }
+      float sub_min_sd = 1e9f;
+      bool sub_nogo = false, sub_tact = false;
+      bool tunnel_transition = false;
+      float max_dev = -1.0f;
+      size_t split_i = i0 + 1;
+      for (size_t k = i0; k <= i1; ++k) {
+        sub_min_sd = std::min(sub_min_sd, raw_sd[k]);
+        if (raw_nogo[k]) sub_nogo = true;
+        if (raw_tact[k]) sub_tact = true;
+        if (k > i0 && raw_tunnel[k] != raw_tunnel[i0]) tunnel_transition = true;
+        if (k > i0 && k < i1) {
+          const float dev = pointToSegmentDist(raw_path[i0], raw_path[i1], raw_path[k]);
+          if (dev > max_dev) {
+            max_dev = dev;
+            split_i = k;
+          }
+        }
+      }
+      const float req_sd = std::min(sub_min_sd, cfg_.simplify_min_clearance_m) - 0.015f;
+      const bool safe = (!tunnel_transition || (i1 - i0 <= 4)) &&
+                        (max_dev <= cfg_.dp_threshold_m) &&
+                        segmentEsdfSafe(raw_path[i0], raw_path[i1], req_sd,
+                                        sub_nogo, sub_tact, costmap, ignore_dynamic);
+      if (safe) {
+        dp_idx.push_back(i0);
+      } else {
+        self(self, i0, split_i);
+        self(self, split_i, i1);
+      }
+    };
+    dpRecurse(dpRecurse, 0, n - 1);
+    dp_idx.push_back(n - 1);
+
+    // Directed Line-of-Sight chord shortcut (simplifyPathHypot upgraded with ESDF clearance check)
+    std::vector<size_t> anchor_indices;
+    anchor_indices.reserve(dp_idx.size());
+    anchor_indices.push_back(dp_idx[0]);
+    size_t cur = 0;
+    while (cur + 1 < dp_idx.size()) {
+      size_t best_next = cur + 1;
+      for (size_t cand = cur + 2; cand < dp_idx.size(); ++cand) {
+        const size_t ia = dp_idx[cur];
+        const size_t ib = dp_idx[cand];
+        float sub_min_sd = 1e9f;
+        bool sub_nogo = false, sub_tact = false;
+        bool crosses_tunnel_boundary = false;
+        for (size_t k = ia; k <= ib; ++k) {
+          sub_min_sd = std::min(sub_min_sd, raw_sd[k]);
+          if (raw_nogo[k]) sub_nogo = true;
+          if (raw_tact[k]) sub_tact = true;
+          if (raw_tunnel[k] != raw_tunnel[ia]) crosses_tunnel_boundary = true;
+        }
+        if (crosses_tunnel_boundary) break;
+        const float req_sd = std::min(sub_min_sd, cfg_.simplify_min_clearance_m) - 0.015f;
+        if (segmentEsdfSafe(raw_path[ia], raw_path[ib], req_sd,
+                            sub_nogo, sub_tact, costmap, ignore_dynamic)) {
+          best_next = cand;
+        } else {
+          break;
+        }
+      }
+      anchor_indices.push_back(dp_idx[best_next]);
+      cur = best_next;
+    }
+
+    skeleton.reserve(anchor_indices.size());
+    for (size_t k = 0; k < anchor_indices.size(); ++k) {
+      const Eigen::Vector2f pt = raw_path[anchor_indices[k]];
+      if (!skeleton.empty() && k + 1 < anchor_indices.size() && (pt - skeleton.back()).norm() < 0.05f) {
+        continue;
+      }
+      skeleton.push_back(pt);
+    }
+    if (skeleton.size() >= 2 && (skeleton.back() - skeleton[skeleton.size() - 2]).norm() < 0.03f) {
+      skeleton[skeleton.size() - 2] = skeleton.back();
+      skeleton.pop_back();
+    }
+  } else {
+    skeleton = raw_path;
+  }
+
+  // 2. Uniformly resample skeleton, then apply always-smooth ESDF-safe convex curve smoothing!
+  std::vector<Eigen::Vector2f> resampled = resampleUniform(skeleton, cfg_.resample_step_m);
+  if (cfg_.enable_curve_smooth && resampled.size() >= 3) {
+    smoothPathConvexEsdf(resampled, costmap, ignore_dynamic,
+                         cfg_.simplify_min_clearance_m,
+                         cfg_.curve_smooth_iters,
+                         cfg_.resample_step_m);
+  }
+  out_path = std::move(resampled);
+}
+
+bool AlwaysPlanAStar::runAStar(const Eigen::Vector2f& start_xy,
+                               const Eigen::Vector2f& goal_xy,
+                               const LocalCostmap& costmap,
+                               bool ignore_dynamic,
+                               const TerrainGrid* prior_terrain,
+                               std::vector<Eigen::Vector2f>& out_path,
+                               double& out_cost) const {
+  out_path.clear();
+  out_cost = 1e9;
+  const int w = costmap.width(), h = costmap.height();
+  if (w <= 0 || h <= 0) return false;
+
+  int sc = 0, sr = 0, gc = 0, gr = 0;
+  costmap.worldToCell(start_xy.x(), start_xy.y(), sc, sr);
+  costmap.worldToCell(goal_xy.x(), goal_xy.y(), gc, gr);
+  sc = std::clamp(sc, 0, w - 1);
+  sr = std::clamp(sr, 0, h - 1);
+  gc = std::clamp(gc, 0, w - 1);
+  gr = std::clamp(gr, 0, h - 1);
+
+  if (sc == gc && sr == gr) {
+    out_path = {start_xy, goal_xy};
+    out_cost = (goal_xy - start_xy).norm();
+    return true;
+  }
+
+  const size_t n = static_cast<size_t>(w) * h;
+
+  // Toggleable O(1)-reset generation-stamped scratch buffers vs per-call heap allocation
+  std::vector<float> local_g;
+  std::vector<int32_t> local_parent;
+  std::vector<uint8_t> local_closed;
+  uint32_t stamp = 0;
+  if (cfg_.reuse_search_buffers) {
+    if (g_score_buf_.size() != n) {
+      g_score_buf_.resize(n);
+      parent_buf_.resize(n);
+      seen_stamp_buf_.assign(n, 0);
+      closed_stamp_buf_.assign(n, 0);
+      search_stamp_ = 0;
+    }
+    if (++search_stamp_ == 0) {
+      std::fill(seen_stamp_buf_.begin(), seen_stamp_buf_.end(), 0);
+      std::fill(closed_stamp_buf_.begin(), closed_stamp_buf_.end(), 0);
+      search_stamp_ = 1;
+    }
+    stamp = search_stamp_;
+  } else {
+    local_g.assign(n, std::numeric_limits<float>::infinity());
+    local_parent.assign(n, -1);
+    local_closed.assign(n, 0);
+  }
+
+  auto isClosed = [&](int32_t idx) -> bool {
+    return cfg_.reuse_search_buffers ? (closed_stamp_buf_[idx] == stamp) : (local_closed[idx] != 0);
+  };
+  auto setClosed = [&](int32_t idx) {
+    if (cfg_.reuse_search_buffers) closed_stamp_buf_[idx] = stamp;
+    else local_closed[idx] = 1;
+  };
+  auto getG = [&](int32_t idx) -> float {
+    if (cfg_.reuse_search_buffers) {
+      return (seen_stamp_buf_[idx] == stamp) ? g_score_buf_[idx] : std::numeric_limits<float>::infinity();
+    }
+    return local_g[idx];
+  };
+  auto setGAndParent = [&](int32_t idx, float g, int32_t p) {
+    if (cfg_.reuse_search_buffers) {
+      seen_stamp_buf_[idx] = stamp;
+      g_score_buf_[idx] = g;
+      parent_buf_[idx] = p;
+    } else {
+      local_g[idx] = g;
+      local_parent[idx] = p;
+    }
+  };
+  auto getParent = [&](int32_t idx) -> int32_t {
+    return cfg_.reuse_search_buffers ? parent_buf_[idx] : local_parent[idx];
+  };
+
+  struct Node {
+    float f;
+    int32_t idx;
+    bool operator>(const Node& o) const { return f > o.f; }
+  };
+  std::priority_queue<Node, std::vector<Node>, std::greater<Node>> open;
+
+  const int32_t start_idx = sr * w + sc;
+  const int32_t goal_idx = gr * w + gc;
+  auto heur = [&](int c, int r) -> float {
+    const float dx = static_cast<float>(c - gc);
+    const float dy = static_cast<float>(r - gr);
+    return std::hypot(dx, dy);
+  };
+
+  setGAndParent(start_idx, 0.0f, -1);
+  open.push({heur(sc, sr), start_idx});
+
+  static constexpr int dc[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+  static constexpr int dr[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+  static constexpr float step_len[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.41421356f, 1.41421356f, 1.41421356f, 1.41421356f};
+
+  int32_t best_reached = start_idx;
+  float best_h = heur(sc, sr);
+  int expanded = 0;
+  const int max_expansions = static_cast<int>(n);
+
+  while (!open.empty() && expanded < max_expansions) {
+    const Node cur = open.top();
+    open.pop();
+    if (isClosed(cur.idx)) continue;
+    setClosed(cur.idx);
+    ++expanded;
+
+    if (cur.idx == goal_idx) {
+      best_reached = goal_idx;
+      break;
+    }
+
+    const int cc = cur.idx % w;
+    const int cr = cur.idx / w;
+    const float h_cur = heur(cc, cr);
+    if (h_cur < best_h) {
+      best_h = h_cur;
+      best_reached = cur.idx;
+    }
+
+    const float g_cur = getG(cur.idx);
+    for (int k = 0; k < 8; ++k) {
+      const int nc = cc + dc[k];
+      const int nr = cr + dr[k];
+      if (nc < 0 || nc >= w || nr < 0 || nr >= h) continue;
+      const int32_t nidx = nr * w + nc;
+      if (isClosed(nidx)) continue;
+
+      const float cell_cost = costmap.cellTraversalCost(nc, nr, ignore_dynamic);
+      const float tent_g = g_cur + step_len[k] * cell_cost;
+      if (tent_g < getG(nidx)) {
+        setGAndParent(nidx, tent_g, cur.idx);
+        open.push({tent_g + heur(nc, nr) * 1.15f, nidx});
+      }
+    }
+  }
+
+  // Reconstruct path (even if only partially reached -> NEVER abort!)
+  std::vector<Eigen::Vector2f> rev;
+  int32_t cur = best_reached;
+  while (cur >= 0) {
+    float wx = 0.f, wy = 0.f;
+    costmap.cellToWorld(cur % w, cur / w, wx, wy);
+    rev.emplace_back(wx, wy);
+    if (cur == start_idx) break;
+    cur = getParent(cur);
+  }
+  if (rev.empty()) return false;
+  std::reverse(rev.begin(), rev.end());
+  rev.front() = start_xy;
+  if (best_reached == goal_idx) rev.back() = goal_xy;
+
+  postProcessPath(rev, costmap, ignore_dynamic, prior_terrain, out_path);
+  out_cost = static_cast<double>(getG(best_reached)) * costmap.resolution();
+  return true;
+}
+
+PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
+                                 const Eigen::Vector2f& goal_xy,
+                                 const LocalCostmap& costmap,
+                                 double now_s,
+                                 const TerrainGrid* prior_terrain) {
+  PlanResult res;
+  const bool goal_changed = (goal_xy - last_goal_).norm() > 0.15f;
+  if (goal_changed) {
+    resetRerouteState();
+    last_goal_ = goal_xy;
+  }
+
+  // 1. Check if start is inside obstacle
+  int sc = 0, sr = 0;
+  if (costmap.worldToCell(start_xy.x(), start_xy.y(), sc, sr) && costmap.isCellOccupied(sc, sr, false)) {
+    res.start_was_in_obstacle = true;
+  }
+
+  // 2. Project occupied goal to nearest safe free cell closest to robot (press tightly against front of enemy!)
+  res.effective_goal = projectGoalToFree(start_xy, goal_xy, costmap, res.goal_projected);
+
+  // 3. Check enemy blocking persistence on active path
+  bool confirmed_blocked = false;
+  if (!active_path_.empty() && isPathBlockedByDynamic(active_path_, costmap, start_xy)) {
+    if (blocked_since_s_ < 0.0) blocked_since_s_ = now_s;
+    if (now_s - blocked_since_s_ >= cfg_.block_confirm_s) confirmed_blocked = true;
+  } else {
+    blocked_since_s_ = -1.0;
+  }
+
+  // 4. Plan with full fused (static + dynamic) costmap
+  std::vector<Eigen::Vector2f> cand_path;
+  double cand_cost = 1e9;
+  bool ok = runAStar(start_xy, res.effective_goal, costmap, /*ignore_dynamic=*/false, prior_terrain, cand_path, cand_cost);
+
+  // If dynamic obstacles drove cost excessively high (completely sealed corridor), also compute static fallback
+  if (!ok || cand_cost > 120.0) {
+    std::vector<Eigen::Vector2f> fb_path;
+    double fb_cost = 1e9;
+    if (runAStar(start_xy, res.effective_goal, costmap, /*ignore_dynamic=*/true, prior_terrain, fb_path, fb_cost) &&
+        fb_cost + 20.0 < cand_cost) {
+      cand_path = std::move(fb_path);
+      cand_cost = fb_cost;
+      res.fallback_ignored_dynamic = true;
+      ok = true;
+    }
+  }
+
+  // 5. Ultimate straight-line breakout fallback if start is deeply buried & A* fails
+  if (!ok || cand_path.size() < 2) {
+    const Eigen::Vector2f grad = costmap.signedGradient(start_xy.x(), start_xy.y());
+    Eigen::Vector2f dir = (grad.norm() > 0.05f) ? Eigen::Vector2f(grad.normalized())
+                                                : Eigen::Vector2f((res.effective_goal - start_xy).normalized());
+    if (!dir.allFinite() || dir.norm() < 0.1f) dir = Eigen::Vector2f(1.f, 0.f);
+    cand_path = {start_xy, start_xy + dir * 0.6f, res.effective_goal};
+    cand_cost = (res.effective_goal - start_xy).norm();
+    res.used_straight_breakout = true;
+  }
+
+  // 6. Re-evaluate active path on CURRENT costmap so hysteresis compares apples-to-apples and detects new walls!
+  const double cur_active_cost = active_path_.empty() ? 1e9 : evaluatePathCost(active_path_, costmap, start_xy);
+  if (active_path_.empty() || goal_changed || confirmed_blocked ||
+      cand_cost < cur_active_cost * (1.0 - cfg_.reroute_hysteresis_ratio)) {
+    if (confirmed_blocked && !active_path_.empty()) {
+      res.rerouted_around_block = true;
+    }
+    active_path_ = cand_path;
+    active_path_cost_ = cand_cost;
+  } else {
+    active_path_cost_ = cur_active_cost;
+  }
+
+  res.path = active_path_;
+  res.path_cost = active_path_cost_;
+  if (res.used_straight_breakout) res.status = "STRAIGHT_BREAKOUT";
+  else if (res.start_was_in_obstacle) res.status = "START_ESCAPE";
+  else if (res.rerouted_around_block) res.status = "REROUTED_BLOCKED";
+  else if (res.fallback_ignored_dynamic) res.status = "FALLBACK_STATIC";
+  else if (res.goal_projected) res.status = "GOAL_PROJECTED";
+  else res.status = "OK";
+
+  return res;
+}
+
+}  // namespace sentry_nav_core

@@ -1,0 +1,186 @@
+#pragma once
+
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+#include <cstdint>
+#include <vector>
+
+#include "sentry_nav_core/tactical_mask.hpp"
+#include "sentry_nav_core/terrain_grid.hpp"
+
+namespace sentry_nav_core {
+
+struct CostmapConfig {
+  float arena_length_m = 12.0f;
+  float arena_width_m = 8.0f;
+  float grid_resolution_m = 0.05f;
+  float grid_padding_m = 0.50f;
+  float chassis_width_m = 0.594f;
+  float self_filter_margin_m = 0.04f;
+  float obstacle_ttl_s = 0.8f;
+  float near_override_radius_m = 3.0f;
+  float obs_z_min_m = 0.06f;
+  float normal_obs_z_max_m = 0.21f;
+  float duck_obs_z_max_m = 0.21f;
+  float gimbal_height_m = 0.20f;  // Overridden to 0.05m from navigation.yaml (URDF gimbal_nav height)
+  float overhead_check_radius_m = 0.60f;
+  float overhead_z_min_m = 0.22f;
+  float overhead_z_max_m = 0.45f;
+  int overhead_min_points = 6;
+  float unknown_cell_cost = 2.0f;
+  float no_go_soft_cost = 50.0f;
+  float dynamic_block_cost = 80.0f;
+  float inflation_radius_m = 0.65f;
+  bool reuse_edt_buffers = true;
+  bool cache_unchanged_esdf = true;
+};
+
+struct MovingObstacle {
+  Eigen::Vector2f pos{0.f, 0.f};
+  Eigen::Vector2f vel{0.f, 0.f};
+  float radius_m = 0.25f;
+};
+
+/// Fused map-frame grid with:
+/// - odom-consistent dynamic obstacle aging + 3D height-checked ray clearing (fix #17 & #19)
+/// - static layer caching + spurious flying-point noise filter + moving cluster velocity tracking
+/// - true Signed ESDF via dual O(N) Felzenszwalb EDT (fix #20)
+/// - flush-edge overlapping disk cover for square footprint (fix #06)
+class LocalCostmap {
+public:
+  void configure(const CostmapConfig& cfg);
+  /// Live-update unified obstacle height ceiling (applies regardless of ducked state) and purge stale higher cells.
+  void setObsZMax(float z_max_m);
+  float obsZMax() const { return cfg_.normal_obs_z_max_m; }
+
+  /// Update live dynamic layer (in continuous odom frame, mapped cleanly via T_map_odom),
+  /// fuse with cached prior TerrainGrid, track moving dynamic clusters, and rebuild true Signed ESDF.
+  /// When ingest_new_cloud==false, skips cloud re-projection (prevents turret-sweep ghosting & saves CPU!).
+  void update(double now_s,
+              const Eigen::Isometry3d& T_map_odom,
+              const Eigen::Isometry3d& T_odom_gimbal,
+              double yaw_base_map,
+              const std::vector<Eigen::Vector3f>& cloud_in_gimbal,
+              const TerrainGrid* prior_terrain,
+              bool use_prior,
+              bool ducked,
+              bool ingest_new_cloud = true,
+              const Eigen::Isometry3d* T_odom_gimbal_cloud = nullptr);
+
+  int width() const { return width_; }
+  int height() const { return height_; }
+  float resolution() const { return res_; }
+  float originX() const { return origin_x_; }
+  float originY() const { return origin_y_; }
+
+  bool worldToCell(float x, float y, int& col, int& row) const;
+  void cellToWorld(int col, int row, float& x, float& y) const;
+
+  /// True Signed ESDF query (bilinearly interpolated): >0 outside, <0 inside obstacles!
+  float signedDistance(float x, float y) const;
+  /// Smooth outward gradient of Signed ESDF (valid even deep inside obstacles!).
+  Eigen::Vector2f signedGradient(float x, float y) const;
+
+  /// Conservative swept-square ESDF clearance:
+  /// - Free spinning (spin_sweep_rad >= pi/2): single circle d(x,y) - 0.420m
+  /// - Aligned: 3x3 uniform disk cover (9 disks, radius 0.140m) -> mathematically zero thin-pillar miss!
+  float sweptSquareClearance(float x, float y, float yaw_base, float spin_sweep_rad) const;
+
+  /// Cell traversal cost for Always-Plan A* (fused static + dynamic + soft NO_GO + optimistic unknown).
+  float cellTraversalCost(int col, int row, bool ignore_dynamic = false) const;
+  bool isCellOccupied(int col, int row, bool ignore_dynamic = false) const;
+  bool isCellDynamicOccupied(int col, int row) const;
+  bool isCellTunnel(int col, int row) const;
+  bool isCellSoftNoGo(int col, int row) const;
+  bool lastEdtSkipped() const { return last_edt_skipped_; }
+
+  /// Multi-layer 64-bit bitmask timed tactical soft zones (never makes cells impassable).
+  bool setTacticalCircle(const std::string& name, const Eigen::Vector2f& center_world,
+                         float radius_m, double now_s, double ttl_s = 3.0, float soft_cost = 40.0f);
+  bool setTacticalPolygon(const std::string& name, const std::vector<Eigen::Vector2f>& poly_world,
+                          double now_s, double ttl_s = 0.0, float soft_cost = 40.0f);
+  bool clearTacticalZone(const std::string& name);
+  void clearAllTacticalZones();
+  const TacticalBitMask& tacticalMask() const { return tactical_mask_; }
+
+  /// Gate B: overhead clearance metrics around robot.
+  bool overheadClearNow() const { return overhead_clear_now_; }
+  bool overheadSawOpenAbove() const { return overhead_saw_open_above_; }
+  int overheadHitCount() const { return overhead_hit_count_; }
+
+  /// Raw buffers for WebUI visualization / report generation.
+  const std::vector<uint8_t>& fusedOccupied() const { return fused_occ_; }
+  const std::vector<uint8_t>& dynamicOccupied() const { return dyn_occ_; }
+  const std::vector<float>& signedEsdf() const { return signed_esdf_; }
+  const std::vector<MovingObstacle>& movingObstacles() const { return moving_obstacles_; }
+
+private:
+  void computeDualSignedEdt(const std::vector<uint8_t>& occ, std::vector<float>& out_signed);
+  void rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, bool use_prior);
+  void updateMovingObstacleTracks(double now_s, const Eigen::Vector2f& robot_xy);
+
+  CostmapConfig cfg_;
+  int width_ = 0;
+  int height_ = 0;
+  float res_ = 0.05f;
+  float origin_x_ = -0.5f;
+  float origin_y_ = -0.5f;
+
+  // Odom-consistent storage: ring of live obstacle points in odom frame with TTL + 3D ray clearing
+  struct OdomDynCell {
+    double last_hit_s = -1e9;
+    double last_raw_s = -1e9;  // timestamp of last single hit for 2-frame temporal noise confirmation
+    float z_top = 0.f;
+  };
+  // Odom-frame grid anchored at initial odom pose (covers 64x64m around arena cleanly)
+  float odom_origin_x_ = -32.0f;
+  float odom_origin_y_ = -32.0f;
+  int odom_w_ = 0;
+  int odom_h_ = 0;
+  std::vector<OdomDynCell> odom_dyn_;
+  std::vector<double> odom_cleared_s_;
+
+  // Static cache (rebuilt ONLY when prior_terrain or use_prior changes -> 3-5x faster on RMUC!)
+  const TerrainGrid* cached_terrain_ptr_ = nullptr;
+  int cached_terrain_w_ = -1;
+  int cached_terrain_h_ = -1;
+  bool cached_use_prior_ = false;
+  bool static_cache_valid_ = false;
+  std::vector<uint8_t> static_base_occ_;
+
+  // Map-frame fused layers rebuilt each tick
+  std::vector<uint8_t> static_occ_;
+  std::vector<uint8_t> dyn_occ_;
+  std::vector<uint8_t> fused_occ_;
+  std::vector<uint8_t> soft_nogo_;
+  std::vector<uint8_t> unknown_mask_;
+  std::vector<uint8_t> tunnel_mask_;
+  std::vector<float> signed_esdf_;
+  std::vector<float> static_signed_esdf_;
+  std::vector<uint8_t> prev_fused_occ_;
+  bool esdf_cache_valid_ = false;
+  bool last_edt_skipped_ = false;
+  bool last_use_prior_ = true;
+
+  // Reusable EDT scratch buffers (eliminates per-tick heap allocs on RMUC 28x15m)
+  std::vector<float> edt_tmp_;
+  std::vector<float> edt_d_out_;
+  std::vector<float> edt_d_in_;
+  std::vector<float> edt_f_;
+  std::vector<float> edt_d_;
+  std::vector<float> edt_z_;
+  std::vector<int> edt_v_;
+
+  // 64-bit bitmask timed tactical soft-zone layers
+  TacticalBitMask tactical_mask_;
+
+  // Lightweight dynamic obstacle cluster velocity tracker (for oncoming-robot predictive MPPI!)
+  std::vector<MovingObstacle> moving_obstacles_;
+  double last_track_s_ = -1.0;
+
+  bool overhead_clear_now_ = true;
+  bool overhead_saw_open_above_ = true;
+  int overhead_hit_count_ = 0;
+};
+
+}  // namespace sentry_nav_core

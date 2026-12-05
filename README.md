@@ -1,62 +1,66 @@
-# yang_nav
+# yang_nav v2 — RoboMaster 哨兵自主导航重构栈
 
-Ubuntu 24.04 / ROS 2 Jazzy 机器人导航工作区。单雷达或双雷达与 IMU 提供定位，人工标注的地形提供静态通行约束，Nav2 根据实时障碍规划和控制，最终速度送往 Gazebo 或真车底盘。
+面向 RoboMaster 比赛实车（RMUL 12×8m / RMUC 28×15m）的高鲁棒、永不拒航、永不死锁单进程 ROS 2 Jazzy 导航架构。彻底移除 Nav2 黑盒链路，以统一自研 C++20 引擎、低空对称先验匹配、纯物理四步过洞与响应式 7 标签页 WebUI 指挥中心为核心。
 
-[使用手册：真车与仿真启动、发送目标、启动后自动导航、建图、录包和地形标注](docs/user-guide.md)
+> 完整需求与技术实施方案见 [docs/refactor_plan_v2.md](docs/refactor_plan_v2.md)，真实 STM32H723 USB CDC 串口联调协议清单见 [docs/mcu_protocol_todo.md](docs/mcu_protocol_todo.md)。
 
-[WebUI 导航工作台：局域网访问、启停、无 UWB 全局重定位、调参和录包](docs/web-ui.md)
+---
 
-## 目录与入口
+## 核心架构特性
 
-| 目录 | 职责 | 阅读入口 |
-| --- | --- | --- |
-| `src/platform/` | 机器人 URDF、Gazebo 数据源、真车底盘通信 | [机器人描述](src/platform/sentry_description/README.md)、[仿真](src/platform/sentry_gazebo/README.md)、[底盘接口](src/platform/chassis_comm/README.md) |
-| `src/localization/` | 雷达驱动与融合、外参标定、激光惯性前端、定位或建图后端、组合启动 | [定位入口](src/localization/README.md) |
-| `src/navigation/` | 地形制作与观测、Nav2 插件、行为树、速度安全门 | [地形](src/navigation/nav_terrain/README.md)、[插件](src/navigation/nav_behaviors/README.md)、[导航启动](src/navigation/nav_bringup/launch/navigation.launch.py) |
-| `src/mapping/` | 离线优化关键帧位姿、过滤动态点、重建地图包 | [离线优化器](src/mapping/offline_mapping_optimizer/README.md) |
-| `tools/` | 跨包启动、录包、诊断、仿真及导航回归 | [工具索引](tools/README.md) |
+1. **单进程零拷贝 ROS 2 Jazzy 容器（`nav_bringup`）**：
+   - 将 `pnav_localizer`、`sentry_nav_core`、`chassis_comm` 与 `zlio` 全部装载进同一个 `component_container_mt`（启用 `use_intra_process_comms:=true`），强制 `ROS_LOCALHOST_ONLY=1` 根治赛场双网卡 DDS 掉包断联。
+2. **LIO 前端与匹配后端点云严格解耦**：
+   - **ZLIO 前端绝不做高度过滤**（完整保留赛场高空屋顶与围墙结构，防止车群遮挡退化），新增物理速度/跳变熔断（`>5.0 m/s` 或 `>0.40 m`）触发自主热恢复。
+   - **`pnav_localization`（零 GTSAM/PCL 依赖，纯 Eigen3+nanoflann+OpenMP）**：仅在先验匹配与后台 `auto_map` 阶段做场内低空对称带通（RMUL 默认 `0.08~0.50 m`，RMUC 可设 `1.00 m`），采用杠杆臂归一化 Partial-Rank Huber 点到面 ICP；实车 RMUL 包验证内点率 **99%，RMSE 3.6 cm**。
+3. **Always-Plan 全局 A\* + 50Hz 独立 C++20 Omni-MPPI（`sentry_nav_core`）**：
+   - 连续状态流伺服追踪最新 `(goal_x, goal_y)`（允许 `(0, 0)`，到达 `<0.15 m` 零平移保持小陀螺，被撞离 `>0.25 m` 自动回位）。
+   - 起点陷障沿双次 EDT Signed ESDF 梯度强制脱困、目标被占自动 BFS 代理贴近、敌车堵路自动换路（含 15% 代价迟滞防抖）。
+   - **2-DOF / 3-DOF 双态 MPPI**：普通巡航 2-DOF `(vx, vy)` 零角速度不干扰小陀螺；过洞/上坡自动切换 3-DOF `(vx, vy, wr)`，利用正方形底盘 90° 四向对称（最大对准转角 `≤45°`）行进间平滑对齐。
+   - **纯物理四步过洞 + 双门控**：`±1.0 m` 外扩先验触发 → 缩头（240 mm）后障碍上限降至 `0.21 m`（250 mm 洞顶自动消失、真实洞壁留存）→ `3.0 m` 近场三维高度校验射线清除自动覆盖漂移先验墙 → 20 圆盘平齐边界足迹 ESDF 自动居中；门控 A 过洞暂停后台 ICP，门控 B 要求车尾全出洞且头顶连续 `0.30 s` 无遮挡方可抬头。
+4. **C++20 极简串口通信（`chassis_comm` v2）**：
+   - 下行 `0xA3`（24B @ 100Hz）：`gimbal_nav` 系 `(vx, vy)` + `wr` + 显式 `yaw_mode`（`0=FREE_SPIN, 1=NAV_WR, 2=TUNNEL_DUCK`）+ `(self_x, self_y)`；由 STM32H723 本地 1kHz 投影解算四轮，消除 120 RPM 小陀螺串口延迟螺旋漂移。
+   - 上行 `0xA4`（16B @ 100-200Hz）：`goal_valid` + `yaw_enc` + `(goal_x, goal_y)`。
+5. **7 标签页响应式 WebUI（PC + 手机）**：
+   - 概览与状态机拓扑（实时 SVG 状态机图 + 阻断定位）、定位与三色匹配叠加（灰/绿/红）、地图与半场 180° 自动对称拼接、**WebUI 地形标注编辑器**（保留并修复 250 mm 洞高阈值）、串口/udev 绑定与仿真一键回归、配置模板编辑、日志/诊断 ZIP 打包与四件套可视化评测报告直览。
 
-跨包调用链、话题和数据格式见[系统架构](docs/architecture.md)。`maps/` 和 `bags/` 存放本机地图与录包，`.deps/` 存放工作区依赖，`build/`、`install/`、`log/` 由 colcon 生成。
+---
 
-## 构建与检查
+## 目录与配置规范
 
-在 Ubuntu 工作区根目录执行，车上为 `/home/potential/yang_nav`。首次准备环境需要 ROS 2 Jazzy、Nav2、Gazebo Harmonic、Livox-SDK2 和地图优化依赖。离线优化器使用 GTSAM 4.2 与项目内固定版本的 gtsam_points。[定位依赖](src/localization/README.md)、[优化器依赖](src/mapping/offline_mapping_optimizer/README.md)
+- `config/*.default.yaml`：受 Git 跟踪的默认配置模板（`hardware` / `navigation` / `sim` / `system`）。
+- `config/*.yaml`：本机实车配置（`.gitignore` 忽略），首次运行 `cli.sh` 自动从模板复制生成。
+- `maps/cad_rmul/`：由 `tools/cad_map/cad_map_builder.py` 直接从 `RMUL2027_3V3_V1.0.0.step` 生成的低空先验点云与 `PNAVTRN2` 地形网格。
+- `logs/`：按会话分目录的断电安全异步黑匣子日志与 `auto_map.pcd`（`.gitignore` 忽略）。
 
-```bash
-source /opt/ros/jazzy/setup.bash
-bash tools/install_offline_optimizer_deps.sh  # 首次安装 gtsam_points
-colcon list --base-paths src
-MAKEFLAGS=-j4 CMAKE_BUILD_PARALLEL_LEVEL=4 colcon build --base-paths src \
-  --symlink-install --parallel-workers 1 \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-source install/setup.bash
-python3 tools/check_bringup_params.py
-ROS_DOMAIN_ID=157 QT_QPA_PLATFORM=offscreen colcon test --base-paths src \
-  --executor sequential --return-code-on-test-failure
-colcon test-result --verbose
-```
+---
 
-从旧目录布局迁移时先移开旧 `build/` 和 `install/` 再构建。CMake 缓存和 symlink 安装都记录了源码路径。构建发现范围固定为 `src/`，其他目录可能带有快照或同名上游包。
-
-## 运行导航
-
-仿真使用三个已加载 ROS 和工作区环境的终端。下面的例子使用 RMUC 场地，要求 `maps/sim` 下有与出生位置、传感器配置匹配的先验地图及地形导出。
+## 快速上手
 
 ```bash
-ros2 launch sentry_gazebo sim.launch.py arena:=rmuc uwb:=true               # 终端 1
-ros2 launch bringup sim.launch.py lidar:=dual mode:=localization           # 终端 2
-bash tools/start_navigation.sh terrain_dir:=maps/sim/terrain rviz:=true    # 终端 3
+# 1. 初始化本机配置并编译（强制 ROS_LOCALHOST_ONLY=1）
+bash cli.sh init-config
+bash cli.sh build
+
+# 2. 运行全套回归验证（单元测试 + 6 场景闭环仿真 + 实车包低空定位 + WebUI + 单进程容器）
+bash cli.sh test --fast
+bash cli.sh test --full
+
+# 3. 启动 7 标签页响应式 WebUI 指挥中心（默认端口 8080）
+bash cli.sh run-web
+
+# 4. 直接启动单进程 ROS 2 导航容器（sim 模式或 real 串口模式）
+bash cli.sh run-nav transport:=sim
+bash cli.sh run-nav transport:=serial
+
+# 5. 从 CAD STEP 重建先验低空地图与 2.5D 地形网格
+~/.venvs/nav-terrain/bin/python tools/cad_map/cad_map_builder.py \
+  --mesh maps/field_models/RMUL2027_3V3_V1.0.0.step \
+  --out maps/cad_rmul
 ```
 
-真车数据源由 `bringup real.launch.py` 启动，包含底盘串口节点。准备好车上驱动、外参、串口和对应的先验地图后使用 `profile:=real` 启动导航。只检查参数时用 `ros2 launch bringup real.launch.py --show-args` 或 `bash tools/start_navigation.sh --dry-run profile:=real`。
+## 可视化评测报告
 
-定位已启动后，下面的命令会启动导航，等待就绪并自动前往地图坐标 `(1, 1.5)`，到达朝向为 0 弧度：
-
-```bash
-bash tools/start_navigation.sh profile:=real terrain_dir:=maps/real/site_a_001 \
-  goal_x:=1.0 goal_y:=1.5 goal_yaw:=0.0
-```
-
-地图路径按场地修改。已有导航时，用 `ros2 run nav_bringup send_goal.py 1.0 1.5 --yaw 0.0` 发送目标。[目标坐标、Action 调用与取消](docs/user-guide.md#3-发送导航目标)
-
-回归使用独立 ROS domain 和输出目录。软件闭环、场地物理与真车验收各有对应的输入和判定条件。[导航回归](tools/nav_regress/README.md)、[定位仿真](tools/sim_tests/README.md)
+运行 `bash cli.sh test --fast` 后，自动生成并可在 WebUI「测试报告」标签页直览：
+- Phase 1 实车 RMUL 包低空匹配叠加图：`tests/reports/phase1_localization/rmul_real_bag_match_overlay.png`
+- Phase 2 六大核心场景四件套报告：`tests/reports/phase2_sim/report.html`（含全局轨迹叠加、关键帧快照、误差/速度曲线与动态回放 GIF）

@@ -42,9 +42,21 @@ void setResetBoundary(localization_interfaces::srv::ResetFrontend::Response& res
 }
 }  // namespace
 
+namespace {
+rclcpp::NodeOptions mergeNodeOptions(rclcpp::NodeOptions opts) {
+    opts.automatically_declare_parameters_from_overrides(true);
+    return opts;
+}
+}  // namespace
+
 /// 创建里程计对象和 ROS 传输接口。
-OdometryNode::OdometryNode() : Node("zlio", parameterFileOptions()) {
+OdometryNode::OdometryNode(const rclcpp::NodeOptions& options)
+    : Node("zlio", mergeNodeOptions(options)) {
     loadParameters();
+    if (has_parameter("guard.max_valid_speed_mps"))
+        max_valid_speed_mps_ = get_parameter("guard.max_valid_speed_mps").as_double();
+    if (has_parameter("guard.max_single_step_jump_m"))
+        max_single_step_jump_m_ = get_parameter("guard.max_single_step_jump_m").as_double();
     auto prepared = prepareInput();
     odometry_ = std::move(prepared.odometry);
     predictor_ = std::move(prepared.predictor);
@@ -443,11 +455,36 @@ void OdometryNode::recoverInput() {
             request.transaction_id = request.target_epoch;
             localization_interfaces::srv::ResetFrontend::Response response;
             reset(request, response);
-            if (response.outcome != response.COMPLETED)
-                fail("automatic input recovery failed: " + response.message);
+            if (response.outcome != response.COMPLETED) {
+                RCLCPP_WARN(get_logger(), "Warm recovery returned %s; falling back to clean cold re-init (epoch %lu)",
+                            response.message.c_str(), epoch_ + 1);
+                ++epoch_;
+                auto prepared = prepareInput();
+                odometry_ = std::move(prepared.odometry);
+                predictor_ = std::move(prepared.predictor);
+                queue_ = std::move(prepared.queue);
+                has_posterior_ = false;
+                sequence_ = 0;
+                startInput();
+                publishSession();
+            }
         }
     } catch (const std::exception& error) {
-        fail(std::string("input recovery failed: ") + error.what());
+        RCLCPP_WARN(get_logger(), "Input recovery exception (%s); performing clean cold restart instead of halting",
+                    error.what());
+        try {
+            ++epoch_;
+            auto prepared = prepareInput();
+            odometry_ = std::move(prepared.odometry);
+            predictor_ = std::move(prepared.predictor);
+            queue_ = std::move(prepared.queue);
+            has_posterior_ = false;
+            sequence_ = 0;
+            startInput();
+            publishSession();
+        } catch (const std::exception& fatal_err) {
+            fail(std::string("cold restart also failed: ") + fatal_err.what());
+        }
     }
 }
 
@@ -473,8 +510,26 @@ void OdometryNode::collect(bool flush) {
         has_posterior_ = true;
     }
     const auto results = odometry_->processAvailable(flush);
-    if (!results.empty())
-        commit(results.back().estimate);
+    if (!results.empty()) {
+        const auto& last_est = results.back().estimate;
+        const bool finite_ok =
+            last_est.state.pose.position.allFinite() && last_est.state.velocity.allFinite();
+        const double speed = finite_ok ? last_est.state.velocity.norm() : 1e9;
+        const double jump = (finite_ok && has_last_valid_pos_)
+                                ? (last_est.state.pose.position - last_valid_pos_).norm()
+                                : 0.0;
+        if (!finite_ok || speed > max_valid_speed_mps_ || jump > max_single_step_jump_m_) {
+            RCLCPP_WARN(get_logger(),
+                        "ZLIO physical fuse triggered (speed=%.2f m/s, jump=%.2f m); warm recovering",
+                        speed, jump);
+            has_last_valid_pos_ = false;
+            interruptInput("ZLIO physical velocity/jump fuse triggered");
+            return;
+        }
+        last_valid_pos_ = last_est.state.pose.position;
+        has_last_valid_pos_ = true;
+        commit(last_est);
+    }
     for (const auto& result : results) {
         localization_interfaces::msg::FrontendFrame message;
         message.instance_id = reset_cache_.frontendInstanceId();

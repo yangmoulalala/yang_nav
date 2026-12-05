@@ -1,20 +1,22 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>chassis_comm</name>
-  <version>0.1.0</version>
-  <description>MiniPC A3 navigation commands and A4 big-yaw encoder/target feedback.</description>
-  <maintainer email="yang@todo.todo">yang</maintainer>
+  <version>2.0.0</version>
+  <description>C++20 v2 MiniPC-STM32H723 USB-CDC and simulation chassis bridge (gimbal_nav vx/vy + wr + yaw_mode).</description>
+  <maintainer email="yang@yang-nav.local">yang</maintainer>
   <license>MIT</license>
+
   <buildtool_depend>ament_cmake</buildtool_depend>
-  <buildtool_depend>ament_cmake_python</buildtool_depend>
-  <exec_depend>rclpy</exec_depend>
-  <exec_depend>geometry_msgs</exec_depend>
-  <exec_depend>std_msgs</exec_depend>
-  <exec_depend>tf2_ros_py</exec_depend>
-  <exec_depend>python3-serial</exec_depend>
-  <exec_depend>launch</exec_depend>
-  <exec_depend>launch_ros</exec_depend>
-  <test_depend>ament_cmake_pytest</test_depend>
+
+  <depend>rclcpp</depend>
+  <depend>rclcpp_components</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>yaml-cpp</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
   <export>
     <build_type>ament_cmake</build_type>
   </export>

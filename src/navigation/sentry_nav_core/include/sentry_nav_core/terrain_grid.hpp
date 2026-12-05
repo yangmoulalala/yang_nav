@@ -1,0 +1,70 @@
+#pragma once
+
+#include <Eigen/Core>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace sentry_nav_core {
+
+enum TerrainLabel : uint8_t {
+  TERRAIN_FLAT = 0,
+  TERRAIN_OBSTACLE = 1,
+  TERRAIN_SLOPE = 2,
+  TERRAIN_STEP_L1 = 3,
+  TERRAIN_STEP_L2 = 4,
+  TERRAIN_FLY_SLOPE = 5,
+  TERRAIN_STEP_HIGH = 6,
+  TERRAIN_TUNNEL = 7,
+  TERRAIN_UNDULATION = 8,
+  TERRAIN_UNKNOWN = 255
+};
+
+/// Offline 2.5D terrain map loaded from terrain.bin (PNAVTRN2) in self_field frame.
+class TerrainGrid {
+public:
+  bool loadBin(const std::string& path, std::string* error = nullptr);
+  bool empty() const { return width_ == 0 || height_ == 0; }
+
+  /// Create a flat synthetic terrain grid (useful for unit tests and no-prior mode).
+  void createSynthetic(int width, int height, float resolution, float origin_x, float origin_y);
+  void setRect(float xmin, float ymin, float xmax, float ymax, TerrainLabel label,
+               float z_ground = 0.0f, float clearance = 1e6f, float dir_rad = 0.0f);
+  void rebuildTunnelTrigger(float margin_m);
+
+  int width() const { return width_; }
+  int height() const { return height_; }
+  float resolution() const { return resolution_; }
+  float originX() const { return origin_x_; }
+  float originY() const { return origin_y_; }
+  float tunnelTriggerMargin() const { return tunnel_trigger_margin_m_; }
+
+  bool worldToCell(float x, float y, int& col, int& row) const;
+  TerrainLabel labelAt(float x, float y) const;
+  float groundZAt(float x, float y, float fallback_z = 0.0f) const;
+  /// Conservative ground elevation check: min of center cell and local measured floor (never swallows low obstacles!).
+  float conservativeGroundZ(float x, float y, float local_floor_z) const;
+  float clearanceAt(float x, float y) const;
+  float axisAt(float x, float y) const;
+
+  bool inTunnelTrigger(float x, float y) const;
+  /// Check if full chassis footprint envelope (half_extent) is completely outside tunnel trigger + extra hysteresis.
+  bool bodyCompletelyOutsideTunnel(float x, float y, float extra_margin_m) const;
+  bool inSlopeRegion(float x, float y, float margin_m = 0.0f) const;
+
+private:
+  int width_ = 0;
+  int height_ = 0;
+  float resolution_ = 0.05f;
+  float origin_x_ = 0.0f;
+  float origin_y_ = 0.0f;
+  float tunnel_trigger_margin_m_ = 1.0f;
+
+  std::vector<uint8_t> label_;
+  std::vector<uint8_t> tunnel_trigger_;
+  std::vector<float> z_ground_;
+  std::vector<float> clearance_;
+  std::vector<float> dir_rad_;
+};
+
+}  // namespace sentry_nav_core

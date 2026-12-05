@@ -58,8 +58,8 @@ zlio:
       wait_for_start: false
       # 重置模式：warm 保留速度、倾角与零偏，cold 始终重新初始化。
       reset_mode: warm
-      # 运行中输入中断是否交由后端协调重置。
-      coordinated_reset: true
+      # 运行中输入中断由前端自主热恢复，后端无缝锚定新代次（避免跨节点重置死锁）。
+      coordinated_reset: false
 
     # 传感器参数。
     sensor:
@@ -88,8 +88,8 @@ zlio:
       fallback_sample_size: 0.05
       # 触发细采样的点数界限。
       minimum_sampled_points: 1000
-      # 最弱方向的平面法向支撑下限，无量纲。
-      minimum_directional_support: 15.0
+      # 最弱方向的平面法向支撑下限，无量纲（放宽以适应空旷赛场快速初始化）。
+      minimum_directional_support: 8.0
       # 粗／细阶段的相对代价变化收敛限值。
       relative_cost_tolerance: [0.05, 0.01]
       # 启动粗配准与临时惯性传播参数。

@@ -1,309 +1,679 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>yang_nav 工作台</title>
-  <link rel="stylesheet" href="/style.css">
-  <script defer src="/app.js"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>哨兵自主导航指挥台</title>
+  <link rel="stylesheet" href="/v2.css">
+  <script defer src="/v2.js"></script>
   <script defer src="/terrain.js"></script>
 </head>
 <body>
-  <aside class="sidebar">
-    <a class="brand" href="#overview"><span class="compass" aria-hidden="true">⌖</span><span>yang_nav<small>导航工作台</small></span></a>
-    <nav aria-label="工作台导航">
-      <a href="#overview">运行工作台</a>
-      <a href="#optimizer">离线地图优化</a>
-      <a href="#terrain">地形标注</a>
-      <a href="#tuning">参数调整</a>
-    </nav>
-    <div class="side-footer"><span id="connection" class="pill">连接中</span><span id="domain">ROS 2</span></div>
-  </aside>
-  <main>
-    <section id="overview">
-      <header class="section-head">
-        <div><p class="eyebrow" id="active-profile">运行控制</p><h1>运行工作台</h1><small id="real-operation-hint" class="warn" hidden>真车操作点击即执行；请先确认周围安全，关闭全部前请停稳。</small></div>
-        <div class="actions"><button data-action="stack/stop">关闭全部</button><button class="primary" data-action="stack/start">启动系统</button></div>
-      </header>
-      <nav class="overview-nav" aria-label="运行工作台区块">
-        <a href="#setup">模式与地图</a>
-        <a href="#mapping-points">建图标点（家 / 目标点）</a>
-        <a href="#recording">录包与 Foxglove</a>
-        <a href="#logs">运行日志</a>
-      </nav>
-      <section class="metrics" aria-label="运行概览">
-        <article class="metric"><label>定位状态</label>
-          <div class="loc-readout" role="status"><strong id="loc-status">—</strong><span id="loc-trust">等待定位数据</span></div>
-          <span id="match-elapsed" class="numeric" hidden></span><a id="match-logs" href="#logs" hidden>查看定位日志</a>
-          <button id="match-stop" data-action="stack/stop" hidden>终止匹配并关闭程序</button>
-          <button id="match-preview" type="button" hidden>预览匹配参考点</button>
-          <button id="match-start-localization" type="button" data-action="process/localization/start" hidden>仅启动定位（使用参考点）</button>
-          <button id="match-apply" type="button" hidden>将参考点设为当前位置</button>
-          <small id="match-apply-hint" role="status" hidden></small>
-          <small id="match-reference" hidden></small>
-          <img id="match-map-image" alt="白色十字为人工选用的匹配参考点" hidden>
-        </article>
-        <article class="metric"><label>地图位姿</label><strong class="numeric" id="pose">—</strong><span id="yaw">x / y · m</span></article>
-        <article class="metric"><label>实测 / 指令速度</label><strong class="numeric" id="speed">— / —</strong><span id="velocity">m/s</span></article>
-        <article class="metric"><label>Nav2 / 底盘反馈</label><strong id="nav2">—</strong><span id="chassis">等待状态</span></article>
-        <article class="metric"><label>串口地点指令（A4 · 只读）</label><strong id="serial-target">—</strong><span id="serial-target-detail">等待 A4 上行</span>
-          <label class="serial-intents"><input type="checkbox" id="serial-intents" disabled><span>串口意图导航</span><span class="pill" id="serial-intents-state">—</span></label>
-        </article>
-        <article class="metric"><label>串口下发速度（A3）</label><strong class="numeric" id="serial-speed">—</strong><span id="serial-speed-detail">暂无 A3 下发</span></article>
-      </section>
-      <div class="grid">
-        <article class="panel process-panel"><header><h2>进程管理</h2></header><div id="processes"></div></article>
-        <article class="panel"><header><h2>地图与控制</h2></header>
-          <div class="operation"><div><b>全局重定位</b><small>在整张先验地图中搜索。操作前请停止 Nav2 和车辆。</small></div><button data-action="relocalize">触发</button></div>
-          <div class="operation"><div><b>保存地图</b><small>将当前建图结果写入配置中的输出目录，覆盖已有结果。</small></div><button data-action="save_map">保存</button></div>
-          <form id="goal-form" class="goal-form"><b>导航目标 <small>map 坐标 · m</small></b>
-            <small>发送真车目标前，请确认行驶区域安全。</small>
-            <div class="pair"><label>X<input name="x" type="number" step="any" required></label><label>Y<input name="y" type="number" step="any" required></label></div>
-            <div class="actions"><button type="button" data-action="cancel_goal">取消目标</button><button class="primary" id="send-goal" type="submit">发送目标</button></div>
-          </form>
-        </article>
+  <header class="topbar">
+    <div class="brand">
+      <span>哨兵自主导航指挥台</span>
+      <span class="badge">单进程引擎 · 本机回环</span>
+    </div>
+    <div class="lamps">
+      <span class="lamp"><span id="lamp-sensor" class="dot"></span>雷达与惯导</span>
+      <span class="lamp"><span id="lamp-chassis" class="dot"></span>底盘通信</span>
+      <span class="lamp"><span id="lamp-localization" class="dot"></span>定位状态</span>
+      <span class="lamp"><span id="lamp-navigation" class="dot"></span>导航控制</span>
+      <span class="lamp"><span id="lamp-bag" class="dot"></span><span id="lamp-bag-text">自动录包</span></span>
+    </div>
+    <div class="top-actions">
+      <button id="btn-auto-record" class="ok" onclick="toggleAutoRecord()" title="开启后每次启动定位导航会自动记录黑匣子日志与 10 秒分段防断电数据包">自动日志与录包：开</button>
+      <button id="btn-lock" class="ok" onclick="toggleLock()">已解锁（可行驶）</button>
+      <select id="sim-arena-select" class="sim-arena-select" onchange="setSimArena(this.value)" aria-label="仿真场地选择" title="选择 Gazebo 仿真启动的赛场世界（RMUL 3v3 / RMUC 7v7）">
+        <option value="rmul">仿真场地：RMUL (3v3)</option>
+        <option value="rmuc">仿真场地：RMUC (7v7)</option>
+      </select>
+      <button id="btn-start-gz" class="primary" onclick="startStack('gazebo')" title="启动真实 Gazebo Harmonic 三维物理引擎、GPU 雷达与导航栈">启动 Gazebo 仿真</button>
+      <button id="btn-start-real" onclick="startStack('real')">启动真车系统</button>
+      <button id="btn-stop" class="danger" onclick="stopStack()">停止系统</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tab-bar">
+    <button class="tab-btn active" data-tab="overview">总览与定位匹配</button>
+    <button class="tab-btn" data-tab="map">地图与离线优化</button>
+    <button class="tab-btn" data-tab="terrain">地形标注</button>
+    <button class="tab-btn" data-tab="config">参数配置</button>
+    <button class="tab-btn" data-tab="logs">日志与报告</button>
+  </nav>
+
+  <main class="container">
+    <!-- 1. 总览与定位匹配（已合并总览与定位匹配页面） -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="grid grid-2" style="margin-bottom:14px">
+        <div class="card">
+          <h3>实时状态机拓扑 <span id="nav-state-pill" class="badge">待机</span></h3>
+          <svg class="fsm-svg" viewBox="0 0 640 155" id="fsm-svg">
+            <defs>
+              <marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                <path d="M0,0 L8,4 L0,8 Z" fill="#64748b"/>
+              </marker>
+            </defs>
+            <line x1="125" y1="45" x2="178" y2="45" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+            <line x1="298" y1="45" x2="352" y2="45" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+            <line x1="472" y1="45" x2="520" y2="45" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+            <line x1="238" y1="75" x2="238" y2="108" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+            <line x1="412" y1="75" x2="412" y2="108" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+            <g id="node-sensor">
+              <rect x="12" y="18" width="113" height="54" rx="8" fill="#1e2938" stroke="#38bdf8" stroke-width="2"/>
+              <text x="68" y="42" fill="#e8eef7" font-size="12" text-anchor="middle" font-weight="700">雷达与惯导</text>
+              <text id="svg-sensor-sub" x="68" y="60" fill="#8ea0b8" font-size="10" text-anchor="middle">等待数据</text>
+            </g>
+            <g id="node-loc">
+              <rect x="180" y="18" width="118" height="54" rx="8" fill="#1e2938" stroke="#38bdf8" stroke-width="2"/>
+              <text x="239" y="42" fill="#e8eef7" font-size="12" text-anchor="middle" font-weight="700">低空融合定位</text>
+              <text id="svg-loc-sub" x="239" y="60" fill="#8ea0b8" font-size="10" text-anchor="middle">未启动</text>
+            </g>
+            <g id="node-nav">
+              <rect x="354" y="18" width="118" height="54" rx="8" fill="#1e2938" stroke="#38bdf8" stroke-width="2"/>
+              <text x="413" y="42" fill="#e8eef7" font-size="12" text-anchor="middle" font-weight="700">全局规划控制</text>
+              <text id="svg-nav-sub" x="413" y="60" fill="#8ea0b8" font-size="10" text-anchor="middle">自由巡航</text>
+            </g>
+            <g id="node-mcu">
+              <rect x="522" y="18" width="106" height="54" rx="8" fill="#1e2938" stroke="#38bdf8" stroke-width="2"/>
+              <text x="575" y="42" fill="#e8eef7" font-size="12" text-anchor="middle" font-weight="700">底盘控制</text>
+              <text id="svg-mcu-sub" x="575" y="60" fill="#8ea0b8" font-size="10" text-anchor="middle">离线</text>
+            </g>
+            <g id="node-passage">
+              <rect x="150" y="110" width="176" height="34" rx="7" fill="#111824" stroke="#475569"/>
+              <text id="svg-passage-sub" x="238" y="131" fill="#cbd5e1" font-size="11" text-anchor="middle">通行模式：自由巡航</text>
+            </g>
+            <g id="node-yaw">
+              <rect x="336" y="110" width="176" height="34" rx="7" fill="#111824" stroke="#475569"/>
+              <text id="svg-yaw-sub" x="424" y="131" fill="#cbd5e1" font-size="11" text-anchor="middle">航向模式：自由小陀螺</text>
+            </g>
+          </svg>
+          <div id="blocker-bar" class="blocker-bar">当前阻断诊断：等待导航系统上线…</div>
+          <div class="kv" style="margin-top:10px">
+            <div class="k">运行环境</div><div class="v" id="ov-env">-</div>
+            <div class="k">己方视角位姿</div><div class="v" id="ov-pose">-</div>
+            <div class="k">底盘速度指令</div><div class="v" id="ov-cmd">-</div>
+            <div class="k">当前目标点</div><div class="v" id="ov-goal">-</div>
+            <div class="k">规划与控制耗时</div><div class="v" id="ov-perf">-</div>
+          </div>
+          <div class="btn-row">
+            <button onclick="sendGoal(6.75, 10.75)">测试目标：敌方对角</button>
+            <button onclick="sendGoal(7.45, 10.0)">测试目标：过洞口上方</button>
+            <button onclick="sendGoalSpawn()">返回己方出发点</button>
+            <button onclick="clearGoal()">清除目标</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>地图选择与定位匹配控制 <span id="loc-grade-pill" class="badge">等待匹配</span></h3>
+          <div class="field-action" style="margin-bottom:10px">
+            <label>当前选用赛场地图与地形
+              <select id="active-map-select"></select>
+            </label>
+            <button class="primary" onclick="applySelectedMap()">应用地图</button>
+            <button onclick="loadSelectableMaps()">刷新</button>
+          </div>
+          <div class="switch-row">
+            <div><strong>启用离线先验地形图</strong><div class="muted">提供静态拓扑、矮洞触发区与斜坡坡度</div></div>
+            <input type="checkbox" id="sw-prior" checked onchange="pushSwitches()">
+          </div>
+          <div class="switch-row">
+            <div><strong>开局执行场内低空匹配</strong><div class="muted">仅对匹配阶段滤除高空天花板，里程计前端保留全高点云</div></div>
+            <input type="checkbox" id="sw-startup" checked onchange="pushSwitches()">
+          </div>
+          <div class="switch-row">
+            <div><strong>局中后台温和软拉回</strong><div class="muted">低频平滑抑制长时累计漂移，过洞期间自动暂停</div></div>
+            <input type="checkbox" id="sw-cont" checked onchange="pushSwitches()">
+          </div>
+          <div class="btn-row">
+            <button class="primary" onclick="triggerMatchNow()">立即执行重匹配</button>
+            <button class="ok" onclick="locAction({action:'apply_candidate'})">采纳当前匹配结果</button>
+            <button onclick="locAction({action:'reset_spawn'})">重置回出生点</button>
+          </div>
+          <div class="btn-row" style="align-items:center">
+            <button id="btn-pick-pose" onclick="togglePosePickMode()">地图点选/拖拽设初值</button>
+            <label class="check" style="margin:0"><input type="checkbox" id="sw-pick-rematch" checked> 设初值后自动低空重匹配</label>
+          </div>
+          <div class="muted" id="picked-pose-hint" style="margin-top:4px">
+            操作提示：在下方「三色低空匹配叠加图」随时左键按下选位置、拖拽拉出朝向箭头即可设定初值（无需手输数字）；或点击上方按钮在左侧赛场图点选。
+          </div>
+          <div class="btn-row" style="margin-top:8px">
+            <button id="btn-mapping-mode" onclick="toggleMappingMode()">一键进入纯建图模式</button>
+            <button class="ok" onclick="quickSaveCurrentMap()">一键保存当前建图</button>
+            <button onclick="switchTab('map')">建图管理与优化</button>
+          </div>
+          <div class="kv" style="margin-top:10px">
+            <div class="k">定位工作模式</div><div class="v" id="loc-mode">-</div>
+            <div class="k">低空匹配质量</div><div class="v" id="loc-grade">-</div>
+            <div class="k">传感器延迟</div><div class="v" id="loc-age">-</div>
+            <div class="k">实时自动建图</div><div class="v" id="loc-automap">-</div>
+          </div>
+        </div>
       </div>
-      <section id="setup" class="overview-block" aria-labelledby="setup-heading">
-        <header class="section-head"><div><h2 id="setup-heading">模式与地图</h2><p>仿真和真车各自保存启动配置。</p></div></header>
-        <div class="panel form-panel">
-        <form id="setup-form">
-          <div class="form-grid">
-            <label>运行平台<select name="profile"><option value="sim">仿真</option><option value="real">真车</option></select></label>
-            <label>定位后端<select name="mode"><option value="localization">先验地图匹配</option><option value="mapping">从零建图</option></select></label>
-            <label>雷达配置<select name="lidar"><option value="single">单雷达</option><option value="dual">双雷达</option></select></label>
-            <label data-mode="mapping">建图输出目录<input name="map_dir" placeholder="maps/sim/new_session"></label>
-            <label data-profile="sim">Gazebo 场地<select name="arena"><option value="rmuc">RMUC</option><option value="rmul">RMUL</option></select></label>
-            <label data-profile="sim">出生阵营<select name="team"><option value="auto">场地默认</option><option value="red">红方</option><option value="blue">蓝方</option></select></label>
-            <label data-profile="sim" class="check"><input name="gui" type="checkbox"> 在主机显示 Gazebo 窗口</label>
-            <label data-profile="sim" class="check"><input name="uwb" type="checkbox"> 发布仿真 UWB</label>
-            <label class="check"><input name="auto_bag" type="checkbox"> 启动定位导航系统时自动录包（轻量摘要）</label>
-            <label data-profile="real">底盘串口<input name="chassis_port" placeholder="/dev/nav"></label>
-            <label data-profile="real" data-lidar="dual">L2 驱动 launch 路径<input name="l2_launch" placeholder="留空时使用已启动驱动"></label>
-          </div>
-          <datalist id="map-options"></datalist><datalist id="terrain-options"></datalist>
-          <div id="terrain-picker" hidden>
-          <div class="terrain-documents" role="tablist" aria-label="匹配地形选择">
-            <button type="button" role="tab" id="paths-tab" aria-controls="terrain-paths" aria-selected="true">地图路径</button>
-            <button type="button" role="tab" id="favorite-tab" aria-controls="favorite-terrain" aria-selected="false" tabindex="-1">常用地形</button>
-          </div>
-          <div id="terrain-paths" class="form-grid" role="tabpanel" aria-labelledby="paths-tab">
-            <label>先验地图目录<input name="prior_map" list="map-options" placeholder="maps/sim"></label>
-            <label>导航地形目录<input name="terrain_dir" list="terrain-options" placeholder="留空时从先验地图目录查找"></label>
-          </div>
-          <div id="favorite-terrain" role="tabpanel" aria-labelledby="favorite-tab" hidden>
-            <label>已收藏的先验地图 / 配套地形<select id="favorite-list"></select></label>
-            <small id="favorite-current"></small>
-            <div class="actions"><button type="button" id="favorite-use">选用</button><button type="button" id="favorite-add">收藏当前组合</button><button type="button" id="favorite-remove">移除</button></div>
-          </div></div>
-          <section id="mapping-points" class="goal-form" aria-labelledby="mapping-points-heading">
-            <b id="mapping-points-heading">建图标点（家 / 目标点） <small>map 坐标（米）</small></b>
-            <small>启动前填写，随当前平台的启动配置保存。每个点的 X、Y 均留空即不设置。更换建图起点或朝向时请核对坐标。</small>
-            <div class="pair"><label>家 X<input id="mapping-home-x" type="number" step="any"></label><label>家 Y<input id="mapping-home-y" type="number" step="any"></label></div>
-            <div class="pair"><label>目标点 X<input id="mapping-target-x" type="number" step="any"></label><label>目标点 Y<input id="mapping-target-y" type="number" step="any"></label></div>
-            <small>从零建图时，A4 预览使用启动时保存的坐标，不发送导航目标。</small>
-          </section>
-          <div class="form-footer"><small>保存后，启动或重启对应进程加载配置。</small><button class="primary" type="submit">保存启动配置</button></div>
-        </form>
-        </div>
-      </section>
-      <section id="recording" class="overview-block" aria-labelledby="recording-heading">
-        <header class="section-head"><h2 id="recording-heading">录包与 Foxglove</h2></header>
-        <div class="grid">
-          <form class="panel form-panel" id="bag-form"><header><h3>ROS Bag</h3><span id="bag-status" class="pill">—</span></header>
-            <div class="form-grid">
-              <label>会话目录名<input name="name" placeholder="留空自动生成"></label>
-              <label>时长 · 秒<input name="duration" type="number" min="0" max="86400" value="0" title="填 0 持续录制"></label>
-              <label>备注<input name="note" maxlength="400" placeholder="场地或测试目的"></label>
-              <label>追加话题<input name="topics" placeholder="以空格分隔话题"></label>
-              <label class="check"><input name="all" type="checkbox" checked> 录制所有话题</label>
+
+      <div class="card" style="margin-bottom:14px">
+        <h3>
+          常用参数快速设置（实时生效并写入配置）
+          <span id="qp-status-pill" class="badge">障碍 ≤ 0.21m · 匹配 ≤ 0.50m</span>
+        </h3>
+        <div class="grid grid-2">
+          <div class="quick-param-box">
+            <div class="qp-head">
+              <strong>障碍物最大高度（常态 / 缩头统一）</strong>
+              <small>低于此高度的物体视为障碍，默认 0.21m 可直接过滤 250mm 洞顶横梁</small>
             </div>
-            <p class="result-path" id="bag-output"></p>
-            <div class="actions"><button type="button" data-action="process/bag/stop">停止录包</button><button class="primary" id="bag-start" type="submit">开始录包</button></div>
-          </form>
-          <article class="panel form-panel"><header><h3>Foxglove Bridge</h3><span class="pill" id="fox-status">—</span></header>
-            <label for="fox-address">WebSocket 地址</label><div class="copy"><input id="fox-address" readonly><button id="copy-fox" type="button">复制</button></div>
-            <p class="muted" id="fox-hint">在 Foxglove 中选择 Foxglove WebSocket，连接此地址查看点云、TF、路径和代价地图。</p>
-          </article>
+            <div class="btn-row" style="align-items:center">
+              <input id="qp-obs-z" type="number" step="0.01" min="0.10" max="2.00" value="0.21" style="width:92px">
+              <span class="muted">米</span>
+              <button type="button" class="primary" onclick="submitQuickObsHeight()">应用</button>
+              <button type="button" onclick="applyQuickObsHeight(0.21)">0.21m（过洞推荐）</button>
+              <button type="button" onclick="applyQuickObsHeight(0.30)">0.30m</button>
+              <button type="button" onclick="applyQuickObsHeight(0.45)">0.45m</button>
+            </div>
+          </div>
+          <div class="quick-param-box">
+            <div class="qp-head">
+              <strong>匹配过滤高度（低空点云带通上限）</strong>
+              <small>仅影响定位匹配高度截取；3v3 矮墙推荐 0.50m，7v7 可放宽至 1.00m</small>
+            </div>
+            <div class="btn-row" style="align-items:center">
+              <input id="qp-match-z" type="number" step="0.05" min="0.15" max="3.00" value="0.50" style="width:92px">
+              <span class="muted">米</span>
+              <button type="button" class="primary" onclick="submitQuickMatchHeight()">应用</button>
+              <button type="button" onclick="applyQuickMatchHeight(0.50)">0.50m（3v3）</button>
+              <button type="button" onclick="applyQuickMatchHeight(0.80)">0.80m</button>
+              <button type="button" onclick="applyQuickMatchHeight(1.00)">1.00m（7v7）</button>
+            </div>
+          </div>
         </div>
-      </section>
-      <details id="logs" class="panel overview-block">
-        <summary>运行日志</summary>
-        <label class="log-picker">进程<select id="log-name"><option value="localization">定位 / 建图</option><option value="navigation">Nav2</option><option value="gazebo">Gazebo</option><option value="bag">录包</option><option value="optimizer">离线地图优化</option><option value="goal">网页导航目标</option></select></label>
-        <pre id="log-text" tabindex="0">暂无日志</pre>
-      </details>
+      </div>
+
+      <div class="grid grid-2">
+        <div class="card">
+          <h3><span id="map-canvas-title">实时赛场导航与障碍地图（点击下发目标点）</span> <span id="obs-pts-pill" class="badge">障碍 0</span></h3>
+          <div class="canvas-wrap"><canvas id="map-canvas" width="720" height="440"></canvas></div>
+          <div class="btn-row" style="justify-content:space-between;align-items:center">
+            <small>
+              <span style="color:#a855f7">■ 缩头触发区</span>　
+              <span style="color:#f59e0b">■ 250mm 矮洞</span>　
+              <span style="color:#b91c1c">■ 静态障碍</span>　
+              <span style="color:#ef4444">■ 动态障碍</span>　
+              <span style="color:#38bdf8">— 规划路径</span>
+            </small>
+            <small id="map-hover">鼠标坐标：-</small>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>三色低空匹配叠加图（左键点击/拖拽设初值） <span id="match-pts-pill" class="badge">内点 0 / 外点 0</span></h3>
+          <div class="canvas-wrap"><canvas id="match-canvas" width="720" height="440"></canvas></div>
+          <div class="btn-row" style="justify-content:space-between;align-items:center">
+            <small>
+              <span style="color:#94a3b8">● 灰色=先验低空墙体</span>　
+              <span style="color:#22c55e">● 绿色=匹配内点</span>　
+              <span style="color:#ef4444">● 红色=动态/未建图外点</span>
+            </small>
+            <small id="match-summary">等待匹配数据…</small>
+          </div>
+        </div>
+      </div>
     </section>
-    <section id="optimizer" hidden>
-      <header class="section-head"><div><h2>离线地图优化</h2><p>使用已保存的关键帧地图。优化后用输出地图制作地形和定位。</p></div></header>
-      <div class="grid work-grid">
-        <form class="panel form-panel" id="optimizer-form">
-          <header><h3>优化任务</h3><span class="pill" id="optimizer-state">—</span></header>
-          <label>输入地图目录<input name="source" list="map-options" required placeholder="maps/sim/new_session"></label>
-          <label>输出地图目录（可覆盖）<input name="output" required placeholder="maps/sim/new_session_optimized"></label>
-          <div class="form-grid">
-            <label>处理线程数<input name="threads" type="number" min="1" max="32" value="4" required></label>
-            <label class="check"><input name="mls" type="checkbox" checked> 平滑合并点云（MLS）</label>
-            <label class="check span-row"><input name="raycasting" type="checkbox"> 射线动态过滤（适合已知单一光心）</label>
-          </div>
-          <div class="pair origin-fields" id="optimizer-origin" hidden>
-            <label>光心 X · m<input name="origin_x" type="number" step="any" value="0"></label>
-            <label>光心 Y · m<input name="origin_y" type="number" step="any" value="0"></label>
-            <label>光心 Z · m<input name="origin_z" type="number" step="any" value="0"></label>
-          </div>
-          <p class="result-path" id="optimizer-output"></p>
-          <div class="actions"><button type="button" id="optimizer-annotate" hidden>标注输出地图</button>
-            <button type="button" data-action="process/optimizer/stop">取消任务</button>
-            <button class="primary" id="optimizer-start" type="submit">开始优化</button></div>
+
+    <!-- 2. 地图与离线优化 -->
+    <section id="tab-map" class="tab-panel">
+      <div class="card" style="margin-bottom:14px">
+        <h3>实时建图模式与保存建图 <span id="map-mode-pill" class="badge">先验导航模式（后台同步建图）</span></h3>
+        <p class="muted">系统采用「运行即建图」机制：无论是否加载先验图，后台均以 5 cm 体素 + 3D 射线去动态残影持续累积场内低空地图，每 10 秒原子落盘至 <code>logs/会话目录/auto_map/prior_low.pcd</code>（拔电不丢）。需要从零扫描新场地时可一键进入「纯建图模式」，完成后一键保存至 <code>maps/</code> 目录。</p>
+        <div class="kv" style="margin-bottom:10px">
+          <div class="k">当前建图状态</div><div class="v" id="map-live-voxels">等待系统上线…</div>
+          <div class="k">后台自动落盘路径</div><div class="v" id="map-live-path">logs/会话目录/auto_map/prior_low.pcd</div>
+        </div>
+        <div class="btn-row" style="margin-bottom:10px">
+          <button class="primary" onclick="setMappingMode(true)">一键进入纯建图模式（关闭先验匹配）</button>
+          <button onclick="setMappingMode(false)">恢复先验定位导航模式</button>
+          <button class="danger" onclick="clearAutoMap()">清空当前建图体素重扫</button>
+        </div>
+        <form id="save-map-form" class="field-action" style="align-items:flex-end">
+          <label>建图来源会话
+            <select id="save-map-session">
+              <option value="">当前运行会话（立即刷盘最新体素）</option>
+            </select>
+          </label>
+          <label>保存到 maps/ 下的地图名称
+            <input id="save-map-name" placeholder="留空自动按时间命名，如 scan_rmul_01">
+          </label>
+          <button type="submit" class="ok">立即保存建图到 maps/</button>
         </form>
-        <article class="panel log-panel"><header><h3>优化进度与日志</h3></header><pre id="optimizer-log" tabindex="0">暂无日志</pre></article>
+        <div id="save-map-result" class="muted" style="margin-top:8px"></div>
+        <div class="btn-row" id="save-map-next" hidden>
+          <button type="button" class="primary" onclick="openSavedMapInTerrain()">去地形标注打开刚保存的地图</button>
+          <button type="button" onclick="fillSavedMapToStitch()">填入下方 180° 对称拼接</button>
+        </div>
+      </div>
+
+      <div class="grid grid-2">
+        <div class="card">
+          <h3>离线地图优化 <span id="opt-state-pill" class="badge">空闲</span></h3>
+          <p class="muted">针对包含 <code>keyframes.txt</code> 与 <code>clouds/</code> 的关键帧建图目录执行点云平滑合并与射线动态残影剔除，优化后可直接导入「地形标注」。</p>
+          <form id="opt-form">
+            <div class="kv" style="margin-bottom:10px">
+              <div class="k">输入关键帧地图目录</div><div class="v"><input id="opt-in" list="opt-map-options" value="" style="width:100%" placeholder="选择或填写含 keyframes.txt 的目录" required></div>
+              <div class="k">输出地图目录</div><div class="v"><input id="opt-out" value="maps/rmul/optimized" style="width:100%" placeholder="输出目录（不可与输入重叠）" required></div>
+              <div class="k">处理线程数</div><div class="v"><input id="opt-threads" type="number" min="1" max="32" value="4" style="width:100px"></div>
+            </div>
+            <datalist id="opt-map-options"></datalist>
+            <div class="btn-row" style="align-items:center">
+              <label class="check"><input id="opt-mls" type="checkbox" checked> 平滑合并点云</label>
+              <label class="check"><input id="opt-ray" type="checkbox" onchange="element('opt-origin-row').hidden=!this.checked"> 射线动态过滤（已知固定光心）</label>
+            </div>
+            <div id="opt-origin-row" class="pair" style="margin-top:8px" hidden>
+              <label>光心 X · 米<input id="opt-ox" type="number" step="0.01" value="0"></label>
+              <label>光心 Y · 米<input id="opt-oy" type="number" step="0.01" value="0"></label>
+              <label>光心 Z · 米<input id="opt-oz" type="number" step="0.01" value="0"></label>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="primary" id="btn-opt-start">开始离线优化</button>
+              <button type="button" class="danger" onclick="stopOptimizer()">取消任务</button>
+              <button type="button" id="btn-opt-annotate" onclick="openOptimizedInTerrain()" hidden>去地形标注打开结果</button>
+            </div>
+          </form>
+          <pre id="opt-log" class="log-box" style="margin-top:10px">等待启动离线地图优化任务…</pre>
+        </div>
+
+        <div class="card">
+          <h3>半场地图 180° 中心对称自动拼接</h3>
+          <p class="muted">适合赛前仅允许扫描己方半场的场景：绕场地中心 (长/2, 宽/2) 旋转 180° 并体素融合，一键生成对称全场低空先验地图。</p>
+          <div class="kv">
+            <div class="k">输入半场点云</div><div class="v"><input id="st-in" value="maps/rmul/RMUL2027_3V3_V1.0.0_terrain/prior_low.pcd" style="width:100%"></div>
+            <div class="k">输出全场点云</div><div class="v"><input id="st-out" value="maps/rmul/RMUL2027_3V3_V1.0.0_terrain/prior_stitched.pcd" style="width:100%"></div>
+            <div class="k">场地 X 尺寸 (米)</div><div class="v"><input id="st-len" type="number" value="8.0" step="0.5"></div>
+            <div class="k">场地 Y 尺寸 (米)</div><div class="v"><input id="st-wid" type="number" value="12.0" step="0.5"></div>
+          </div>
+          <div class="btn-row"><button class="primary" onclick="runStitch180()">执行 180° 自动对称拼接</button></div>
+          <pre id="stitch-out" class="log-box" style="margin-top:10px">等待执行…</pre>
+        </div>
       </div>
     </section>
-    <section id="terrain" hidden>
-      <header class="section-head"><div><h2>地形标注</h2><p id="terrain-status" aria-live="polite">打开先验地图、场地模型或标注工程。</p></div>
-        <div class="actions"><button id="terrain-preview-open" type="button">预览已保存工程</button><button id="terrain-reload" type="button">读取当前工程</button></div></header>
-      <div id="terrain-documents" class="terrain-documents" role="group" aria-label="地形工作区">
-        <button type="button" data-frame="field" aria-pressed="false"><strong>场地模型</strong><small>未打开</small></button>
-        <button type="button" data-frame="map" aria-pressed="true"><strong>建图点云</strong><small>未打开</small></button>
-      </div>
-      <small id="terrain-discard-hint" class="warn" hidden>打开新来源会丢弃当前工程的未保存修改。</small>
-      <form id="terrain-open-field" class="panel terrain-open" hidden>
-        <div class="field-action"><label>场地模型或标注工程<input name="source" list="surface-field-options" required placeholder="maps/field_models/场地.step"></label>
-          <button type="submit" class="primary">打开场地</button></div>
-        <datalist id="surface-field-options"></datalist>
-        <details><summary>模型识别参数和 STEP 原点</summary><div class="form-grid">
-          <label>栅格分辨率 · m<input name="resolution" type="number" step="any" min="0.01" max="0.2" placeholder="0.025"></label>
-          <label>模型截取高度 · m<input name="z_max" type="number" step="any" min="0.2" max="5" placeholder="1.6"></label>
-          <label>地面最小净空 · m<input name="min_clear" type="number" step="any" min="0.05" max="1" placeholder="0.25"></label>
-          <label>顶棚判定高度 · m<input name="roof_height" type="number" step="any" min="0.1" max="3" placeholder="1.0"></label>
-        </div><div class="pair origin-fields">
-          <label>STEP 原点 X · mm<input name="offset_x" type="number" step="any" min="-100000" max="100000" placeholder="自动"></label>
-          <label>STEP 原点 Y · mm<input name="offset_y" type="number" step="any" min="-100000" max="100000" placeholder="自动"></label>
-          <label>STEP 原点 Z · mm<input name="offset_z" type="number" step="any" min="-100000" max="100000" placeholder="自动"></label>
-        </div><small>三项留空使用场地默认原点。手动设置时请填写 STEP 原始坐标的三个分量。</small></details>
-      </form>
-      <form id="terrain-open-map" class="panel terrain-open">
-        <div class="field-action"><label>建图目录、PCD 或标注工程<input name="source" list="surface-map-options" required placeholder="maps/sim 或 maps/sim/sim.surf.npz"></label>
-          <button type="submit" class="primary">打开地图</button></div>
-        <datalist id="surface-map-options"></datalist>
-        <details><summary>点云导入参数</summary><div class="form-grid">
-          <label>点云栅格分辨率 · m<input name="cloud_res" type="number" step="any" min="0.02" max="0.2" placeholder="0.05"></label>
-          <label>点云高度下限 · m<input name="cloud_z_min" type="number" step="any" min="-20" max="20" placeholder="-1"></label>
-          <label>点云高度上限 · m<input name="cloud_z_max" type="number" step="any" min="-20" max="20" placeholder="1.5"></label>
-        </div></details>
-      </form>
-      <div id="terrain-workspace" hidden>
-        <div class="terrain-grid">
-          <article class="panel terrain-map">
-            <div class="map-toolbar">
-              <label>工具<select id="surface-tool"><option value="select">选择</option><option value="box">框选</option><option value="pan">平移</option><option value="brush">画笔</option><option value="rectangle">矩形</option><option value="polygon">套索</option><option value="line">切割线</option><optgroup id="landmark-tools" label="地图标点"><option value="home">放置家的点</option><option value="target">放置目标点</option><option value="match">放置匹配参考点</option></optgroup></select></label>
-              <button type="button" id="landmark-remove" hidden>清除此标点</button>
-              <label id="match-yaw-field" hidden>参考点 yaw（°）<input id="match-yaw" type="number" min="-180" max="180" step="any" placeholder="未标注" title="0° 朝地图 +X，90° 朝 +Y，逆时针为正"></label>
-              <button type="button" id="match-yaw-apply" hidden>应用朝向</button>
-              <label id="region-mode-field" hidden>范围处理<select id="region-mode"><option value="new">新建面片</option><option value="join">并入选中</option><option value="restore">恢复分割</option></select></label>
-              <label id="brush-radius-field" hidden>画笔半径 · 格<input id="brush-radius" type="number" value="3" min="1" max="50"></label>
-              <label id="clip-field" class="check" hidden><input id="clip-selection" type="checkbox" checked> 限于选中范围</label>
-              <div class="actions"><button type="button" id="terrain-zoom-out" aria-label="缩小地图">−</button><button type="button" id="terrain-zoom-in" aria-label="放大地图">＋</button><button type="button" id="terrain-fit">适应窗口</button></div>
-            </div>
-            <canvas id="terrain-canvas" aria-label="可交互地形俯视图"></canvas>
-            <div class="map-footer"><small id="terrain-cursor">滚轮缩放 · 中键或右键拖动平移</small><small>Ctrl / ⌘ 加选 · Shift 拖动框选</small></div>
-            <p id="landmark-summary" class="muted" hidden></p>
-          </article>
-          <article class="panel terrain-inspector">
-            <header><h3>面片标注</h3><small id="terrain-selection">未选择</small></header>
-            <p id="patch-info" class="muted"></p>
-            <div class="form-grid">
-              <label>地形类型<select id="patch-type" disabled></select></label>
-              <label>通行设置<select id="patch-passable" disabled><option value="">批量设置</option><option value="true">允许通行</option><option value="false">禁止通行</option></select></label>
-            </div>
-            <form id="patch-direction" class="field-action"><label>手动方向 · °<input name="angle" type="number" min="-360" max="360" step="any" required></label><button type="submit">设定</button></form>
-            <div class="edit-buttons">
-              <button data-edit="auto_direction">几何方向</button><button data-edit="flip">反向</button><button data-edit="connected">选同高平面</button>
-              <button data-edit="merge">合并</button><button data-edit="grow">扩大</button><button data-edit="shrink">缩小</button>
-              <button data-edit="reset">恢复范围</button><button data-edit="undo">撤销</button><button data-edit="redo">重做</button>
-            </div>
-            <label class="check"><input type="checkbox" id="patch-unmarked"> 只看未标注面片</label>
-            <div id="patch-list" class="patch-list" aria-label="面片列表"></div>
-          </article>
+
+    <!-- 3. 完整交互式地形标注工作台（已移除所有地图标点功能） -->
+    <section id="tab-terrain" class="tab-panel">
+      <div id="terrain">
+        <header class="section-head">
+          <div>
+            <h2>地形标注工作台</h2>
+            <p id="terrain-status" aria-live="polite">打开场地模型、建图点云或已保存的标注工程，支持点选、画笔、套索、切割、方向、合并、配准与导出。</p>
+          </div>
+          <div class="actions">
+            <button id="terrain-preview-open" type="button">预览已保存工程</button>
+            <button id="terrain-reload" type="button">刷新当前工程</button>
+          </div>
+        </header>
+
+        <div id="terrain-documents" class="terrain-documents" role="group" aria-label="地形工作区">
+          <button type="button" data-frame="field" aria-pressed="false"><strong>场地模型工作区</strong><small>未打开</small></button>
+          <button type="button" data-frame="map" aria-pressed="true"><strong>建图点云工作区</strong><small>未打开</small></button>
         </div>
-        <div class="grid work-grid terrain-output">
-          <article class="panel">
-            <header><h3>保存与导出</h3></header>
-            <form id="terrain-save" class="field-action"><label>标注工程路径<input name="output" placeholder="maps/sim/terrain.surf.npz" required></label><button type="submit">保存工程</button></form>
-            <form id="terrain-export"><div class="field-action"><label>导航地形输出目录<input name="output" placeholder="maps/sim/terrain_web" required></label><button class="primary" type="submit">导出 Nav2 地形</button></div>
-              <details><summary>导出参数</summary><div class="form-grid">
-                <label>方向拆分角 · °<input name="direction_split_deg" type="number" min="1" max="180" step="any" value="20" required></label>
-                <label>隧道限速 · %<input name="tunnel" type="number" min="1" max="100" value="35" required></label>
-                <label>坡道限速 · %<input name="slope" type="number" min="1" max="100" value="60" required></label>
-                <label>起伏路段限速 · %<input name="undulation" type="number" min="1" max="100" value="50" required></label>
-              </div></details></form>
-            <small>保存和导出会覆盖已有结果。未标注区域按障碍导出，无观测区域保留为未知。</small>
-          </article>
-          <article class="panel">
-            <header><h3>分割与配准</h3></header>
-            <details><summary>重新分割</summary><form id="terrain-segment"><div class="form-grid">
-              <label>相邻高差分界 · m<input name="jump" type="number" step="any" min="0.005" max="0.3" required></label>
-              <label>平斜面分界 · °<input name="flat_deg" type="number" step="any" min="0.5" max="20" required></label>
-              <label>斜面法向差 · °<input name="normal_deg" type="number" step="any" min="1" max="30" required></label>
-              <label>最小面片 · m²<input name="min_area" type="number" step="any" min="0" max="2" required></label>
-            </div><button type="submit">应用分割参数</button><small>重新分割会恢复自动面片边界，并按重叠面积继承标注。</small></form></details>
-            <details id="terrain-registration" open><summary>点云配准到场地</summary>
-              <form id="terrain-reference" class="field-action">
-                <label>配准参考<select name="source" id="terrain-reference-source" required><option value="">选择标注工程或场地模型</option></select></label>
-                <button type="submit">载入参考</button>
+        <small id="terrain-discard-hint" class="warn" hidden>打开新来源会丢弃当前工程的未保存修改。</small>
+
+        <form id="terrain-open-field" class="panel terrain-open" hidden>
+          <div class="field-action">
+            <label>场地模型或标注工程
+              <input name="source" list="surface-field-options" required placeholder="maps/field_models/RMUL2027_3V3_V1.0.0.step">
+            </label>
+            <button type="submit" class="primary">打开场地</button>
+          </div>
+          <datalist id="surface-field-options"></datalist>
+          <details>
+            <summary>模型识别参数与原点偏移</summary>
+            <div class="form-grid">
+              <label>栅格分辨率 · 米<input name="resolution" type="number" step="any" min="0.01" max="0.2" placeholder="0.025"></label>
+              <label>模型截取高度 · 米<input name="z_max" type="number" step="any" min="0.2" max="5" placeholder="1.6"></label>
+              <label>地面最小净空 · 米<input name="min_clear" type="number" step="any" min="0.05" max="1" placeholder="0.20"></label>
+              <label>顶棚判定高度 · 米<input name="roof_height" type="number" step="any" min="0.1" max="3" placeholder="1.0"></label>
+            </div>
+            <div class="pair origin-fields">
+              <label>模型原点 X · 毫米<input name="offset_x" type="number" step="any" min="-100000" max="100000" placeholder="自动"></label>
+              <label>模型原点 Y · 毫米<input name="offset_y" type="number" step="any" min="-100000" max="100000" placeholder="自动"></label>
+              <label>模型原点 Z · 毫米<input name="offset_z" type="number" step="any" min="-100000" max="100000" placeholder="自动"></label>
+            </div>
+            <small>三项留空使用场地默认原点；手动设置时请填写三个坐标分量。</small>
+          </details>
+        </form>
+
+        <form id="terrain-open-map" class="panel terrain-open">
+          <div class="field-action">
+            <label>建图目录、点云文件或标注工程
+              <input name="source" list="surface-map-options" required placeholder="maps/rmul/RMUL2027_3V3_V1.0.0_terrain/prior_low.pcd 或 logs/…/auto_map/prior_low.pcd">
+            </label>
+            <button type="submit" class="primary">打开地图</button>
+          </div>
+          <datalist id="surface-map-options"></datalist>
+          <details>
+            <summary>点云导入参数</summary>
+            <div class="form-grid">
+              <label>点云栅格分辨率 · 米<input name="cloud_res" type="number" step="any" min="0.02" max="0.2" placeholder="0.05"></label>
+              <label>点云高度下限 · 米<input name="cloud_z_min" type="number" step="any" min="-20" max="20" placeholder="-1"></label>
+              <label>点云高度上限 · 米<input name="cloud_z_max" type="number" step="any" min="-20" max="20" placeholder="1.5"></label>
+            </div>
+          </details>
+        </form>
+
+        <div id="terrain-workspace" hidden>
+          <div class="terrain-grid">
+            <article class="panel terrain-map">
+              <div class="map-toolbar">
+                <label>操作工具
+                  <select id="surface-tool">
+                    <option value="select">点选面片</option>
+                    <option value="box">框选面片</option>
+                    <option value="pan">平移画布</option>
+                    <option value="brush">画笔涂抹</option>
+                    <option value="rectangle">矩形绘制</option>
+                    <option value="polygon">多边形套索</option>
+                    <option value="line">划线切割</option>
+                    <option value="origin">标注地图原点与方向</option>
+                  </select>
+                </label>
+                <label id="region-mode-field" hidden>区域处理
+                  <select id="region-mode">
+                    <option value="new">新建面片</option>
+                    <option value="join">并入选中</option>
+                    <option value="restore">恢复分割</option>
+                  </select>
+                </label>
+                <label id="brush-radius-field" hidden>画笔半径 · 格
+                  <input id="brush-radius" type="number" value="3" min="1" max="50">
+                </label>
+                <label id="clip-field" class="check" hidden>
+                  <input id="clip-selection" type="checkbox"> 仅限选中面片
+                </label>
+                <div class="actions">
+                  <button type="button" id="terrain-clear-selection" disabled>取消选中</button>
+                  <button type="button" id="terrain-zoom-out" aria-label="缩小地图">−</button>
+                  <button type="button" id="terrain-zoom-in" aria-label="放大地图">＋</button>
+                  <button type="button" id="terrain-fit">适应窗口</button>
+                </div>
+              </div>
+              <canvas id="terrain-canvas" aria-label="可交互地形俯视图"></canvas>
+              <div class="map-footer">
+                <small id="terrain-cursor">滚轮缩放 · 中键或右键拖动平移</small>
+                <small id="terrain-tool-hint">左键点选 · Ctrl 加选 · Shift 拖动框选 · Esc 取消选中</small>
+              </div>
+            </article>
+
+            <article class="panel terrain-inspector">
+              <header><h3>面片标注与编辑</h3><small id="terrain-selection">未选择</small></header>
+              <p id="patch-info" class="muted"></p>
+              <div class="form-grid">
+                <label>地形类型<select id="patch-type" disabled></select></label>
+                <label>通行设置
+                  <select id="patch-passable" disabled>
+                    <option value="">批量设置</option>
+                    <option value="true">允许通行</option>
+                    <option value="false">禁止通行</option>
+                  </select>
+                </label>
+              </div>
+              <form id="patch-direction" class="field-action">
+                <label>手动通行方向 · °<input name="angle" type="number" min="-360" max="360" step="any" required></label>
+                <button type="submit">设定方向</button>
               </form>
-              <p id="terrain-registration-result" class="muted" aria-live="polite"></p>
-              <form id="terrain-register"><div class="form-grid">
-                <label>初值 X · m<input name="x" type="number" step="any" value="0" required></label>
-                <label>初值 Y · m<input name="y" type="number" step="any" value="0" required></label>
-                <label>初值 Z · m<input name="z" type="number" step="any" value="0" required></label>
-                <label>初始航向 · °<input name="yaw" type="number" step="any" min="-360" max="360" value="0" required></label>
-              </div><div class="edit-buttons"><button type="button" id="terrain-auto-seed">用工程初值</button><button type="submit">运行 ICP</button><button type="button" data-edit="adopt">采用参考面片与标注</button></div></form>
-              <small>确认对齐后，已标注参考区的类型、高程和净高优先：点云中的临时障碍不会写入该区的静态地形，缺测区也会补齐。实时雷达避障不变。此操作会重置面片编辑历史。</small>
-              <form id="terrain-seed" class="field-action"><label>已有配准文件<input name="source" list="terrain-seed-options" placeholder="maps/sim/terrain/terrain.json" required></label><button type="submit">读取初值</button></form>
-              <datalist id="terrain-seed-options"></datalist>
-            </details>
-          </article>
-        </div>
-      </div>
-    </section>
-    <dialog id="terrain-preview-dialog" class="panel" aria-labelledby="terrain-preview-heading">
-      <header><div><h3 id="terrain-preview-heading">预览已保存的标注工程</h3><small>只读预览，不会替换当前编辑中的工程。</small></div>
-        <form method="dialog"><button type="submit">关闭</button></form></header>
-      <form id="terrain-preview-form" class="field-action">
-        <label>标注工程路径<input name="source" list="terrain-preview-options" required autofocus placeholder="maps/…/annotation.surf.npz"></label>
-        <button class="primary" type="submit">打开预览</button>
-      </form>
-      <datalist id="terrain-preview-options"></datalist>
-      <p id="terrain-preview-status" class="muted" role="status"></p>
-      <div id="terrain-preview-result" hidden>
-        <div class="map-toolbar"><div id="terrain-preview-legend" aria-label="地形图例"></div>
-          <div class="actions"><button type="button" id="terrain-preview-out" aria-label="缩小预览">−</button><button type="button" id="terrain-preview-in" aria-label="放大预览">＋</button><button type="button" id="terrain-preview-fit">适应窗口</button></div>
-        </div>
-        <p id="terrain-preview-coordinates" role="status"></p>
-        <div id="terrain-preview-view" tabindex="0" role="region" aria-label="可滚动的地形预览">
-          <div id="terrain-preview-plot">
-            <canvas id="terrain-preview-image" role="img" aria-label="已保存标注工程的地形俯视图"></canvas>
-            <svg id="terrain-preview-origin" width="80" height="72" viewBox="-7 -50 80 72" aria-hidden="true" hidden>
-              <path class="axis-x" d="M0 0 H40 M34 -5 L40 0 L34 5"/>
-              <path class="axis-y" d="M0 0 V-40 M-5 -34 L0 -40 L5 -34"/>
-              <circle r="4"/>
-              <text class="axis-x" x="22" y="-9">+X</text><text class="axis-y" x="8" y="-35">+Y</text>
-              <text x="7" y="16">map (0, 0)</text>
-            </svg>
-            <span id="terrain-preview-point" aria-hidden="true" hidden></span>
+              <div class="edit-buttons">
+                <button type="button" data-edit="auto_direction">自动方向</button>
+                <button type="button" data-edit="flip">方向取反</button>
+                <button type="button" data-edit="connected">选同高平面</button>
+                <button type="button" data-edit="merge">合并面片</button>
+                <button type="button" data-edit="grow">扩大范围</button>
+                <button type="button" data-edit="shrink">缩小范围</button>
+                <button type="button" data-edit="reset">恢复范围</button>
+                <button type="button" data-edit="undo">撤销</button>
+                <button type="button" data-edit="redo">重做</button>
+              </div>
+              <label class="check"><input type="checkbox" id="patch-unmarked"> 只显示未标注面片</label>
+              <div id="patch-list" class="patch-list" aria-label="面片列表"></div>
+            </article>
+          </div>
+
+          <div class="grid work-grid terrain-output">
+            <article class="panel" id="terrain-origin-panel">
+              <header>
+                <h3>地图原点与方向标注</h3>
+                <small id="terrain-origin-current">当前原点 (0, 0)</small>
+              </header>
+              <p class="muted">在左侧地形图点击新原点并拖拽拉出 +X 方向箭头（按住 Shift 吸附 15° 倍数），或直接输入坐标与角度后点击应用；应用后将整体变换网格、标注方向与导出地形坐标系。</p>
+              <div class="btn-row" style="margin-bottom:8px">
+                <button type="button" id="terrain-origin-pick" class="primary">图上拖拽标原点与 +X 方向</button>
+                <button type="button" id="terrain-origin-clear">清除预览</button>
+              </div>
+              <form id="terrain-origin-form">
+                <div class="pair">
+                  <label>新原点 X · 米<input name="x" type="number" step="0.01" value="0" required></label>
+                  <label>新原点 Y · 米<input name="y" type="number" step="0.01" value="0" required></label>
+                  <label>+X 方向 · °<input name="yaw_deg" type="number" step="0.5" min="-360" max="360" value="0" required></label>
+                </div>
+                <div class="btn-row">
+                  <button type="button" data-origin-yaw="0">+X 设 0°（右）</button>
+                  <button type="button" data-origin-yaw="90">+X 设 90°（上）</button>
+                  <button type="button" data-origin-yaw="180">+X 设 180°（左）</button>
+                  <button type="button" data-origin-yaw="-90">+X 设 -90°（下）</button>
+                </div>
+                <div class="btn-row">
+                  <button type="button" data-origin-preset="bottom-left">选左下角为原点</button>
+                  <button type="button" data-origin-preset="bottom-right">选右下角为原点</button>
+                  <button type="button" data-origin-preset="top-left-rmul">3v3 左上角转左下(-90°)</button>
+                  <button type="button" data-origin-preset="rot-ccw90">逆时针转 90°</button>
+                  <button type="button" data-origin-preset="rot-cw90">顺时针转 90°</button>
+                </div>
+                <div class="btn-row">
+                  <button type="submit" class="ok">应用新地图原点与方向</button>
+                </div>
+              </form>
+              <small id="terrain-origin-hint">提示：右手系 +Z 向上，+Y 始终为 +X 逆时针旋转 90°；3v3 默认己方左下角为原点 (+X 8m 右翼, +Y 12m 敌方)，7v7 默认己方右下角为原点。</small>
+            </article>
+
+            <article class="panel">
+              <header><h3>保存工程与导出导航地形</h3></header>
+              <form id="terrain-save" class="field-action">
+                <label>标注工程路径<input name="output" placeholder="maps/rmul/RMUL2027_3V3_V1.0.0.surf.npz" required></label>
+                <button type="submit">保存工程</button>
+              </form>
+              <form id="terrain-export">
+                <div class="field-action">
+                  <label>导航地形输出目录<input name="output" placeholder="maps/rmul/RMUL2027_3V3_V1.0.0_terrain" required></label>
+                  <button class="primary" type="submit">导出导航地形</button>
+                </div>
+                <details>
+                  <summary>导出参数</summary>
+                  <div class="form-grid">
+                    <label>方向拆分角 · °<input name="direction_split_deg" type="number" min="1" max="180" step="any" value="20" required></label>
+                    <label>隧道限速 · %<input name="tunnel" type="number" min="1" max="100" value="35" required></label>
+                    <label>坡道限速 · %<input name="slope" type="number" min="1" max="100" value="60" required></label>
+                    <label>起伏路段限速 · %<input name="undulation" type="number" min="1" max="100" value="50" required></label>
+                  </div>
+                </details>
+              </form>
+              <small>导出会同时生成新版二进制地形文件与兼容文件，供导航核心引擎直接加载。</small>
+            </article>
+
+            <article class="panel">
+              <header><h3>重新分割与场地配准</h3></header>
+              <details>
+                <summary>重新分割面片</summary>
+                <form id="terrain-segment">
+                  <div class="form-grid">
+                    <label>相邻高差分界 · 米<input name="jump" type="number" step="any" min="0.005" max="0.3" required></label>
+                    <label>平斜面分界 · °<input name="flat_deg" type="number" step="any" min="0.5" max="20" required></label>
+                    <label>斜面法向差 · °<input name="normal_deg" type="number" step="any" min="1" max="30" required></label>
+                    <label>最小面片 · 平方米<input name="min_area" type="number" step="any" min="0" max="2" required></label>
+                  </div>
+                  <button type="submit">应用分割参数</button>
+                  <small>重新分割会恢复自动面片边界，并按重叠面积自动继承已有标注。</small>
+                </form>
+              </details>
+              <details id="terrain-registration" open>
+                <summary>建图点云配准到标准场地</summary>
+                <form id="terrain-reference" class="field-action">
+                  <label>配准参考<select name="source" id="terrain-reference-source" required><option value="">选择标注工程或场地模型</option></select></label>
+                  <button type="submit">载入参考</button>
+                </form>
+                <p id="terrain-registration-result" class="muted" aria-live="polite"></p>
+                <form id="terrain-register">
+                  <div class="form-grid">
+                    <label>初值 X · 米<input name="x" type="number" step="any" value="0" required></label>
+                    <label>初值 Y · 米<input name="y" type="number" step="any" value="0" required></label>
+                    <label>初值 Z · 米<input name="z" type="number" step="any" value="0" required></label>
+                    <label>初始航向 · °<input name="yaw" type="number" step="any" min="-360" max="360" value="0" required></label>
+                  </div>
+                  <div class="edit-buttons">
+                    <button type="button" id="terrain-auto-seed">填入工程初值</button>
+                    <button type="submit">运行点云配准</button>
+                    <button type="button" data-edit="adopt">采用参考面片与标注</button>
+                  </div>
+                </form>
+                <small>对齐后将采用参考场地的静态拓扑与净高，实时雷达动态避障不受影响。</small>
+                <form id="terrain-seed" class="field-action">
+                  <label>读取已有配准初值<input name="source" list="terrain-seed-options" placeholder="maps/rmul/RMUL2027_3V3_V1.0.0_terrain/terrain.json" required></label>
+                  <button type="submit">读取初值</button>
+                </form>
+                <datalist id="terrain-seed-options"></datalist>
+              </details>
+            </article>
           </div>
         </div>
-        <small>深色斜纹表示禁行。放大后可滚动查看。</small>
       </div>
-    </dialog>
-    <section id="tuning" hidden>
-      <header class="section-head"><div><h2>参数调整</h2><p id="tuning-profile"></p></div></header>
-      <form id="tuning-form" class="panel form-panel">
-        <div class="grid tuning-grid"><div><h3>导航</h3><div id="tuning-navigation" class="form-grid"></div></div>
-          <div><h3>定位与建图</h3><div id="tuning-localization" class="form-grid"></div></div></div>
-        <div class="form-footer"><small>留空采用项目默认值。保存后，重启 Nav2 或定位加载参数。</small><button class="primary" type="submit">保存参数</button></div>
-      </form>
+
+      <dialog id="terrain-preview-dialog" class="panel" aria-labelledby="terrain-preview-heading">
+        <header>
+          <div>
+            <h3 id="terrain-preview-heading">预览已保存的标注工程</h3>
+            <small>只读预览，不会影响当前正在编辑的工程。</small>
+          </div>
+          <form method="dialog"><button type="submit">关闭</button></form>
+        </header>
+        <form id="terrain-preview-form" class="field-action">
+          <label>标注工程路径<input name="source" list="terrain-preview-options" required autofocus placeholder="maps/…/annotation.surf.npz"></label>
+          <button class="primary" type="submit">打开预览</button>
+        </form>
+        <datalist id="terrain-preview-options"></datalist>
+        <p id="terrain-preview-status" class="muted" role="status"></p>
+        <div id="terrain-preview-result" hidden>
+          <div class="map-toolbar">
+            <div id="terrain-preview-legend" aria-label="地形图例"></div>
+            <div class="actions">
+              <button type="button" id="terrain-preview-out" aria-label="缩小预览">−</button>
+              <button type="button" id="terrain-preview-in" aria-label="放大预览">＋</button>
+              <button type="button" id="terrain-preview-fit">适应窗口</button>
+            </div>
+          </div>
+          <p id="terrain-preview-coordinates" role="status"></p>
+          <div id="terrain-preview-view" tabindex="0" role="region" aria-label="可滚动的地形预览">
+            <div id="terrain-preview-plot">
+              <canvas id="terrain-preview-image" role="img" aria-label="已保存标注工程的地形俯视图"></canvas>
+              <svg id="terrain-preview-origin" width="80" height="72" viewBox="-7 -50 80 72" aria-hidden="true" hidden>
+                <path class="axis-x" d="M0 0 H40 M34 -5 L40 0 L34 5"/>
+                <path class="axis-y" d="M0 0 V-40 M-5 -34 L0 -40 L5 -34"/>
+                <circle r="4"/>
+                <text class="axis-x" x="22" y="-9">+X</text>
+                <text class="axis-y" x="8" y="-35">+Y</text>
+                <text x="7" y="16">原点 (0,0)</text>
+              </svg>
+              <span id="terrain-preview-point" aria-hidden="true" hidden></span>
+            </div>
+          </div>
+          <small>深色斜纹表示禁止通行区域，放大后可拖动滚动查看。</small>
+        </div>
+      </dialog>
     </section>
-    <div id="notice" role="status" hidden></div>
+
+    <!-- 4. 参数配置 -->
+    <section id="tab-config" class="tab-panel">
+      <div class="card" style="margin-bottom:14px">
+        <h3>
+          常用参数快速更改（实时生效并同步写入 navigation.yaml）
+          <span id="cfg-qp-pill" class="badge">障碍 ≤ 0.21m · 匹配 ≤ 0.50m</span>
+        </h3>
+        <div class="grid grid-2">
+          <div class="quick-param-box">
+            <div class="qp-head">
+              <strong>障碍物最大高度（常态 / 缩头统一）</strong>
+              <small>修改后同时更新 normal_obs_z_max_m 与 duck_obs_z_max_m 并立即生效</small>
+            </div>
+            <div class="btn-row" style="align-items:center">
+              <input id="cfg-qp-obs-z" type="number" step="0.01" min="0.10" max="2.00" value="0.21" style="width:92px">
+              <span class="muted">米</span>
+              <button type="button" class="primary" onclick="submitQuickObsHeight('cfg-qp-obs-z')">应用</button>
+              <button type="button" onclick="applyQuickObsHeight(0.21)">0.21m</button>
+              <button type="button" onclick="applyQuickObsHeight(0.30)">0.30m</button>
+              <button type="button" onclick="applyQuickObsHeight(0.45)">0.45m</button>
+            </div>
+          </div>
+          <div class="quick-param-box">
+            <div class="qp-head">
+              <strong>匹配过滤高度（低空带通上限）</strong>
+              <small>修改后更新 match_z_max_m 并立即推送至定位匹配节点</small>
+            </div>
+            <div class="btn-row" style="align-items:center">
+              <input id="cfg-qp-match-z" type="number" step="0.05" min="0.15" max="3.00" value="0.50" style="width:92px">
+              <span class="muted">米</span>
+              <button type="button" class="primary" onclick="submitQuickMatchHeight('cfg-qp-match-z')">应用</button>
+              <button type="button" onclick="applyQuickMatchHeight(0.50)">0.50m</button>
+              <button type="button" onclick="applyQuickMatchHeight(0.80)">0.80m</button>
+              <button type="button" onclick="applyQuickMatchHeight(1.00)">1.00m</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          本机参数配置编辑器
+          <div class="btn-row" style="margin:0">
+            <select id="cfg-select" onchange="selectConfig()">
+              <option value="navigation">导航与定位参数</option>
+              <option value="hardware">硬件与接口参数</option>
+              <option value="sim">仿真环境参数</option>
+              <option value="system">系统与日志参数</option>
+            </select>
+            <button onclick="loadConfigs()">重新载入</button>
+            <button class="primary" onclick="saveCurrentConfig()">校验并保存</button>
+          </div>
+        </h3>
+        <textarea id="cfg-editor" class="code-editor" spellcheck="false"></textarea>
+        <div id="cfg-msg" class="muted" style="margin-top:8px">保存前自动进行格式校验，并采用断电安全原子替换写入。</div>
+      </div>
+    </section>
+
+    <!-- 5. 日志与报告 -->
+    <section id="tab-logs" class="tab-panel">
+      <div class="grid grid-2" style="margin-bottom:14px">
+        <div class="card">
+          <h3>黑匣子日志、赛场自动录包与诊断包</h3>
+          <div class="switch-row">
+            <div>
+              <strong>启动定位导航后自动记录日志与分段数据包</strong>
+              <div class="muted">每 10 秒独立封口写入 logs/会话目录/bag，赛场突然断电不丢历史片段</div>
+            </div>
+            <input type="checkbox" id="sw-auto-record" checked onchange="setAutoRecordFlag(this.checked)">
+          </div>
+          <div class="btn-row">
+            <a href="/api/v2/diag_export?seconds=60" style="text-decoration:none"><button class="primary">调试导出最近 60 秒诊断包</button></a>
+            <button class="ok" id="btn-run-sim" onclick="runSimSuite()">一键运行 6 场景闭环回归</button>
+            <button onclick="refreshLogsAndReports()">刷新会话列表</button>
+          </div>
+          <div id="logs-list" class="muted" style="margin-top:10px;max-height:220px;overflow:auto"></div>
+        </div>
+        <div class="card">
+          <h3>实时运行日志</h3>
+          <pre id="live-log" class="log-box">等待系统输出…</pre>
+        </div>
+      </div>
+      <div class="card">
+        <h3>评测可视化报告直览（点击大图可新窗口查看）</h3>
+        <div id="reports-gallery" class="report-gallery"></div>
+      </div>
+    </section>
   </main>
+
+  <div id="notice" role="status" hidden></div>
 </body>
 </html>

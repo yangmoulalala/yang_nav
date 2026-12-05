@@ -1,0 +1,1060 @@
+"""v2_bridge: ROS 2 遥测桥接、地图选择、自动录包开关、离线地图优化、Gazebo 3D 联动与断电安全日志接口。"""
+from __future__ import annotations
+
+from datetime import datetime
+import io
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+
+import numpy as np
+import yaml
+
+WORKSPACE = Path(__file__).resolve().parents[2]
+CONFIG_DIR = WORKSPACE / 'config'
+LOGS_DIR = WORKSPACE / 'logs'
+MAPS_DIR = WORKSPACE / 'maps'
+REPORTS_DIR = WORKSPACE / 'tests' / 'reports'
+
+CONFIG_FILES = ('hardware', 'navigation', 'sim', 'system')
+SIM_ARENAS = ('rmul', 'rmuc')
+
+
+def _is_under_workspace(path: Path) -> bool:
+    try:
+        path.resolve().relative_to(WORKSPACE.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def ensure_configs() -> None:
+    for name in CONFIG_FILES:
+        tpl = CONFIG_DIR / f'{name}.default.yaml'
+        dst = CONFIG_DIR / f'{name}.yaml'
+        if tpl.is_file() and not dst.is_file():
+            shutil.copyfile(tpl, dst)
+
+
+def load_config_text(name: str) -> str:
+    if name not in CONFIG_FILES:
+        raise ValueError(f'未知配置文件: {name}')
+    ensure_configs()
+    p = CONFIG_DIR / f'{name}.yaml'
+    return p.read_text(encoding='utf-8') if p.is_file() else ''
+
+
+def save_config_text(name: str, content: str) -> dict:
+    if name not in CONFIG_FILES:
+        raise ValueError(f'未知配置文件: {name}')
+    parsed = yaml.safe_load(content)
+    if not isinstance(parsed, dict):
+        raise ValueError('YAML 根节点必须是键值映射')
+    ensure_configs()
+    dst = CONFIG_DIR / f'{name}.yaml'
+    tmp = dst.with_suffix('.yaml.tmp')
+    tmp.write_text(content, encoding='utf-8')
+    tmp.replace(dst)
+    return {'saved': str(dst.relative_to(WORKSPACE)), 'keys': list(parsed.keys())}
+
+
+def get_nav_arena() -> dict:
+    ensure_configs()
+    try:
+        cfg = yaml.safe_load(load_config_text('navigation')) or {}
+        arena = cfg.get('arena') or {}
+        sp = arena.get('spawn_pose_self') or [1.25, 1.25, 1.5708]
+        if not isinstance(sp, (list, tuple)) or len(sp) != 3:
+            sp = [1.25, 1.25, 1.5708]
+        return {
+            'name': str(arena.get('name', 'rmul_2027')),
+            'length_m': float(arena.get('length_m', 8.0)),
+            'width_m': float(arena.get('width_m', 12.0)),
+            'spawn_pose_self': [float(sp[0]), float(sp[1]), float(sp[2])],
+            'prior_map_dir': str(arena.get('prior_map_dir', 'maps/rmul/RMUL2027_3V3_V1.0.0_terrain')),
+            'terrain_file': str(arena.get('terrain_file', 'maps/rmul/RMUL2027_3V3_V1.0.0_terrain/terrain.bin')),
+        }
+    except Exception:
+        return {
+            'name': 'rmul_2027',
+            'length_m': 8.0,
+            'width_m': 12.0,
+            'spawn_pose_self': [1.25, 1.25, 1.5708],
+            'prior_map_dir': 'maps/rmul/RMUL2027_3V3_V1.0.0_terrain',
+            'terrain_file': 'maps/rmul/RMUL2027_3V3_V1.0.0_terrain/terrain.bin',
+        }
+
+
+def list_selectable_maps() -> dict:
+    items = []
+    if MAPS_DIR.is_dir():
+        for p in sorted(MAPS_DIR.rglob('*')):
+            if not p.is_dir():
+                continue
+            has_prior = (p / 'prior_low.pcd').is_file() or (p / 'map.pcd').is_file()
+            tbin = p / 'terrain.bin'
+            if not tbin.is_file():
+                for sub in (p / 'terrain' / 'terrain.bin', p / 'terrain_web' / 'terrain.bin'):
+                    if sub.is_file():
+                        tbin = sub
+                        break
+            has_terrain = tbin.is_file()
+            if has_prior or has_terrain:
+                rel_dir = str(p.relative_to(WORKSPACE))
+                rel_terrain = str(tbin.relative_to(WORKSPACE)) if has_terrain else ''
+                label_tags = []
+                if has_prior:
+                    label_tags.append('点云')
+                if has_terrain:
+                    label_tags.append('地形')
+                items.append({
+                    'map_dir': rel_dir,
+                    'terrain_file': rel_terrain,
+                    'has_prior': has_prior,
+                    'has_terrain': has_terrain,
+                    'label': f'{rel_dir}（{"+".join(label_tags)}）',
+                })
+    return {'current': get_nav_arena(), 'maps': items}
+
+
+def _ensure_prior_pcd(map_dir_path: Path) -> None:
+    """若所选地形目录缺少 prior_low.pcd，则自动从 terrain.msgpack 合成墙体先验点云 (Fix P0-1)。"""
+    if (map_dir_path / 'prior_low.pcd').is_file() or (map_dir_path / 'map.pcd').is_file():
+        return
+    tmsg = map_dir_path / 'terrain.msgpack'
+    if tmsg.is_file():
+        try:
+            from nav_terrain.terrain_map import TerrainMap
+            from nav_terrain.terrain_v2 import write_prior_low_pcd_from_terrain
+            tm = TerrainMap.load(tmsg)
+            write_prior_low_pcd_from_terrain(map_dir_path / 'prior_low.pcd', tm)
+        except Exception:
+            pass
+
+
+def _validate_terrain_bin(tpath: Path) -> tuple[int, int, float]:
+    """Validate PNAVTRN2 header, payload byte length, and finite header floats."""
+    if not _is_under_workspace(tpath) or not tpath.is_file():
+        raise ValueError(f'地形文件不存在或越界: {tpath}')
+    raw = tpath.read_bytes()
+    if len(raw) < 36 or raw[:8] != b'PNAVTRN2':
+        raise ValueError(f'无效的 PNAVTRN2 地形文件头: {tpath.name}')
+    ver, w, h, res, ox, oy, margin = struct.unpack('<IIIffff', raw[8:36])
+    if ver != 2 or w <= 0 or h <= 0 or w * h > 40_000_000:
+        raise ValueError(f'无效的地形栅格尺寸: ver={ver}, {w}x{h}')
+    if not all(math.isfinite(v) for v in (res, ox, oy, margin)) or res <= 1e-4 or margin < 0.0 or margin > 10.0:
+        raise ValueError(f'地形文件头含非法数值: res={res}, margin={margin}')
+    expected_bytes = 36 + w * h * 14
+    if len(raw) < expected_bytes:
+        raise ValueError(f'地形文件截断: {len(raw)} < {expected_bytes}')
+    return int(w), int(h), float(res)
+
+
+def select_active_map(map_dir: str, terrain_file: str = '') -> dict:
+    ensure_configs()
+    map_dir = str(map_dir or '').strip()
+    terrain_file = str(terrain_file or '').strip()
+    if not map_dir:
+        raise ValueError('地图目录不能为空')
+    mpath = (WORKSPACE / map_dir).resolve()
+    if not _is_under_workspace(mpath) or mpath == WORKSPACE or not mpath.is_dir():
+        raise ValueError(f'地图目录不存在或非法: {map_dir}')
+
+    _ensure_prior_pcd(mpath)
+    if terrain_file:
+        tpath = (WORKSPACE / terrain_file).resolve()
+        if not _is_under_workspace(tpath) or not tpath.is_file():
+            raise ValueError(f'地形文件不存在或越界: {terrain_file}')
+        terrain_file = str(tpath.relative_to(WORKSPACE))
+    else:
+        for cand in (mpath / 'terrain.bin', mpath / 'terrain' / 'terrain.bin', mpath / 'terrain_web' / 'terrain.bin'):
+            if cand.is_file():
+                terrain_file = str(cand.relative_to(WORKSPACE))
+                break
+
+    if not terrain_file:
+        raise ValueError(f'所选地图目录中未找到有效的 terrain.bin: {map_dir}')
+    w, h, res = _validate_terrain_bin((WORKSPACE / terrain_file).resolve())
+    span_x = w * res
+    span_y = h * res
+
+    is_rmuc = ('rmuc' in map_dir.lower()) or (max(span_x, span_y) > 20.0)
+    if is_rmuc:
+        length_m = 28.0 if span_x >= span_y else 15.0
+        width_m = 15.0 if span_x >= span_y else 28.0
+        arena_name = 'rmuc_2027'
+        spawn_str = None
+    elif span_x < 10.5 and span_y > 10.5:
+        # 3v3 RMUL 新坐标系：己方视角左下角原点，X∈[0,8], Y∈[0,12]
+        length_m, width_m = 8.0, 12.0
+        arena_name = 'rmul_2027'
+        spawn_str = '[1.25, 1.25, 1.5708]'
+    elif span_x > 10.5 and span_y < 10.5:
+        length_m, width_m = 12.0, 8.0
+        arena_name = 'rmul_2027'
+        spawn_str = '[1.25, 6.75, 0.0]'
+    else:
+        length_m = round(max(2.0, span_x - 0.6), 1)
+        width_m = round(max(2.0, span_y - 0.6), 1)
+        arena_name = 'rmul_2027'
+        spawn_str = None
+
+    p = CONFIG_DIR / 'navigation.yaml'
+    raw_txt = p.read_text(encoding='utf-8')
+    lines = raw_txt.splitlines()
+    updates = {
+        'name': arena_name,
+        'prior_map_dir': map_dir,
+        'terrain_file': terrain_file or f'{map_dir}/terrain.bin',
+        'length_m': f'{length_m:.1f}',
+        'width_m': f'{width_m:.1f}',
+    }
+    if spawn_str is not None:
+        updates['spawn_pose_self'] = spawn_str
+    for i, line in enumerate(lines):
+        s = line.lstrip()
+        indent = line[:len(line) - len(s)]
+        for k, v in updates.items():
+            if s.startswith(f'{k}:'):
+                comment = ''
+                if '#' in s:
+                    comment = '  #' + s.split('#', 1)[1]
+                lines[i] = f'{indent}{k}: {v}{comment}'
+                break
+    tmp = p.with_suffix('.yaml.tmp')
+    tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    tmp.replace(p)
+    return {'ok': True, 'current': get_nav_arena()}
+
+
+def load_terrain_overlay() -> dict:
+    arena = get_nav_arena()
+    tpath = WORKSPACE / arena['terrain_file']
+    out = {
+        'length_m': arena['length_m'],
+        'width_m': arena['width_m'],
+        'prior_map_dir': arena['prior_map_dir'],
+        'terrain_file': arena['terrain_file'],
+        'tunnel_pts': [],
+        'trigger_pts': [],
+    }
+    if not tpath.is_file():
+        return out
+    raw = tpath.read_bytes()
+    if len(raw) < 36 or raw[:8] != b'PNAVTRN2':
+        return out
+    ver, w, h, res, ox, oy, _margin = struct.unpack('<IIIffff', raw[8:36])
+    if ver != 2 or w <= 0 or h <= 0:
+        return out
+    n = w * h
+    if len(raw) < 36 + 2 * n:
+        return out
+    label = np.frombuffer(raw, dtype='<u1', count=n, offset=36).reshape((h, w))
+    trigger = np.frombuffer(raw, dtype='<u1', count=n, offset=36 + n).reshape((h, w))
+
+    tr, tc = np.where(label == 7)
+    if len(tr) > 0:
+        step = max(1, len(tr) // 350)
+        out['tunnel_pts'] = [
+            [round(float(ox + (c + 0.5) * res), 2), round(float(oy + (r + 0.5) * res), 2)]
+            for r, c in zip(tr[::step], tc[::step])
+        ]
+    gr, gc = np.where((trigger > 0) & (label != 7) & (label != 1))
+    if len(gr) > 0:
+        step = max(1, len(gr) // 450)
+        out['trigger_pts'] = [
+            [round(float(ox + (c + 0.5) * res), 2), round(float(oy + (r + 0.5) * res), 2)]
+            for r, c in zip(gr[::step], gc[::step])
+        ]
+    return out
+
+
+def get_nav_switches() -> dict:
+    ensure_configs()
+    try:
+        cfg = yaml.safe_load(load_config_text('navigation')) or {}
+        sw = cfg.get('switches') or {}
+        return {
+            'use_prior_terrain_map': bool(sw.get('use_prior_terrain_map', True)),
+            'match_on_startup': bool(sw.get('match_on_startup', True)),
+            'continuous_match_correction': bool(sw.get('continuous_match_correction', True)),
+        }
+    except Exception:
+        return {
+            'use_prior_terrain_map': True,
+            'match_on_startup': True,
+            'continuous_match_correction': True,
+        }
+
+
+def set_nav_switches(updates: dict) -> dict:
+    ensure_configs()
+    cur = get_nav_switches()
+    for k in ('use_prior_terrain_map', 'match_on_startup', 'continuous_match_correction'):
+        if k in updates:
+            cur[k] = bool(updates[k])
+    p = CONFIG_DIR / 'navigation.yaml'
+    lines = p.read_text(encoding='utf-8').splitlines()
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        indent = line[:len(line) - len(stripped)]
+        for k, v in cur.items():
+            if stripped.startswith(f'{k}:'):
+                comment = ''
+                if '#' in stripped:
+                    comment = '  #' + stripped.split('#', 1)[1]
+                lines[i] = f'{indent}{k}: {"true" if v else "false"}{comment}'
+                break
+    tmp = p.with_suffix('.yaml.tmp')
+    tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    tmp.replace(p)
+    return cur
+
+
+def get_quick_params() -> dict:
+    """读取常用快速调节参数：障碍物最大高度（统一用于常态与缩头）与匹配过滤高度。"""
+    ensure_configs()
+    try:
+        cfg = yaml.safe_load(load_config_text('navigation')) or {}
+        pc = cfg.get('perception') or {}
+        mt = cfg.get('matcher') or {}
+        obs_z = float(pc.get('normal_obs_z_max_m', 0.21))
+        match_z = float(mt.get('match_z_max_m', 0.50))
+        return {
+            'obs_z_max_m': round(obs_z, 3),
+            'match_z_max_m': round(match_z, 3),
+        }
+    except Exception:
+        return {'obs_z_max_m': 0.21, 'match_z_max_m': 0.50}
+
+
+def set_quick_params(updates: dict) -> dict:
+    """校验并原子持久化常用快速参数到 config/navigation.yaml。"""
+    ensure_configs()
+    cur = get_quick_params()
+    yaml_updates: dict[str, str] = {}
+    if 'obs_z_max_m' in updates and updates['obs_z_max_m'] is not None:
+        val = float(updates['obs_z_max_m'])
+        if not math.isfinite(val) or not (0.10 <= val <= 2.00):
+            raise ValueError('障碍物最大高度必须在 0.10 ~ 2.00 米之间')
+        cur['obs_z_max_m'] = round(val, 3)
+        yaml_updates['normal_obs_z_max_m'] = f'{cur["obs_z_max_m"]:.2f}'
+        yaml_updates['duck_obs_z_max_m'] = f'{cur["obs_z_max_m"]:.2f}'
+    if 'match_z_max_m' in updates and updates['match_z_max_m'] is not None:
+        val = float(updates['match_z_max_m'])
+        if not math.isfinite(val) or not (0.15 <= val <= 3.00):
+            raise ValueError('匹配过滤高度必须在 0.15 ~ 3.00 米之间')
+        cur['match_z_max_m'] = round(val, 3)
+        yaml_updates['match_z_max_m'] = f'{cur["match_z_max_m"]:.2f}'
+    if yaml_updates:
+        p = CONFIG_DIR / 'navigation.yaml'
+        lines = p.read_text(encoding='utf-8').splitlines()
+        for i, line in enumerate(lines):
+            stripped = line.lstrip()
+            indent = line[:len(line) - len(stripped)]
+            for k, v in yaml_updates.items():
+                if stripped.startswith(f'{k}:'):
+                    comment = ''
+                    if '#' in stripped:
+                        comment = '  #' + stripped.split('#', 1)[1]
+                    lines[i] = f'{indent}{k}: {v}{comment}'
+                    break
+        tmp = p.with_suffix('.yaml.tmp')
+        tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        tmp.replace(p)
+    return cur
+
+
+def get_auto_record() -> bool:
+    ensure_configs()
+    try:
+        cfg = yaml.safe_load(load_config_text('system')) or {}
+        return bool((cfg.get('logging') or {}).get('bag_auto_record', True))
+    except Exception:
+        return True
+
+
+def set_auto_record(enabled: bool) -> dict:
+    ensure_configs()
+    p = CONFIG_DIR / 'system.yaml'
+    raw = p.read_text(encoding='utf-8') if p.is_file() else ''
+    lines = raw.splitlines()
+    val = 'true' if enabled else 'false'
+    replaced = False
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith('bag_auto_record:'):
+            indent = line[:len(line) - len(stripped)]
+            comment = ''
+            if '#' in stripped:
+                comment = '  #' + stripped.split('#', 1)[1]
+            lines[i] = f'{indent}bag_auto_record: {val}{comment}'
+            replaced = True
+            break
+    if not replaced:
+        cfg = yaml.safe_load(raw) or {}
+        cfg.setdefault('logging', {})['bag_auto_record'] = bool(enabled)
+        out = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)
+    else:
+        out = '\n'.join(lines) + '\n'
+    tmp = p.with_suffix('.yaml.tmp')
+    tmp.write_text(out, encoding='utf-8')
+    tmp.replace(p)
+    return {'ok': True, 'auto_record': bool(enabled)}
+
+
+def get_sim_arena() -> str:
+    ensure_configs()
+    try:
+        cfg = yaml.safe_load(load_config_text('sim')) or {}
+        val = str(cfg.get('arena', '')).strip().lower()
+        if val in SIM_ARENAS:
+            return val
+    except Exception:
+        pass
+    nav_name = str(get_nav_arena().get('name', '')).lower()
+    return 'rmuc' if 'rmuc' in nav_name else 'rmul'
+
+
+def set_sim_arena(arena: str) -> dict:
+    val = str(arena or '').strip().lower()
+    if val not in SIM_ARENAS:
+        raise ValueError(f'无效的仿真场地: {arena}（仅支持 rmul 或 rmuc）')
+    ensure_configs()
+    p = CONFIG_DIR / 'sim.yaml'
+    raw = p.read_text(encoding='utf-8') if p.is_file() else ''
+    lines = raw.splitlines()
+    replaced = False
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith('arena:') and not stripped.startswith('arena_'):
+            indent = line[:len(line) - len(stripped)]
+            comment = ''
+            if '#' in stripped:
+                comment = '  #' + stripped.split('#', 1)[1]
+            lines[i] = f'{indent}arena: {val}{comment}'
+            replaced = True
+            break
+    if not replaced:
+        insert_at = 0
+        for i, line in enumerate(lines):
+            if line.lstrip().startswith('arena_stl:'):
+                insert_at = i
+                break
+        lines.insert(insert_at, f'arena: {val}                       # Gazebo 仿真场地：rmul (3v3) | rmuc (7v7)')
+    out = '\n'.join(lines) + '\n'
+    tmp = p.with_suffix('.yaml.tmp')
+    tmp.write_text(out, encoding='utf-8')
+    tmp.replace(p)
+    return {'ok': True, 'sim_arena': val}
+
+
+def collect_terrain_catalog() -> dict:
+    from .terrain import field_references, terrain_sources
+
+    sources = terrain_sources()
+    maps_list: list[str] = []
+    terrain_dirs: list[str] = []
+    if MAPS_DIR.is_dir():
+        for p in sorted(MAPS_DIR.rglob('*')):
+            if p.is_dir():
+                rel = str(p.relative_to(WORKSPACE))
+                if (p / 'prior_low.pcd').is_file() or (p / 'map.pcd').is_file() or (p / 'clouds').is_dir() or (p / 'keyframes').is_dir():
+                    maps_list.append(rel)
+                if (p / 'terrain.json').is_file() or (p / 'terrain.bin').is_file():
+                    terrain_dirs.append(rel)
+    if LOGS_DIR.is_dir():
+        for sub in sorted([d for d in LOGS_DIR.iterdir() if d.is_dir()], reverse=True)[:15]:
+            ap = sub / 'auto_map' / 'prior_low.pcd'
+            if ap.is_file():
+                sources.append(str(ap.relative_to(WORKSPACE)))
+    refs = field_references(sources)
+    return {
+        'maps': sorted(set(maps_list)),
+        'terrain': sorted(set(terrain_dirs)),
+        'terrain_sources': sources,
+        'terrain_references': refs,
+    }
+
+
+def enforce_logs_quota() -> dict:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    max_gb, keep_sessions = 10.0, 30
+    try:
+        sys_cfg = yaml.safe_load(load_config_text('system')) or {}
+        max_gb = float(sys_cfg.get('logging', {}).get('logs_max_gb', 10.0))
+        keep_sessions = int(sys_cfg.get('logging', {}).get('logs_keep_sessions', 30))
+    except Exception:
+        pass
+    sessions = sorted([p for p in LOGS_DIR.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime)
+    removed = []
+
+    def total_bytes():
+        return sum(f.stat().st_size for d in sessions if d.exists() for f in d.rglob('*') if f.is_file())
+
+    while len(sessions) > keep_sessions or total_bytes() > max_gb * (1024 ** 3):
+        if len(sessions) <= 1:
+            break
+        oldest = sessions.pop(0)
+        shutil.rmtree(oldest, ignore_errors=True)
+        removed.append(oldest.name)
+    return {'sessions': len(sessions), 'removed': removed}
+
+
+def list_reports() -> list[dict]:
+    out = []
+    if not REPORTS_DIR.is_dir():
+        return out
+    for sub in sorted(REPORTS_DIR.iterdir()):
+        if not sub.is_dir():
+            continue
+        files = sorted(f.name for f in sub.iterdir() if f.is_file() and f.suffix.lower() in ('.png', '.gif', '.html', '.json'))
+        if files:
+            out.append({'name': sub.name, 'files': files})
+    return out
+
+
+def list_logs() -> list[dict]:
+    if not LOGS_DIR.is_dir():
+        return []
+    out = []
+    for sub in sorted([p for p in LOGS_DIR.iterdir() if p.is_dir()], reverse=True)[:30]:
+        size_mb = sum(f.stat().st_size for f in sub.rglob('*') if f.is_file()) / (1024 * 1024)
+        bag_dir = sub / 'bag'
+        bag_files = list(bag_dir.glob('*.mcap')) if bag_dir.is_dir() else []
+        out.append({
+            'name': sub.name,
+            'size_mb': round(size_mb, 2),
+            'has_auto_map': (sub / 'auto_map' / 'prior_low.pcd').is_file(),
+            'has_blackbox': (sub / 'flight.jsonl').is_file(),
+            'has_bag': bag_dir.is_dir(),
+            'bag_segments': len(bag_files),
+        })
+    return out
+
+
+def export_diag_zip(seconds: int = 60) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        for name in CONFIG_FILES:
+            p = CONFIG_DIR / f'{name}.yaml'
+            if p.is_file():
+                zf.write(p, f'config/{p.name}')
+        if LOGS_DIR.is_dir():
+            sessions = sorted([p for p in LOGS_DIR.iterdir() if p.is_dir()], reverse=True)
+            if sessions:
+                latest = sessions[0]
+                bb = latest / 'flight.jsonl'
+                if bb.is_file():
+                    lines = bb.read_text(errors='ignore').splitlines()
+                    tail = '\n'.join(lines[-max(200, seconds * 25):])
+                    zf.writestr(f'logs/{latest.name}/flight_tail.jsonl', tail)
+        for rep in REPORTS_DIR.glob('*/summary.json'):
+            zf.write(rep, f'reports/{rep.parent.name}/summary.json')
+    return buf.getvalue()
+
+
+class RosV2Bridge:
+    """单进程 ROS 2 导航栈实时遥测、指令、自动录包、Gazebo 3D 联动与离线优化桥接器。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loc_status: dict = {'mode': 'OFFLINE', 'detail': '系统未启动', 'pose': {'x': 0, 'y': 0, 'z': 0, 'yaw': 0}}
+        self._nav_status: dict = {'nav_state': 'IDLE', 'passage_mode': 'FREE_CRUISE', 'plan_status': '-', 'detail': '系统未启动', 'emergency_locked': False}
+        self._chassis_status: dict = {'transport': 'gazebo', 'online': False, 'tx_frames': 0, 'rx_frames': 0, 'bad_crc': 0}
+        self._loc_stamp = 0.0
+        self._nav_stamp = 0.0
+        self._chassis_stamp = 0.0
+        self._ros_ok = False
+        self._node = None
+        self._loc_cmd_pub = None
+        self._nav_cmd_pub = None
+        self._stack_proc: subprocess.Popen | None = None
+        self._sim_proc: subprocess.Popen | None = None
+        self._opt_proc: subprocess.Popen | None = None
+        self._opt_log: list[str] = []
+        self._opt_status = '空闲'
+        self._opt_output = ''
+        self._stack_log: list[str] = []
+        self._control_locked = False
+        self._sim_mode_label = '未运行'
+        self._running_sim_arena: str | None = None
+        self._bag_recorder_alive = False
+        self._last_quota_check = time.time()
+        self._start_ros_thread()
+
+    def _start_ros_thread(self) -> None:
+        def runner():
+            try:
+                os.environ['ROS_LOCALHOST_ONLY'] = '1'
+                import rclpy
+                from rclpy.node import Node
+                from std_msgs.msg import String
+                if not rclpy.ok():
+                    rclpy.init()
+                node = Node('pnav_web_bridge')
+                self._node = node
+                self._loc_cmd_pub = node.create_publisher(String, '/localization/command_json', 10)
+                self._nav_cmd_pub = node.create_publisher(String, '/nav/command_json', 10)
+
+                def on_loc(msg):
+                    try:
+                        data = json.loads(msg.data)
+                        with self._lock:
+                            self._loc_status = data
+                            self._loc_stamp = time.time()
+                    except Exception:
+                        pass
+
+                def on_nav(msg):
+                    try:
+                        data = json.loads(msg.data)
+                        with self._lock:
+                            self._nav_status = data
+                            self._nav_stamp = time.time()
+                            if 'emergency_locked' in data:
+                                self._control_locked = bool(data['emergency_locked'])
+                    except Exception:
+                        pass
+
+                def on_ch(msg):
+                    try:
+                        data = json.loads(msg.data)
+                        with self._lock:
+                            self._chassis_status = data
+                            self._chassis_stamp = time.time()
+                    except Exception:
+                        pass
+
+                def check_bag_node():
+                    try:
+                        names = node.get_node_names()
+                        alive = any('rosbag2_recorder' in n for n in names)
+                        with self._lock:
+                            self._bag_recorder_alive = alive
+                    except Exception:
+                        pass
+                    now_q = time.time()
+                    if now_q - self._last_quota_check >= 300.0:
+                        self._last_quota_check = now_q
+                        try:
+                            enforce_logs_quota()
+                        except Exception:
+                            pass
+
+                node.create_subscription(String, '/localization/status_json', on_loc, 10)
+                node.create_subscription(String, '/nav/status_json', on_nav, 10)
+                node.create_subscription(String, '/chassis/status_json', on_ch, 10)
+                node.create_timer(1.0, check_bag_node)
+                self._ros_ok = True
+                rclpy.spin(node)
+            except Exception as exc:
+                self._stack_log.append(f'[桥接] ROS 2 桥接未激活: {exc}')
+
+        t = threading.Thread(target=runner, daemon=True)
+        t.start()
+
+    def publish_loc_cmd(self, payload: dict) -> dict:
+        if self._loc_cmd_pub is not None:
+            from std_msgs.msg import String
+            m = String()
+            m.data = json.dumps(payload)
+            self._loc_cmd_pub.publish(m)
+            return {'ok': True, 'sent': payload}
+        return {'ok': False, 'error': 'ROS 2 桥接未连接'}
+
+    def publish_nav_cmd(self, payload: dict) -> dict:
+        if payload.get('action') == 'set_lock':
+            with self._lock:
+                self._control_locked = bool(payload.get('locked', False))
+        if self._nav_cmd_pub is not None:
+            from std_msgs.msg import String
+            m = String()
+            m.data = json.dumps(payload)
+            self._nav_cmd_pub.publish(m)
+            return {'ok': True, 'sent': payload}
+        return {'ok': True, 'local_only': True, 'sent': payload}
+
+    def apply_switches(self, updates: dict) -> dict:
+        cur = set_nav_switches(updates)
+        self.publish_loc_cmd({'action': 'set_switches', **cur})
+        self.publish_nav_cmd({'action': 'set_use_prior', 'use_prior_terrain_map': cur['use_prior_terrain_map']})
+        mapping_mode = not (
+            cur['use_prior_terrain_map'] or cur['match_on_startup'] or cur['continuous_match_correction']
+        )
+        return {'ok': True, 'switches': cur, 'mapping_mode': mapping_mode}
+
+    def apply_quick_params(self, updates: dict) -> dict:
+        cur = set_quick_params(updates)
+        if 'obs_z_max_m' in updates and updates['obs_z_max_m'] is not None:
+            self.publish_nav_cmd({'action': 'set_quick_params', 'obs_z_max_m': cur['obs_z_max_m']})
+        if 'match_z_max_m' in updates and updates['match_z_max_m'] is not None:
+            self.publish_loc_cmd({'action': 'set_quick_params', 'match_z_max_m': cur['match_z_max_m']})
+        return {'ok': True, 'quick_params': cur}
+
+    def save_current_map(self, name: str = '', source_session: str = '') -> dict:
+        import re
+        clean_name = re.sub(r'[^A-Za-z0-9_\-.]', '_', str(name or '').strip()).strip('._')
+        if not clean_name:
+            clean_name = datetime.now().strftime('scan_%Y%m%d_%H%M%S')
+        dst_dir = (MAPS_DIR / clean_name).resolve()
+        if not _is_under_workspace(dst_dir) or dst_dir.parent != MAPS_DIR.resolve():
+            raise ValueError(f'非法地图保存名称: {name}')
+
+        src_pcd: Path | None = None
+        src_session_clean = str(source_session or '').strip()
+        if src_session_clean:
+            cand = (LOGS_DIR / src_session_clean / 'auto_map' / 'prior_low.pcd').resolve()
+            if not _is_under_workspace(cand) or not cand.is_file():
+                raise ValueError(f'指定会话中未找到自动建图文件: {src_session_clean}')
+            src_pcd = cand
+        else:
+            # Flush live AutoMapper first so latest voxels are persisted atomically before copying
+            with self._lock:
+                prev_flushes = int(self._loc_status.get('auto_map_flushes', 0) or 0)
+                live_path = str(self._loc_status.get('auto_map_path', '') or '')
+            if self._loc_cmd_pub is not None:
+                self.publish_loc_cmd({'action': 'flush_auto_map'})
+                deadline = time.time() + 1.0
+                while time.time() < deadline:
+                    with self._lock:
+                        if int(self._loc_status.get('auto_map_flushes', 0) or 0) > prev_flushes:
+                            live_path = str(self._loc_status.get('auto_map_path', '') or live_path)
+                            break
+                    time.sleep(0.05)
+            if live_path:
+                lp = Path(live_path)
+                if not lp.is_absolute():
+                    lp = (WORKSPACE / lp).resolve()
+                if lp.is_file():
+                    src_pcd = lp
+            if src_pcd is None and LOGS_DIR.is_dir():
+                for sub in sorted([d for d in LOGS_DIR.iterdir() if d.is_dir()], reverse=True):
+                    cand = sub / 'auto_map' / 'prior_low.pcd'
+                    if cand.is_file() and cand.stat().st_size > 100:
+                        src_pcd = cand
+                        break
+        if src_pcd is None or not src_pcd.is_file():
+            raise ValueError('当前尚未生成可保存的建图点云（请先启动系统并移动雷达采集数据）')
+
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst_prior = dst_dir / 'prior_low.pcd'
+        dst_map = dst_dir / 'map.pcd'
+        shutil.copy2(src_pcd, dst_prior)
+        shutil.copy2(src_pcd, dst_map)
+
+        pts_count = 0
+        try:
+            sys.path.insert(0, str(WORKSPACE / 'src' / 'navigation' / 'nav_terrain'))
+            from nav_terrain.point_cloud import read_pcd
+            pts_count = int(len(read_pcd(dst_prior)))
+        except Exception:
+            pass
+        return {
+            'ok': True,
+            'map_dir': str(dst_dir.relative_to(WORKSPACE)),
+            'pcd_path': str(dst_prior.relative_to(WORKSPACE)),
+            'source': str(src_pcd.relative_to(WORKSPACE)) if _is_under_workspace(src_pcd) else str(src_pcd),
+            'points': pts_count,
+            'size_kb': round(dst_prior.stat().st_size / 1024.0, 1),
+        }
+
+    def start_stack(self, mode: str = 'gazebo', gui: bool = True, arena: str | None = None) -> dict:
+        with self._lock:
+            if self._stack_proc and self._stack_proc.poll() is None:
+                return {'ok': True, 'message': '导航栈已在运行中'}
+            ensure_configs()
+            enforce_logs_quota()
+            nav_arena = get_nav_arena()
+            _ensure_prior_pcd(WORKSPACE / nav_arena['prior_map_dir'])
+
+            env = os.environ.copy()
+            env['ROS_LOCALHOST_ONLY'] = '1'
+            session_name = datetime.now().strftime('%Y%m%d_%H%M%S')
+            session_dir = str(LOGS_DIR / session_name)
+            is_gazebo = (mode != 'real')
+            locked = (not is_gazebo)
+            self._control_locked = locked
+            auto_rec = get_auto_record()
+            if is_gazebo:
+                if arena is not None and str(arena).strip():
+                    sim_arena = set_sim_arena(str(arena))['sim_arena']
+                else:
+                    sim_arena = get_sim_arena()
+                self._running_sim_arena = sim_arena
+                self._sim_mode_label = f'Gazebo 3D 物理仿真（{sim_arena.upper()}）'
+            else:
+                sim_arena = None
+                self._running_sim_arena = None
+                self._sim_mode_label = '真车实机模式'
+
+            cmd = [
+                'ros2', 'launch', 'nav_bringup', 'navigation.launch.py',
+                f'mode:={"gazebo" if is_gazebo else "real"}',
+                f'launch_gazebo:={"true" if is_gazebo else "false"}',
+                f'gui:={"true" if gui else "false"}',
+                f'session_dir:={session_dir}',
+                f'default_control_locked:={"true" if locked else "false"}',
+                f'auto_record:={"true" if auto_rec else "false"}',
+            ]
+            if is_gazebo and sim_arena:
+                cmd.append(f'arena:={sim_arena}')
+            self._stack_proc = subprocess.Popen(
+                cmd, cwd=str(WORKSPACE), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                preexec_fn=os.setsid,
+            )
+            self._stack_log = [f'[启动 {self._sim_mode_label}] {" ".join(cmd)}']
+
+            def drain(proc):
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    with self._lock:
+                        self._stack_log.append(line.rstrip())
+                        if len(self._stack_log) > 300:
+                            self._stack_log = self._stack_log[-300:]
+
+            threading.Thread(target=drain, args=(self._stack_proc,), daemon=True).start()
+            return {
+                'ok': True,
+                'session_dir': session_dir,
+                'auto_record': auto_rec,
+                'mode': self._sim_mode_label,
+                'sim_arena': sim_arena,
+            }
+
+    @staticmethod
+    def _kill_proc_unlocked(proc: subprocess.Popen | None) -> None:
+        """Terminate process group WITHOUT holding self._lock (prevents drain-thread deadlock, Fix P1-5!)."""
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+            except Exception:
+                proc.terminate()
+            try:
+                proc.wait(timeout=6.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+
+    def stop_stack(self) -> dict:
+        with self._lock:
+            proc = self._stack_proc
+            self._stack_proc = None
+            sim_proc = self._sim_proc
+            self._sim_proc = None
+            self._sim_mode_label = '未运行'
+            self._running_sim_arena = None
+        self._kill_proc_unlocked(proc)
+        self._kill_proc_unlocked(sim_proc)
+        return {'ok': True, 'message': '导航栈与 Gazebo 进程已安全停止' if proc else '当前没有由页面启动的导航进程'}
+
+    def start_optimizer(self, payload: dict) -> dict:
+        with self._lock:
+            if self._opt_proc and self._opt_proc.poll() is None:
+                raise ValueError('离线地图优化任务正在运行中，请等待完成或先取消')
+            src_raw = str(payload.get('source', '')).strip()
+            out_raw = str(payload.get('output', '')).strip()
+            if not src_raw or not out_raw:
+                raise ValueError('请填写输入地图目录与输出地图目录')
+            src = (WORKSPACE / src_raw).resolve()
+            out = (WORKSPACE / out_raw).resolve()
+            if not _is_under_workspace(src) or not src.exists():
+                raise ValueError(f'输入地图目录不存在: {src_raw}')
+            if not (src / 'keyframes.txt').is_file():
+                raise ValueError('离线地图优化需要包含 keyframes.txt 与 clouds/ 的关键帧地图目录（单文件 prior_low.pcd 可直接用于「地形标注」或「180° 对称拼接」）')
+            if not _is_under_workspace(out):
+                raise ValueError('输出目录必须位于工作区内')
+            if out == src or out.is_relative_to(src) or src.is_relative_to(out):
+                raise ValueError('输出目录不能与输入目录重叠')
+            threads = max(1, min(32, int(payload.get('threads', 4))))
+            cmd = ['bash', 'tools/optimize_map.sh', '--in', str(src), '--out', str(out), '--overwrite', '--threads', str(threads)]
+            if not bool(payload.get('mls', True)):
+                cmd.append('--no-mls')
+            if not bool(payload.get('raycasting', False)):
+                cmd.append('--no-raycasting')
+            else:
+                ox = float(payload.get('origin_x', 0.0))
+                oy = float(payload.get('origin_y', 0.0))
+                oz = float(payload.get('origin_z', 0.0))
+                cmd.extend(['--lidar-origin', str(ox), str(oy), str(oz)])
+
+            env = os.environ.copy()
+            env['ROS_LOCALHOST_ONLY'] = '1'
+            self._opt_status = '运行中'
+            self._opt_output = out_raw
+            self._opt_log = [f'[启动优化] {" ".join(cmd)}']
+            self._opt_proc = subprocess.Popen(
+                cmd, cwd=str(WORKSPACE), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                preexec_fn=os.setsid,
+            )
+
+            def drain_opt(proc):
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    with self._lock:
+                        self._opt_log.append(line.rstrip())
+                        if len(self._opt_log) > 300:
+                            self._opt_log = self._opt_log[-300:]
+                rc = proc.wait()
+                with self._lock:
+                    self._opt_status = '已完成' if rc == 0 else f'异常退出（代码 {rc}）'
+
+            threading.Thread(target=drain_opt, args=(self._opt_proc,), daemon=True).start()
+            return {'ok': True, 'output': out_raw}
+
+    def stop_optimizer(self) -> dict:
+        with self._lock:
+            proc = self._opt_proc
+            self._opt_proc = None
+            if proc:
+                self._opt_status = '已取消'
+                self._opt_log.append('[提示] 用户取消了离线地图优化任务')
+        self._kill_proc_unlocked(proc)
+        return {'ok': True, 'message': '已取消离线优化任务' if proc else '当前没有运行中的优化任务'}
+
+    def run_light_sim_suite(self) -> dict:
+        with self._lock:
+            if self._sim_proc and self._sim_proc.poll() is None:
+                return {'ok': True, 'running': True, 'message': '闭环回归测试正在运行中'}
+            arena = get_nav_arena()
+            tbin = arena['terrain_file']
+            tpath = (WORKSPACE / tbin).resolve()
+            if not _is_under_workspace(tpath):
+                raise ValueError(f'地形文件路径越界: {tbin}')
+            _validate_terrain_bin(tpath)
+
+            sim_runner = (WORKSPACE / 'install' / 'sentry_nav_core' / 'lib' / 'sentry_nav_core' / 'sentry_sim_runner').resolve()
+            if not sim_runner.is_file():
+                raise ValueError('找不到 sentry_sim_runner，请先执行 bash cli.sh build')
+            out_dir = (WORKSPACE / 'tests' / 'reports' / 'phase2_sim').resolve()
+            report_script = (WORKSPACE / 'tests' / 'scenarios' / 'generate_visual_report.py').resolve()
+
+            env = os.environ.copy()
+            env['ROS_LOCALHOST_ONLY'] = '1'
+            lib_dirs = ['/opt/ros/jazzy/lib']
+            install_dir = WORKSPACE / 'install'
+            if install_dir.is_dir():
+                for pkg_lib in sorted(install_dir.glob('*/lib')):
+                    if pkg_lib.is_dir():
+                        lib_dirs.append(str(pkg_lib))
+            prev_ld = env.get('LD_LIBRARY_PATH', '')
+            env['LD_LIBRARY_PATH'] = ':'.join(lib_dirs + ([prev_ld] if prev_ld else []))
+
+            self._sim_proc = subprocess.Popen(
+                [str(sim_runner), str(tpath), str(out_dir)],
+                cwd=str(WORKSPACE), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                preexec_fn=os.setsid,
+            )
+
+            def drain_sim(proc):
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    with self._lock:
+                        self._stack_log.append('[回归] ' + line.rstrip())
+                        if len(self._stack_log) > 300:
+                            self._stack_log = self._stack_log[-300:]
+                rc = proc.wait()
+                if rc == 0 and report_script.is_file():
+                    rep = subprocess.Popen(
+                        [sys.executable, str(report_script), str(out_dir)],
+                        cwd=str(WORKSPACE), env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                        preexec_fn=os.setsid,
+                    )
+                    assert rep.stdout is not None
+                    for line in rep.stdout:
+                        with self._lock:
+                            self._stack_log.append('[报告] ' + line.rstrip())
+                            if len(self._stack_log) > 300:
+                                self._stack_log = self._stack_log[-300:]
+                    rep.wait()
+
+            threading.Thread(target=drain_sim, args=(self._sim_proc,), daemon=True).start()
+        return {'ok': True, 'started': True}
+
+    def state_snapshot(self) -> dict:
+        now = time.time()
+        auto_rec = get_auto_record()
+        sim_arena = get_sim_arena()
+        arena = get_nav_arena()
+        cfg_switches = get_nav_switches()
+        cfg_quick = get_quick_params()
+        with self._lock:
+            stack_running = self._stack_proc is not None and self._stack_proc.poll() is None
+            sim_running = self._sim_proc is not None and self._sim_proc.poll() is None
+            opt_running = self._opt_proc is not None and self._opt_proc.poll() is None
+            loc_fresh = (now - self._loc_stamp) < 2.5
+            nav_fresh = (now - self._nav_stamp) < 2.5
+            ch_fresh = (now - self._chassis_stamp) < 2.5
+            loc_mode = str(self._loc_status.get('mode', ''))
+            has_odom = bool(self._loc_status.get('has_odom', False))
+            sensor_age = float(self._loc_status.get('sensor_age_s', 99.0))
+            live_stack = stack_running or loc_fresh or nav_fresh
+            eff_switches = (
+                self._loc_status.get('switches')
+                if (loc_fresh and isinstance(self._loc_status.get('switches'), dict))
+                else cfg_switches
+            )
+            eff_quick = {
+                'obs_z_max_m': (
+                    round(float(self._nav_status['obs_z_max_m']), 3)
+                    if (nav_fresh and 'obs_z_max_m' in self._nav_status)
+                    else cfg_quick['obs_z_max_m']
+                ),
+                'match_z_max_m': (
+                    round(float(self._loc_status['match_z_max_m']), 3)
+                    if (loc_fresh and 'match_z_max_m' in self._loc_status)
+                    else cfg_quick['match_z_max_m']
+                ),
+            }
+            mapping_mode = not (
+                bool(eff_switches.get('use_prior_terrain_map', True))
+                or bool(eff_switches.get('match_on_startup', True))
+                or bool(eff_switches.get('continuous_match_correction', True))
+            )
+            return {
+                'timestamp': now,
+                'ros_bridge_ok': self._ros_ok,
+                'stack_running': live_stack,
+                'sim_mode_label': self._sim_mode_label if stack_running else ('外部终端运行中' if live_stack else '未运行'),
+                'sim_suite_running': sim_running,
+                'control_locked': self._control_locked,
+                'auto_record': auto_rec,
+                'sim_arena': sim_arena,
+                'running_sim_arena': self._running_sim_arena if stack_running else None,
+                'bag_recording': bool(self._bag_recorder_alive),
+                'arena': arena,
+                'switches': eff_switches,
+                'quick_params': eff_quick,
+                'mapping_mode': mapping_mode,
+                'lamps': {
+                    'sensor': 'green' if (loc_fresh and sensor_age < 1.0) else 'red',
+                    'chassis': 'green' if (ch_fresh and self._chassis_status.get('online')) else ('yellow' if ch_fresh else 'red'),
+                    'localization': 'green' if (loc_fresh and ('LOCKED' in loc_mode or (has_odom and loc_mode == 'PURE_LIO'))) else ('yellow' if loc_fresh else 'red'),
+                    'navigation': 'green' if (nav_fresh and self._nav_status.get('nav_state') in ('NAVIGATING', 'HOLDING_GOAL', 'AT_GOAL')) else ('yellow' if nav_fresh else 'red'),
+                },
+                'localization': self._loc_status,
+                'navigation': self._nav_status,
+                'chassis': self._chassis_status,
+                'optimizer': {
+                    'running': opt_running,
+                    'status': self._opt_status,
+                    'output': self._opt_output,
+                    'log_tail': self._opt_log[-80:],
+                },
+                'log_tail': self._stack_log[-60:],
+            }

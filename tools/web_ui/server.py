@@ -1,377 +1,300 @@
+"""yang_nav v2 单端口 5 标签页全中文响应式 WebUI 服务器。"""
+from __future__ import annotations
+
 import argparse
-import fcntl
-from functools import lru_cache, partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
-import os
+import mimetypes
 from pathlib import Path
-import signal
-import threading
-import traceback
-from urllib.parse import parse_qs, urlsplit
+import sys
+from urllib.parse import parse_qs, unquote, urlparse
 
-import rclpy
-from rclpy.executors import SingleThreadedExecutor
-from rclpy.signals import SignalHandlerOptions
+from .terrain import TerrainEditor, preview_archive
+from .v2_bridge import (
+    REPORTS_DIR,
+    WORKSPACE,
+    RosV2Bridge,
+    _is_under_workspace,
+    collect_terrain_catalog,
+    ensure_configs,
+    export_diag_zip,
+    get_auto_record,
+    get_nav_arena,
+    get_quick_params,
+    get_sim_arena,
+    list_logs,
+    list_reports,
+    list_selectable_maps,
+    load_config_text,
+    load_terrain_overlay,
+    save_config_text,
+    select_active_map,
+    set_auto_record,
+    set_sim_arena,
+)
 
-from .processes import LABELS, OWNERS, PROCESSES, Processes
-from .ros_state import RosState
-from .settings import Settings, WORKSPACE, candidates, prior_path, terrain_path
-from .terrain import (TerrainEditor, field_references, matches_prior, preview_archive,
-                      render_match_reference, terrain_sources)
+STATIC_DIR = Path(__file__).resolve().parent / 'static'
 
 
-STATIC = Path(__file__).with_name('static')
-ASSETS = {'/': ('index.html', 'text/html'), '/style.css': ('style.css', 'text/css'),
-          '/app.js': ('app.js', 'text/javascript'), '/terrain.js': ('terrain.js', 'text/javascript')}
-
-
-def finite(value):
+def _finite_json(value):
     if isinstance(value, dict):
-        return {key: finite(item) for key, item in value.items()}
+        return {k: _finite_json(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [finite(item) for item in value]
+        return [_finite_json(v) for v in value]
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
 
 
-class Console:
-    def __init__(self, directory, ros, foxglove_port):
-        self.settings = Settings(directory)
-        self.processes = Processes(self.settings, ros, directory)
+class WebAppContext:
+    def __init__(self) -> None:
+        ensure_configs()
+        self.bridge = RosV2Bridge()
         self.terrain = TerrainEditor()
-        self.ros = ros
-        self.operation = threading.Lock()
-        self.admission = threading.Lock()
-        self.domain = os.environ.get('ROS_DOMAIN_ID', '0')
-        self.foxglove_port = foxglove_port
-
-    def snapshot(self):
-        return dict(domain=self.domain, profile=self.settings.profile,
-                    ros=self.ros.snapshot(), processes=self.processes.describe(),
-                    serial_intents=self.ros.intents_enabled(), matching_map=self.matching_map(),
-                    foxglove_online='/foxglove_bridge' in self.ros.node_names(),
-                    foxglove_port=self.foxglove_port)
-
-    def matching_map(self):
-        prior = self.preview_prior()
-        if not prior:
-            return None
-        loc = self.processes.entries.get('localization')
-        config = loc.parameters if self.processes.alive('localization') else self.settings.active
-        nav = self.processes.entries.get('navigation')
-        try:
-            folder = (Path(nav.output) if self.processes.alive('navigation') and nav.output else
-                      terrain_path(config['terrain_dir'] or str(prior)))
-            meta = folder / 'terrain.json'
-            stat = meta.stat()
-            return read_landmarks(meta, prior, stat.st_ino, stat.st_mtime_ns)
-        except (ValueError, OSError, TypeError):
-            return None
-
-    def preview_prior(self):
-        if self.processes.alive('localization'):
-            process = self.processes.entries['localization']
-            return Path(process.output) if process.parameters['mode'] == 'localization' else None
-        if self.settings.active['mode'] != 'localization' or '/backend_node' in self.ros.node_names():
-            return None
-        try:
-            return prior_path(self.settings.active['prior_map'])
-        except ValueError:
-            return None
-
-    def serial_intents(self):
-        return dict(enabled=self.ros.intents_enabled())
-
-    def set_serial_intents(self, body):
-        if set(body) - {'enabled'}:
-            raise ValueError('串口意图导航只接受 enabled 参数')
-        enabled = body.get('enabled')
-        if type(enabled) is not bool:
-            raise ValueError('串口意图导航的 enabled 必须是布尔值 true 或 false')
-        self.ros.set_intents_enabled(enabled)
-        return dict(enabled=enabled, message=f'串口意图导航已{"开启" if enabled else "关闭"}')
-
-    def config(self):
-        sources = terrain_sources()
-        return {**self.settings.data, **candidates(), 'terrain_sources': sources,
-                'terrain_references': field_references(sources, self.preview_prior()),
-                'fields': {profile: self.settings.fields(profile) for profile in ('sim', 'real')}}
-
-    def action(self, route, body):
-        stop = route == '/api/stack/stop'
-        with self.admission:
-            if self.processes.cancel_start.is_set():
-                raise ValueError('工作台正在关闭进程')
-            if stop:
-                self.processes.cancel_start.set()
-            elif not self.operation.acquire(blocking=False):
-                raise ValueError('有操作正在执行，请等待完成，或点击关闭全部')
-        if stop:
-            self.operation.acquire()
-        try:
-            return self.perform(route, body)
-        finally:
-            with self.admission:
-                self.operation.release()
-                if stop:
-                    self.processes.cancel_start.clear()
-
-    def perform(self, route, body):
-        processes = self.processes
-        if route == '/api/setup':
-            profile = body.get('profile')
-            if profile != self.settings.profile:
-                active = any(processes.alive(name) for name in PROCESSES if name != 'optimizer')
-                external = self.ros.node_names().intersection(node for names in OWNERS.values() for node in names)
-                if active or external:
-                    raise ValueError('请关闭当前 ROS 域的业务进程和录包后切换平台')
-            self.settings.setup(body)
-            return '配置已保存。重启相关进程后应用。'
-        if route == '/api/tune':
-            overrides = body.get('values')
-            if body.get('profile') != self.settings.profile or not isinstance(overrides, dict):
-                raise ValueError('请刷新页面并核对当前平台')
-            self.settings.tune(overrides)
-            return '参数已保存。重启相关进程后应用。'
-        if route == '/api/favorite':
-            return self.settings.favorite(body)
-        if route == '/api/stack/start':
-            processes.start_stack()
-            return '启动请求已提交，可在工作台查看 ROS 节点是否就绪。'
-        if route == '/api/stack/stop':
-            processes.stop_stack()
-            return '本工作台启动的进程已关闭。'
-        if route == '/api/goal':
-            processes.send_goal(body)
-            return '目标已交给发送器，查看进程日志确认 Nav2 是否接受。'
-        if route == '/api/cancel_goal':
-            if processes.alive('goal'):
-                processes.stop('goal')
-                return '网页目标发送器已退出，查看日志确认取消结果。'
-            return self.ros.call('cancel_goal')
-        if route == '/api/save_map':
-            if processes.alive('localization') and not processes.active_mapping():
-                raise ValueError('保存地图只用于建图模式')
-            return self.ros.call('save_map')
-        if route == '/api/relocalize':
-            if processes.active_mapping():
-                raise ValueError('全局重定位需要先验地图匹配模式')
-            if processes.alive('navigation') or {'/bt_navigator', '/cmd_gate'} & self.ros.node_names():
-                raise ValueError('请先停止 Nav2 并确认车辆停稳，再做全局重定位')
-            return self.ros.call('relocalize')
-        if route == '/api/use-reference-pose':
-            if not processes.alive('localization') or processes.active_mapping():
-                raise ValueError('请单独启动先验地图定位，再使用参考点')
-            if processes.alive('navigation') or processes.alive('goal') or self.ros.node_names().intersection(OWNERS['navigation']):
-                raise ValueError('请先停止 Nav2 并确认车辆停稳')
-            terrain = self.matching_map()
-            if (not terrain or body.get('revision') != terrain['revision'] or
-                    'match' not in terrain['landmarks'] or terrain.get('match_yaw_deg') is None):
-                raise ValueError('匹配参考点或 yaw 缺失，或所选地图已更新；请刷新核对')
-            if body.get('confirmed') is not True:
-                raise ValueError('请确认车辆已停在参考点且雷达朝向与标注一致')
-            if self.ros.snapshot().get('localization', {}).get('status') != 'INITIALIZING':
-                raise ValueError('仅在初始化阶段接受人工位姿，不覆盖已建立的定位')
-            return self.ros.use_reference_pose(terrain)
-        prefix, _, action = route.rpartition('/')
-        name = prefix.removeprefix('/api/process/')
-        if not prefix.startswith('/api/process/') or name not in PROCESSES[:-1] or action not in ('start', 'stop', 'restart'):
-            raise ValueError('未知操作')
-        if action == 'start':
-            processes.start(name, body)
-        elif action == 'stop':
-            processes.stop(name)
-        else:
-            processes.restart(name, body)
-        return f'{LABELS[name]} 操作已提交'
 
 
-@lru_cache(maxsize=32)
-def read_landmarks(meta, prior, inode, modified):
-    data = json.loads(meta.read_text(encoding='utf-8'))
-    if not isinstance(data, dict) or not matches_prior(data.get('frame'), data.get('source'), prior):
-        return None
-    raw = data.get('landmarks', {})
-    if not isinstance(raw, dict):
-        return None
-    points = {name: pair for name, pair in raw.items() if name in ('home', 'target', 'match') and
-              isinstance(pair, list) and len(pair) == 2 and
-              all(type(value) in (int, float) and math.isfinite(value) for value in pair)}
-    yaw = data.get('match_yaw_deg')
-    if 'match' not in points or type(yaw) not in (int, float) or not -180 <= yaw <= 180:
-        yaw = None
-    return dict(terrain=str(meta.parent), prior=str(prior), landmarks=points, match_yaw_deg=yaw, revision=f'{inode}-{modified}',
-                grid=[data.get('resolution'), data.get('origin'), data.get('size')])
+class V2RequestHandler(BaseHTTPRequestHandler):
+    ctx: WebAppContext
 
+    def log_message(self, fmt: str, *args) -> None:
+        return
 
-class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, console, **kwargs):
-        self.console = console
-        super().__init__(*args, **kwargs)
-
-    def setup(self):
-        super().setup()
-        self.connection.settimeout(8)
-
-    def respond(self, status, body, content_type='application/json', headers=()):
-        if not isinstance(body, bytes):
-            body = json.dumps(finite(body), ensure_ascii=False, allow_nan=False).encode()
-        self.send_response(status)
-        self.send_header('Content-Type', f'{content_type}; charset=utf-8')
-        self.send_header('Content-Length', str(len(body)))
+    def send_json(self, code: int, data) -> None:
+        raw = json.dumps(_finite_json(data), ensure_ascii=False, allow_nan=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(raw)))
         self.send_header('Cache-Control', 'no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy',
-                         "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
-        for key, value in headers:
-            self.send_header(key, value)
         self.end_headers()
+        self.wfile.write(raw)
+
+    def send_bytes(self, code: int, content_type: str, data: bytes, filename: str | None = None,
+                   extra_headers: dict[str, str] | None = None) -> None:
+        self.send_response(code)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        if filename:
+            self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_json_body(self) -> dict:
+        n = int(self.headers.get('Content-Length', '0') or '0')
+        if n <= 0:
+            return {}
+        def _reject_nonfinite(tok: str):
+            raise ValueError(f'请求包含非法数值: {tok}')
+        obj = json.loads(self.rfile.read(n).decode('utf-8'), parse_constant=_reject_nonfinite)
+        if not isinstance(obj, dict):
+            raise ValueError('JSON 请求体必须是对象')
+        return obj
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        route = parsed.path
+        qs = parse_qs(parsed.query)
         try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            if route == '/api/v2/state':
+                return self.send_json(200, self.ctx.bridge.state_snapshot())
+            if route == '/api/v2/auto_record':
+                return self.send_json(200, {'auto_record': get_auto_record()})
+            if route == '/api/v2/sim_arena':
+                return self.send_json(200, {'sim_arena': get_sim_arena()})
+            if route == '/api/v2/quick_params':
+                return self.send_json(200, get_quick_params())
+            if route == '/api/v2/maps_catalog':
+                return self.send_json(200, list_selectable_maps())
+            if route == '/api/v2/terrain_overlay':
+                return self.send_json(200, load_terrain_overlay())
+            if route == '/api/v2/configs':
+                return self.send_json(200, {k: load_config_text(k) for k in ('hardware', 'navigation', 'sim', 'system')})
+            if route == '/api/v2/terrain_catalog':
+                return self.send_json(200, collect_terrain_catalog())
+            if route == '/api/v2/reports':
+                return self.send_json(200, {'reports': list_reports()})
+            if route == '/api/v2/logs':
+                return self.send_json(200, {'logs': list_logs()})
+            if route == '/api/v2/diag_export':
+                sec = int((qs.get('seconds') or ['60'])[0])
+                return self.send_bytes(200, 'application/zip', export_diag_zip(sec), 'yang_nav_diag.zip')
+            if route == '/api/v2/prior_preview':
+                arena = get_nav_arena()
+                mdir = WORKSPACE / arena['prior_map_dir']
+                p = mdir / 'prior_low.pcd'
+                if not p.is_file():
+                    p = mdir / 'map.pcd'
+                pts = []
+                if p.is_file():
+                    sys.path.insert(0, str(WORKSPACE / 'src' / 'navigation' / 'nav_terrain'))
+                    from nav_terrain.point_cloud import read_pcd
+                    arr = read_pcd(p)
+                    step = max(1, len(arr) // 1800)
+                    pts = [[round(float(x), 3), round(float(y), 3)] for x, y in arr[::step, :2]]
+                return self.send_json(200, {
+                    'points': pts,
+                    'length_m': arena['length_m'],
+                    'width_m': arena['width_m'],
+                    'prior_map_dir': arena['prior_map_dir'],
+                })
 
-    def do_GET(self):
-        request = urlsplit(self.path)
-        route = request.path
-        if route in ASSETS:
-            name, content_type = ASSETS[route]
-            self.respond(200, (STATIC / name).read_bytes(), content_type)
-        elif route == '/api/status':
-            self.respond(200, self.console.snapshot())
-        elif route == '/api/config':
-            self.respond(200, self.console.config())
-        elif route == '/api/serial_intents':
-            self.respond(200, self.console.serial_intents())
-        elif route == '/api/match-reference':
-            try:
-                terrain = self.console.matching_map()
-                revision = parse_qs(request.query).get('revision', [''])[0]
-                if not terrain or 'match' not in terrain['landmarks'] or terrain['revision'] != revision:
-                    raise ValueError('匹配参考点缺失或地图已经切换')
-                png = render_match_reference(Path(terrain['terrain']), terrain['grid'], terrain['landmarks']['match'], terrain['match_yaw_deg'])
-                if terrain != self.console.matching_map():
-                    raise ValueError('地形已经更新，请重新选用')
-                self.respond(200, png, 'image/png')
-            except (OSError, ValueError) as exc:
-                self.respond(400, {'error': str(exc)})
-        elif route == '/api/terrain':
-            self.respond(200, self.console.terrain.snapshot())
-        elif route == '/api/terrain/project-preview':
-            query = parse_qs(request.query)
-            try:
-                image, metadata = preview_archive(query.get('source', [''])[0], self.console.preview_prior())
-                self.respond(200, image, 'image/png', [('X-Terrain-Preview', json.dumps(metadata))])
-            except ValueError as exc:
-                self.respond(400, {'error': str(exc)})
-        elif route in ('/api/terrain/preview', '/api/terrain/owners', '/api/terrain/patch'):
-            query = parse_qs(request.query)
-            revision = query.get('revision', [''])[0]
-            try:
-                if route.endswith('/patch'):
-                    self.respond(200, self.console.terrain.details(revision, int(query.get('id', ['0'])[0])))
-                else:
-                    body, mime = self.console.terrain.raster(route.rsplit('/', 1)[1], revision)
-                    self.respond(200, body, mime)
-            except ValueError as exc:
-                self.respond(400, {'error': str(exc)})
-        elif route.startswith('/api/log/') and route.removeprefix('/api/log/') in PROCESSES:
-            self.respond(200, {'text': self.console.processes.log(route.removeprefix('/api/log/'))})
-        else:
-            self.respond(404, {'error': '页面不存在'})
+            # ---- 完整交互式 WebUI 地形标注编辑器接口 ----
+            if route == '/api/terrain':
+                return self.send_json(200, self.ctx.terrain.snapshot())
+            if route == '/api/terrain/preview':
+                rev = (qs.get('revision') or [self.ctx.terrain.revision])[0]
+                data, ctype = self.ctx.terrain.raster('preview', rev)
+                return self.send_bytes(200, ctype, data)
+            if route == '/api/terrain/owners':
+                rev = (qs.get('revision') or [self.ctx.terrain.revision])[0]
+                data, ctype = self.ctx.terrain.raster('owners', rev)
+                return self.send_bytes(200, ctype, data)
+            if route == '/api/terrain/patch':
+                rev = (qs.get('revision') or [self.ctx.terrain.revision])[0]
+                pid = int((qs.get('id') or ['0'])[0])
+                return self.send_json(200, self.ctx.terrain.details(rev, pid))
+            if route == '/api/terrain/project-preview':
+                # Fix P0-8: preview_archive returns (png_bytes, meta_dict); send image/png + X-Terrain-Preview header!
+                src_arg = (qs.get('source') or qs.get('path') or [''])[0]
+                png_bytes, meta = preview_archive(src_arg)
+                return self.send_bytes(
+                    200, 'image/png', png_bytes,
+                    extra_headers={'X-Terrain-Preview': json.dumps(_finite_json(meta), ensure_ascii=True, allow_nan=False)},
+                )
 
-    def do_POST(self):
-        if (self.headers.get('X-Nav-Console') != '1' or
-                self.headers.get_content_type() != 'application/json'):
-            self.respond(403, {'error': '请从工作台页面提交操作'})
-            return
+            if route.startswith('/reports/'):
+                rel = unquote(route.removeprefix('/reports/'))
+                target = (REPORTS_DIR / rel).resolve()
+                if not target.is_relative_to(REPORTS_DIR.resolve()) or not target.is_file():
+                    return self.send_json(404, {'error': '报告文件不存在'})
+                ctype = mimetypes.guess_type(str(target))[0] or 'application/octet-stream'
+                return self.send_bytes(200, ctype, target.read_bytes())
+
+            rel = 'index.html' if route in ('/', '') else route.lstrip('/')
+            if rel.startswith('static/'):
+                rel = rel.removeprefix('static/')
+            target = (STATIC_DIR / rel).resolve()
+            if not target.is_relative_to(STATIC_DIR.resolve()) or not target.is_file():
+                return self.send_json(404, {'error': f'未找到资源: {route}'})
+            ctype = mimetypes.guess_type(str(target))[0] or 'application/octet-stream'
+            return self.send_bytes(200, ctype, target.read_bytes())
+        except Exception as exc:
+            return self.send_json(400, {'error': str(exc)})
+
+    def do_POST(self) -> None:
+        route = urlparse(self.path).path
         try:
-            route = urlsplit(self.path).path
-            terrain_operation = route.startswith('/api/terrain/')
-            length = int(self.headers.get('Content-Length', 0))
-            if not 0 < length <= (131072 if terrain_operation else 8192):
-                raise ValueError('请求大小超出限制')
-            body = json.loads(self.rfile.read(length))
-            if not isinstance(body, dict):
-                raise ValueError('无效的请求数据')
-            if terrain_operation:
-                result = self.console.terrain.action(route.removeprefix('/api/terrain/'), body)
-            elif route == '/api/serial_intents':
-                result = self.console.set_serial_intents(body)
-            else:
-                result = {'message': self.console.action(route, body)}
-            self.respond(200, result)
-        except (ValueError, OSError) as exc:
-            self.respond(400, {'error': str(exc)})
-        except Exception:
-            traceback.print_exc()
-            self.respond(500, {'error': '操作失败，请查看 WebUI 终端日志'})
+            body = self.read_json_body()
+            if route.startswith('/api/terrain/'):
+                op = route.removeprefix('/api/terrain/')
+                if op == 'load':
+                    op = 'open'
+                if 'revision' not in body:
+                    body['revision'] = self.ctx.terrain.revision
+                if op == 'export' and 'output' not in body and 'out' in body:
+                    body['output'] = body['out']
+                res = self.ctx.terrain.action(op, body)
+                if isinstance(res, dict):
+                    res['state'] = self.ctx.terrain.snapshot()
+                return self.send_json(200, res)
+            if route == '/api/v2/select_map':
+                return self.send_json(200, select_active_map(
+                    str(body.get('map_dir', '')),
+                    str(body.get('terrain_file', '')),
+                ))
+            if route == '/api/v2/auto_record':
+                return self.send_json(200, set_auto_record(bool(body.get('enabled', True))))
+            if route == '/api/v2/sim_arena':
+                return self.send_json(200, set_sim_arena(str(body.get('arena', ''))))
+            if route == '/api/v2/switches':
+                return self.send_json(200, self.ctx.bridge.apply_switches(body))
+            if route == '/api/v2/quick_params':
+                return self.send_json(200, self.ctx.bridge.apply_quick_params(body))
+            if route == '/api/v2/mapping_mode':
+                en = bool(body.get('enabled', True))
+                return self.send_json(200, self.ctx.bridge.apply_switches({
+                    'use_prior_terrain_map': not en,
+                    'match_on_startup': not en,
+                    'continuous_match_correction': not en,
+                }))
+            if route == '/api/v2/map/save_current':
+                return self.send_json(200, self.ctx.bridge.save_current_map(
+                    str(body.get('name', '')),
+                    str(body.get('session', '')),
+                ))
+            if route == '/api/v2/stack/start':
+                mode = str(body.get('mode', 'gazebo'))
+                if 'transport' in body and 'mode' not in body:
+                    mode = 'real' if str(body.get('transport')) == 'serial' else 'gazebo'
+                arena = body.get('arena')
+                return self.send_json(200, self.ctx.bridge.start_stack(
+                    mode=mode,
+                    gui=bool(body.get('gui', True)),
+                    arena=str(arena) if arena is not None else None,
+                ))
+            if route == '/api/v2/stack/stop':
+                return self.send_json(200, self.ctx.bridge.stop_stack())
+            if route == '/api/v2/optimizer/start':
+                return self.send_json(200, self.ctx.bridge.start_optimizer(body))
+            if route == '/api/v2/optimizer/stop':
+                return self.send_json(200, self.ctx.bridge.stop_optimizer())
+            if route == '/api/v2/sim/run_suite':
+                return self.send_json(200, self.ctx.bridge.run_light_sim_suite())
+            if route == '/api/v2/loc/action':
+                return self.send_json(200, self.ctx.bridge.publish_loc_cmd(body))
+            if route == '/api/v2/nav/action':
+                return self.send_json(200, self.ctx.bridge.publish_nav_cmd(body))
+            if route.startswith('/api/v2/configs/'):
+                name = route.removeprefix('/api/v2/configs/')
+                return self.send_json(200, save_config_text(name, str(body.get('content', ''))))
+            if route == '/api/v2/map/stitch180':
+                import subprocess
+                in_pcd = str(body.get('in_pcd', '')).strip()
+                out_pcd = str(body.get('out_pcd', '')).strip()
+                if not in_pcd or not out_pcd:
+                    raise ValueError('请填写输入与输出点云路径')
+                in_path = (WORKSPACE / in_pcd).resolve()
+                out_path = (WORKSPACE / out_pcd).resolve()
+                if not _is_under_workspace(in_path) or not in_path.is_file():
+                    raise ValueError(f'输入点云不存在: {in_pcd}')
+                if not _is_under_workspace(out_path):
+                    raise ValueError('输出路径必须位于工作区内')
+                length = str(float(body.get('length', 12.0)))
+                width = str(float(body.get('width', 8.0)))
+                out = subprocess.check_output(
+                    ['python3', str(WORKSPACE / 'tools' / 'cad_map' / 'stitch_half_field.py'),
+                     '--in-pcd', str(in_path), '--out-pcd', str(out_path), '--length', length, '--width', width],
+                    cwd=str(WORKSPACE), text=True, stderr=subprocess.STDOUT,
+                )
+                return self.send_json(200, {'ok': True, 'output': out.strip(), 'out_pcd': out_pcd})
+            return self.send_json(404, {'error': f'未知接口: {route}'})
+        except Exception as exc:
+            return self.send_json(400, {'error': str(exc)})
 
-    def log_request(self, code='-', size='-'):
-        if self.command != 'GET' or str(code) not in ('200', '404'):
-            super().log_request(code, size)
 
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description='yang_nav v2 全中文响应式 WebUI')
+    ap.add_argument('--host', default='0.0.0.0')
+    ap.add_argument('--port', type=int, default=8080)
+    args = ap.parse_args(argv)
 
-def port(raw):
-    value = int(raw)
-    if not 1 <= value <= 65535:
-        raise argparse.ArgumentTypeError('端口必须在 1 到 65535 之间')
-    return value
-
-
-def main():
-    parser = argparse.ArgumentParser(description='yang_nav ROS 2 Web 工作台')
-    parser.add_argument('--host', default='0.0.0.0')
-    parser.add_argument('--port', default=8080, type=port)
-    parser.add_argument('--foxglove-port', default=8766, type=port)
-    args = parser.parse_args()
-    if args.port == args.foxglove_port:
-        parser.error('网页与 Foxglove Bridge 需要不同端口')
-    domain = os.environ.get('ROS_DOMAIN_ID', '0')
-    if not domain.isdecimal():
-        parser.error('ROS_DOMAIN_ID 必须是数字')
-    directory = WORKSPACE / 'log' / 'web_ui' / f'domain_{int(domain)}'
-    directory.mkdir(parents=True, exist_ok=True)
-    lock = (directory / 'console.lock').open('w')
+    ctx = WebAppContext()
+    handler_cls = type('BoundV2Handler', (V2RequestHandler,), {'ctx': ctx})
+    httpd = ThreadingHTTPServer((args.host, args.port), handler_cls)
+    print(f'[yang_nav v2 控制台] 已启动：http://{args.host}:{args.port}')
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        parser.error(f'ROS 域 {domain} 已运行一个 WebUI')
-    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
-    ros = RosState()
-    executor = SingleThreadedExecutor()
-    executor.add_node(ros)
-    spinner = threading.Thread(target=executor.spin, daemon=True)
-    spinner.start()
-    console = Console(directory, ros, args.foxglove_port)
-    handler = partial(Handler, console=console)
-    try:
-        with ThreadingHTTPServer((args.host, args.port), handler) as http:
-            def shutdown(_signum, _frame):
-                threading.Thread(target=http.shutdown, daemon=True).start()
-
-            signal.signal(signal.SIGTERM, shutdown)
-            signal.signal(signal.SIGINT, shutdown)
-            print(f'WebUI http://{args.host}:{args.port}  ·  ROS_DOMAIN_ID={domain}', flush=True)
-            http.serve_forever()
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
     finally:
-        try:
-            console.processes.cancel_start.set()
-            with console.operation:
-                try:
-                    console.processes.stop_stack()
-                finally:
-                    console.processes.stop('optimizer')
-        finally:
-            executor.shutdown()
-            spinner.join()
-            ros.destroy_node()
-            rclpy.shutdown()
-            lock.close()
+        ctx.bridge.stop_optimizer()
+        ctx.bridge.stop_stack()
+        httpd.server_close()
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

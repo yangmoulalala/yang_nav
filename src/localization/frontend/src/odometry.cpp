@@ -68,6 +68,10 @@ bool Odometry::resetWarm() {
             .normalized();
     state.pose.position.setZero();
     state.velocity = world_rotation * state.velocity;
+    // Clamp/zero runaway velocity on warm reset so velocity-fuse recovery never copies >5m/s state back in!
+    if (!state.velocity.allFinite() || state.velocity.norm() > 4.0) {
+        state.velocity.setZero();
+    }
     ErrorStateFilter next_filter;
     next_filter.reset(state, warmCovariance(previous, world_rotation, yaw_gradient, config_));
     auto next = std::make_unique<Preparation>(config_);

@@ -1,0 +1,37 @@
+# yang_nav v2 仿真配置模板（轻量快速仿真 + Gazebo 抽检共用）
+
+arena: rmul                       # Gazebo 仿真场地：rmul (3v3) | rmuc (7v7)
+arena_stl: maps/cad_rmul/rmul_field.stl
+stadium_roof_enabled: true        # 开启 8m 体育馆天花板（1:1 复现 85% 高空外点毒点）
+stadium_roof_height_m: 8.0
+
+sensors:
+  lidar_rate_hz: 10.0
+  lidar_noise_std_m: 0.015
+  imu_rate_hz: 200.0
+  imu_gyro_noise: 0.005
+  imu_accel_noise: 0.05
+
+chassis_sim:
+  velocity_tau_s: 0.08            # 底盘一阶速度响应时间常数 (s)
+  free_spin_rpm: 120.0            # 自由小陀螺转速 (RPM)
+  deform_duration_s: 0.9          # 过洞机械压低耗时 (s)
+
+scenarios:
+  spawn_noise: [0.20, -0.15, 0.12]   # 随机手摆误差 [dx_m, dy_m, dyaw_rad]
+  inject_drift_m: [0.35, -0.25]      # 抗漂移过洞压力测试注入漂移 (m)
+  inject_drift_yaw_deg: 8.0          # 抗漂移过洞注入航向偏角 (deg)
+  prematch_crowd_s: 5.0              # 开赛前围人站立时长 (s)
+  dynamic_enemies:
+    - name: enemy_blocker
+      x: 5.5
+      y: 4.0
+      vx: 0.0
+      vy: 0.0
+      radius_m: 0.35
+    - name: enemy_patrol
+      x: 7.0
+      y: 2.5
+      vx: -0.6
+      vy: 0.3
+      radius_m: 0.35

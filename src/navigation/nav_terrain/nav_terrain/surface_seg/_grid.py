@@ -10,7 +10,7 @@ from scipy import ndimage
 class SegParams:
     resolution: float = 0.025     # m per cell
     z_max: float = 1.6            # model: ignore triangles starting above this height
-    min_clear: float = 0.25       # model: ground = lowest surface with at least this headroom
+    min_clear: float = 0.20       # model: ground = lowest surface with at least this headroom (< 0.25m tunnel!)
     roof_height: float = 1.0      # headroom below this = covered (tunnel); patches split at cover changes
     cloud_z_min: float = -1.0     # cloud: crop
     cloud_z_max: float = 1.5

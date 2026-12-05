@@ -57,11 +57,11 @@ struct VoxelMap::Impl {
         static std::atomic<std::uint64_t> sequence{1};
         return sequence.fetch_add(1, std::memory_order_relaxed);
     }
-    /// 在根数量限制内创建新的体素根节点。
-    Cell& create(const VoxelKey& key) {
+    /// 在根数量限制内创建新的体素根节点；满容时安全返回 nullptr 避免抛异常导致 ZLIO 停摆。
+    Cell* tryCreate(const VoxelKey& key) {
         if (index.size() >= config.maximum_roots)
-            throw std::runtime_error("moment map exceeds root resource limit");
-        return index.insert(key);
+            return nullptr;
+        return &index.insert(key);
     }
 
     /// 优先使用当前地图版本的根节点查询缓存。
@@ -104,13 +104,14 @@ void VoxelMap::insert(const std::vector<MapPoint>& points) {
     ++impl_->revision;
     auto add = [&](const MapPoint& point, bool seed) {
         const auto key = keyFor(point.point, impl_->config.voxel_size);
-        const auto found = impl_->index.find(key);
-        auto& cell = found ? *found : impl_->create(key);
+        auto* cell = impl_->index.find(key);
+        if (!cell) cell = impl_->tryCreate(key);
+        if (!cell) return;
         if (seed)
-            cell.node.seed(point);
+            cell->node.seed(point);
         else
-            cell.node.update(point, voxelCenter(key, impl_->config.voxel_size),
-                             impl_->config.voxel_size * .5, 0);
+            cell->node.update(point, voxelCenter(key, impl_->config.voxel_size),
+                              impl_->config.voxel_size * .5, 0);
     };
     if (!impl_->initialized) {
         for (const auto& p : points)
@@ -131,16 +132,17 @@ void VoxelMap::insert(const std::vector<Observation>& points, const Estimate& es
     for (const auto& point : points) {
         const Vec3 world = estimate.state.pose.apply(point.point);
         const auto key = keyFor(world, impl_->config.voxel_size);
-        const auto found = impl_->index.find(key);
-        auto& cell = found ? *found : impl_->create(key);
+        auto* cell = impl_->index.find(key);
+        if (!cell) cell = impl_->tryCreate(key);
+        if (!cell) continue;
         const auto materialize = [&]() {
             return MapPointView{world, rotation * point.covariance * rotation.transpose(), shared};
         };
         if (!impl_->initialized)
-            cell.node.seed(materialize());
+            cell->node.seed(materialize());
         else
-            cell.node.update(world, materialize, voxelCenter(key, impl_->config.voxel_size),
-                             impl_->config.voxel_size * .5, 0);
+            cell->node.update(world, materialize, voxelCenter(key, impl_->config.voxel_size),
+                              impl_->config.voxel_size * .5, 0);
     }
     if (!impl_->initialized)
         impl_->initialize();

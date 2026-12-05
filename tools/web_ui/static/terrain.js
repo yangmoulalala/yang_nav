@@ -22,8 +22,20 @@
   let details;
   let busy = false;
   let gesture;
+  let originDraft = null;
   let pendingMapSource = false;
+  let needsFit = false;
   let view = {x: 0, y: 0, scale: 1};
+  const toolHints = {
+    select: '左键点选 · Ctrl 加选 · Shift 拖动框选 · 点空白或 Esc 取消选中',
+    box: '按住左键拖拽框选多个面片 · 按住 Ctrl 加选',
+    pan: '按住左键拖动平移画布 · 滚轮缩放',
+    brush: '按住左键涂抹区域（可新建面片 / 并入选中 / 恢复分割）',
+    rectangle: '按住左键拖拽绘制矩形区域（可从图外边缘起笔）',
+    polygon: '按住左键连续拖动圈出闭合区域（套索）',
+    line: '按住左键画一条完整穿过面片的直线以分割面片（可从图外边缘起笔）',
+    origin: '点击新原点并沿期望 +X 方向拖拽（按住 Shift 吸附 15°）',
+  };
 
   const project = () => state?.project;
   const patchPath = (part) => `terrain/${part}?revision=${encodeURIComponent(state.revision)}`;
@@ -64,14 +76,18 @@
     for (const button of element('terrain').querySelectorAll('form button')) button.disabled = busy;
     for (const button of documentButtons) button.disabled = busy;
     const selected = selection.size;
-    const mapPoint = project()?.frame === 'map' && Object.hasOwn(landmarks, tool.value);
-    element('landmark-remove').hidden = !mapPoint;
-    element('landmark-remove').disabled = busy || !project()?.landmarks?.[tool.value];
-    const showYaw = mapPoint && tool.value === 'match';
-    element('match-yaw-field').hidden = element('match-yaw-apply').hidden = !showYaw;
-    element('match-yaw').disabled = element('match-yaw-apply').disabled = busy || !project()?.landmarks?.match || project()?.match_yaw_deg === undefined;
+    if (element('landmark-remove')) {
+      const mapPoint = project()?.frame === 'map' && Object.hasOwn(landmarks, tool.value);
+      element('landmark-remove').hidden = !mapPoint;
+      element('landmark-remove').disabled = busy || !project()?.landmarks?.[tool.value];
+    }
+    if (element('match-yaw-field')) {
+      element('match-yaw-field').hidden = true;
+      if (element('match-yaw-apply')) element('match-yaw-apply').hidden = true;
+    }
     element('patch-type').disabled = element('patch-passable').disabled = busy || !selected;
     element('patch-direction').querySelector('button').disabled = busy || !selected;
+    if (element('terrain-clear-selection')) element('terrain-clear-selection').disabled = busy || !selected;
     const referenceChanged = referenceInput.value && referenceInput.value !== project()?.reference;
     element('terrain-reference').querySelector('button').disabled = busy || !referenceChanged;
     registerForm.querySelector('[type="submit"]').disabled = busy || !project()?.reference || !!referenceChanged;
@@ -97,7 +113,9 @@
   }
 
   function fit() {
-    if (!image || canvas.clientWidth === 0) return;
+    if (!image) return;
+    if (canvas.clientWidth === 0) { needsFit = true; return; }
+    needsFit = false;
     const {width, height} = sizeCanvas();
     const scale = Math.min((width - 24) / image.width, (height - 24) / image.height);
     view = {scale, x: (width - image.width * scale) / 2, y: (height - image.height * scale) / 2};
@@ -140,9 +158,77 @@
     context.stroke();
     context.fillStyle = '#fff';
     context.fill();
-    context.strokeText('map (0, 0)', 7, 16);
-    context.fillText('map (0, 0)', 7, 16);
+    context.strokeText('原点 (0, 0)', 7, 16);
+    context.fillText('原点 (0, 0)', 7, 16);
     context.restore();
+  }
+
+  function drawOriginDraft(map, draft) {
+    if (!draft) return;
+    const [cx, cy] = mapToCanvas(map, draft.x, draft.y);
+    const rad = (draft.yaw_deg || 0) * Math.PI / 180;
+    const drawAxis = (ang, color, label) => {
+      const len = 48;
+      const ex = cx + Math.cos(ang) * len;
+      const ey = cy - Math.sin(ang) * len;
+      context.save();
+      context.lineCap = context.lineJoin = 'round';
+      context.setLineDash([6, 4]);
+      context.lineWidth = 4.5;
+      context.strokeStyle = '#10161d';
+      context.beginPath(); context.moveTo(cx, cy); context.lineTo(ex, ey); context.stroke();
+      context.lineWidth = 2.5;
+      context.strokeStyle = color;
+      context.beginPath(); context.moveTo(cx, cy); context.lineTo(ex, ey); context.stroke();
+      context.setLineDash([]);
+      const headAng = Math.atan2(ey - cy, ex - cx);
+      context.fillStyle = color;
+      context.beginPath();
+      context.moveTo(ex, ey);
+      context.lineTo(ex - 9 * Math.cos(headAng - 0.45), ey - 9 * Math.sin(headAng - 0.45));
+      context.lineTo(ex - 9 * Math.cos(headAng + 0.45), ey - 9 * Math.sin(headAng + 0.45));
+      context.closePath();
+      context.fill();
+      context.font = 'bold 12px sans-serif';
+      context.strokeStyle = '#10161d';
+      context.lineWidth = 3.5;
+      context.strokeText(label, ex + 5, ey + 4);
+      context.fillText(label, ex + 5, ey + 4);
+      context.restore();
+    };
+    drawAxis(rad, '#fb7185', '新+X');
+    drawAxis(rad + Math.PI / 2, '#4ade80', '新+Y');
+    context.save();
+    context.beginPath();
+    context.arc(cx, cy, 6, 0, 2 * Math.PI);
+    context.fillStyle = '#facc15';
+    context.fill();
+    context.lineWidth = 2.5;
+    context.strokeStyle = '#10161d';
+    context.stroke();
+    context.font = 'bold 12px sans-serif';
+    const tag = `新原点 (${draft.x.toFixed(2)}, ${draft.y.toFixed(2)}) ${draft.yaw_deg.toFixed(1)}°`;
+    context.strokeText(tag, cx + 10, cy + 18);
+    context.fillStyle = '#fef08a';
+    context.fillText(tag, cx + 10, cy + 18);
+    context.restore();
+  }
+
+  function canvasToWorld(map, cx, cy) {
+    return [
+      map.origin[0] + ((cx - view.x) / view.scale) * map.resolution,
+      map.origin[1] + (map.height - (cy - view.y) / view.scale) * map.resolution,
+    ];
+  }
+
+  function syncOriginForm(draft) {
+    const form = element('terrain-origin-form');
+    if (!form) return;
+    if (draft) {
+      form.elements.x.value = Number(draft.x).toFixed(3);
+      form.elements.y.value = Number(draft.y).toFixed(3);
+      form.elements.yaw_deg.value = Number(draft.yaw_deg).toFixed(1);
+    }
   }
 
   function draw() {
@@ -155,7 +241,8 @@
     context.drawImage(image, ...dimensions);
     if (selection.size) context.drawImage(selectionLayer, ...dimensions);
     const map = project();
-    if (map?.frame === 'map') drawMapOrigin(map);
+    if (map) drawMapOrigin(map);
+    if (map && originDraft) drawOriginDraft(map, originDraft);
     for (const [name, [x, y]] of Object.entries(map?.landmarks || {})) {
       const [label, color] = landmarks[name];
       const [left, top] = mapToCanvas(map, x, y);
@@ -192,7 +279,7 @@
         context.restore();
       }
     }
-    if (!gesture || gesture.kind === 'pan' || gesture.kind === 'select' || Object.hasOwn(landmarks, gesture.kind)) return;
+    if (!gesture || gesture.kind === 'pan' || gesture.kind === 'select' || gesture.kind === 'origin' || Object.hasOwn(landmarks, gesture.kind)) return;
     const {points, kind} = gesture;
     const [first, last] = [points[0], points.at(-1)];
     const point = ([col, row]) => [view.x + (col + 0.5) * view.scale,
@@ -332,21 +419,22 @@
     workspace.hidden = false;
     const map = project();
     const marked = map.patches.filter((row) => row.type >= 0).length;
-    element('landmark-tools').disabled = map.frame !== 'map';
-    if (map.frame !== 'map' && Object.hasOwn(landmarks, tool.value)) {
+    if (element('landmark-tools')) element('landmark-tools').disabled = map.frame !== 'map';
+    if (Object.hasOwn(landmarks, tool.value)) {
       tool.value = 'select'; tool.dispatchEvent(new Event('change'));
     }
     const summary = element('landmark-summary');
-    summary.hidden = map.frame !== 'map';
-    element('match-yaw').value = map.match_yaw_deg ?? '';
-    summary.textContent = Object.entries(landmarks).map(([name, [label]]) => {
-      const point = map.landmarks[name];
-      const yaw = name === 'match' && point ? `，yaw ${map.match_yaw_deg == null ? '未标注' : `${map.match_yaw_deg}°`}` : '';
-      return `${label}：${point ? `(${point.map(value => value.toFixed(2)).join(', ')}) m` : '未放置'}${yaw}`;
-    }).join(' · ');
-    statusLine.textContent = `${map.frame === 'map' ? '地图坐标' : '场地坐标'} · ${map.resolution.toFixed(3)} m/格 · ` +
+    if (summary) summary.hidden = true;
+    statusLine.textContent = `${map.frame === 'map' ? '地图坐标' : '场地坐标'} · ${map.resolution.toFixed(3)} 米/格 · ` +
       `${marked}/${map.patches.length} 个面片已标注${map.reference_filled_cells ? ` · 参考补齐 ${map.reference_filled_cells} 格` : ''}${map.dirty ? ' · 有未保存修改' : ''}`;
+    if (element('terrain-origin-current')) {
+      const spanX = (map.width * map.resolution).toFixed(2);
+      const spanY = (map.height * map.resolution).toFixed(2);
+      element('terrain-origin-current').textContent =
+        `网格范围 X[${map.origin[0].toFixed(2)}, ${(map.origin[0] + map.width * map.resolution).toFixed(2)}] · Y[${map.origin[1].toFixed(2)}, ${(map.origin[1] + map.height * map.resolution).toFixed(2)}] (${spanX}×${spanY}m)`;
+    }
     if (recenter || fresh) {
+      originDraft = null;
       const source = map.source.replace(/\.surf\.npz$|\.(pcd|stl|step|stp|npz)$/i, '');
       const base = source.startsWith('maps/') ? source : `maps/${source.split('/').at(-1) || 'terrain'}`;
       element('terrain-save').elements.output.value = map.archive || (map.directory ? `${base}/annotation.surf.npz` : `${base}.surf.npz`);
@@ -434,10 +522,28 @@
     const cursor = pointer(event);
     const pan = event.button !== 0 || tool.value === 'pan';
     const kind = pan ? 'pan' : (tool.value === 'select' && event.shiftKey ? 'box' : tool.value);
-    const cell = cellAt(...cursor);
-    if (!pan && !cell) return;
+    if (kind === 'origin') {
+      const map = project();
+      if (!map) return;
+      const [wx, wy] = canvasToWorld(map, ...cursor);
+      const form = element('terrain-origin-form');
+      const curYaw = form ? (Number(form.elements.yaw_deg.value) || 0) : 0;
+      event.preventDefault();
+      canvas.setPointerCapture(event.pointerId);
+      originDraft = {x: wx, y: wy, yaw_deg: curYaw};
+      syncOriginForm(originDraft);
+      gesture = {id: event.pointerId, kind: 'origin', x: wx, y: wy, yaw_deg: curYaw, startCursor: cursor, moved: false};
+      draw();
+      return;
+    }
+    const clampStart = ['box', 'line', 'rectangle', 'polygon', 'brush'].includes(kind);
+    const cell = cellAt(...cursor, clampStart);
+    if (!pan && !cell) {
+      if (kind === 'select' && !event.ctrlKey && !event.metaKey && selection.size) select([]);
+      return;
+    }
     event.preventDefault();
-    canvas.setPointerCapture(event.pointerId);
+    try { canvas.setPointerCapture(event.pointerId); } catch {}
     gesture = {id: event.pointerId, kind, points: [cell], cursor, toggle: event.ctrlKey || event.metaKey};
     draw();
   });
@@ -454,19 +560,39 @@
       view.x += cursor[0] - gesture.cursor[0];
       view.y += cursor[1] - gesture.cursor[1];
       gesture.cursor = cursor;
+    } else if (gesture.kind === 'origin') {
+      const dxPx = cursor[0] - gesture.startCursor[0];
+      const dyPx = cursor[1] - gesture.startCursor[1];
+      if (Math.hypot(dxPx, dyPx) > 8) {
+        const [wx, wy] = canvasToWorld(map, ...cursor);
+        let deg = Math.atan2(wy - gesture.y, wx - gesture.x) * 180 / Math.PI;
+        if (event.shiftKey) deg = Math.round(deg / 15) * 15;
+        gesture.yaw_deg = deg;
+        gesture.moved = true;
+        originDraft = {x: gesture.x, y: gesture.y, yaw_deg: deg};
+        syncOriginForm(originDraft);
+      }
     } else if (gesture.kind !== 'select' && !Object.hasOwn(landmarks, gesture.kind)) {
       const point = cellAt(...cursor, true);
       if (['box', 'rectangle', 'line'].includes(gesture.kind)) gesture.points[1] = point;
-      else if (gesture.points.length < 499 && point.some((value, axis) => value !== gesture.points.at(-1)[axis])) gesture.points.push(point);
+      else if (gesture.points.length < 3999 && point.some((value, axis) => value !== gesture.points.at(-1)[axis])) gesture.points.push(point);
     }
     draw();
   });
   canvas.addEventListener('pointerup', (event) => {
     if (gesture?.id !== event.pointerId) return;
     const {kind, points, toggle} = gesture;
+    const gSnap = gesture;
     gesture = undefined;
     draw();
     if (kind === 'pan') return;
+    if (kind === 'origin') {
+      originDraft = {x: gSnap.x, y: gSnap.y, yaw_deg: gSnap.yaw_deg};
+      syncOriginForm(originDraft);
+      draw();
+      message(`已标出新原点预览 (${gSnap.x.toFixed(2)}, ${gSnap.y.toFixed(2)})，+X 方向 ${gSnap.yaw_deg.toFixed(1)}°；点击「应用新地图原点与方向」生效`);
+      return;
+    }
     if (Object.hasOwn(landmarks, kind)) {
       const cell = cellAt(...pointer(event));
       if (cell) run('landmark', {name: kind, cell});
@@ -484,8 +610,15 @@
     }
     if (['rectangle', 'line'].includes(kind)) points[1] = end;
     else if (end.some((value, axis) => value !== points.at(-1)[axis])) points.push(end);
+    if (kind === 'line' && points[0][0] === points[1][0] && points[0][1] === points[1][1]) {
+      return message('请按住左键拖拽画一条完整穿过面片的切割线', true);
+    }
+    if (kind === 'polygon' && points.length < 3) {
+      return message('多边形套索请按住左键连续拖出闭合区域（至少 3 个格子）', true);
+    }
+    const rawRadius = element('brush-radius').valueAsNumber;
     run('region', {tool: kind, points, mode: element('region-mode').value,
-      radius: element('brush-radius').valueAsNumber, clip: element('clip-selection').checked});
+      radius: Number.isFinite(rawRadius) ? rawRadius : 3, clip: element('clip-selection').checked});
   });
   canvas.addEventListener('lostpointercapture', () => { gesture = undefined; draw(); });
   canvas.addEventListener('contextmenu', (event) => event.preventDefault());
@@ -493,20 +626,111 @@
     event.preventDefault();
     zoom(event.deltaY < 0 ? 1.18 : 1 / 1.18, ...pointer(event));
   }, {passive: false});
-  new ResizeObserver(draw).observe(canvas);
+  new ResizeObserver(() => {
+    if (needsFit && canvas.clientWidth > 0) fit();
+    else draw();
+  }).observe(canvas);
+  element('terrain-clear-selection')?.addEventListener('click', () => { if (!busy && selection.size) select([]); });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !element('tab-terrain')?.classList.contains('active')) return;
+    if (gesture) { gesture = undefined; draw(); return; }
+    if (originDraft) { originDraft = null; draw(); return; }
+    if (!busy && selection.size) select([]);
+  });
   element('terrain-fit').addEventListener('click', fit);
   element('terrain-zoom-in').addEventListener('click', () => zoom(1.35));
   element('terrain-zoom-out').addEventListener('click', () => zoom(1 / 1.35));
   tool.addEventListener('change', () => {
-    for (const id of ['region-mode-field', 'clip-field']) element(id).hidden = !['brush', 'rectangle', 'polygon'].includes(tool.value);
+    element('region-mode-field').hidden = !['brush', 'rectangle', 'polygon'].includes(tool.value);
+    element('clip-field').hidden = !['brush', 'rectangle', 'polygon', 'line'].includes(tool.value);
     element('brush-radius-field').hidden = tool.value !== 'brush';
     canvas.dataset.tool = tool.value;
+    if (element('terrain-tool-hint')) {
+      element('terrain-tool-hint').textContent = toolHints[tool.value] || toolHints.select;
+    }
+    const pickBtn = element('terrain-origin-pick');
+    if (pickBtn) {
+      const active = tool.value === 'origin';
+      pickBtn.classList.toggle('warn', active);
+      pickBtn.classList.toggle('primary', !active);
+      pickBtn.textContent = active ? '正在标原点（图上按下拖拽拉出 +X，点此退出）' : '图上拖拽标原点与 +X 方向';
+    }
     controls();
   });
-  element('landmark-remove').addEventListener('click', () => run('landmark', {name: tool.value, cell: null}));
-  element('match-yaw-apply').addEventListener('click', () => {
+  element('terrain-origin-pick')?.addEventListener('click', () => {
+    tool.value = tool.value === 'origin' ? 'select' : 'origin';
+    tool.dispatchEvent(new Event('change'));
+    if (tool.value === 'origin') {
+      message('请在左侧地形图上点击新原点位置，并沿期望的 +X 方向拖拽松开（按住 Shift 吸附 15°）');
+    }
+  });
+  element('terrain-origin-clear')?.addEventListener('click', () => {
+    originDraft = null;
+    const form = element('terrain-origin-form');
+    if (form) { form.elements.x.value = '0'; form.elements.y.value = '0'; form.elements.yaw_deg.value = '0'; }
+    draw();
+  });
+  const originForm = element('terrain-origin-form');
+  if (originForm) {
+    const updateDraftFromForm = () => {
+      const x = parseFloat(originForm.elements.x.value);
+      const y = parseFloat(originForm.elements.y.value);
+      const yaw = parseFloat(originForm.elements.yaw_deg.value);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(yaw)) {
+        originDraft = {x, y, yaw_deg: yaw};
+        draw();
+      }
+    };
+    originForm.addEventListener('input', updateDraftFromForm);
+    for (const btn of originForm.querySelectorAll('[data-origin-yaw]')) {
+      btn.addEventListener('click', () => {
+        originForm.elements.yaw_deg.value = btn.dataset.originYaw;
+        updateDraftFromForm();
+      });
+    }
+    for (const btn of originForm.querySelectorAll('[data-origin-preset]')) {
+      btn.addEventListener('click', () => {
+        const map = project();
+        if (!map) return;
+        const x0 = map.origin[0];
+        const y0 = map.origin[1];
+        const x1 = x0 + map.width * map.resolution;
+        const y1 = y0 + map.height * map.resolution;
+        const kind = btn.dataset.originPreset;
+        if (kind === 'bottom-left') {
+          originDraft = {x: x0, y: y0, yaw_deg: 0};
+        } else if (kind === 'bottom-right') {
+          originDraft = {x: x1, y: y0, yaw_deg: 0};
+        } else if (kind === 'top-left-rmul') {
+          originDraft = {x: 0.0, y: Math.round(y1 - 0.3), yaw_deg: -90};
+        } else if (kind === 'rot-ccw90') {
+          originDraft = {x: 0.0, y: 0.0, yaw_deg: -90};
+        } else if (kind === 'rot-cw90') {
+          originDraft = {x: 0.0, y: 0.0, yaw_deg: 90};
+        }
+        syncOriginForm(originDraft);
+        draw();
+      });
+    }
+    onSubmit('terrain-origin-form', (form) => {
+      const x = parseFloat(form.elements.x.value);
+      const y = parseFloat(form.elements.y.value);
+      const yaw_deg = parseFloat(form.elements.yaw_deg.value);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(yaw_deg)) {
+        return message('请输入有效的原点坐标与 +X 方向角度', true);
+      }
+      originDraft = null;
+      if (tool.value === 'origin') {
+        tool.value = 'select';
+        tool.dispatchEvent(new Event('change'));
+      }
+      run('set_origin', {x, y, yaw_deg}, true);
+    });
+  }
+  element('landmark-remove')?.addEventListener('click', () => run('landmark', {name: tool.value, cell: null}));
+  element('match-yaw-apply')?.addEventListener('click', () => {
     const input = element('match-yaw');
-    if (input.reportValidity()) run('match-yaw', {degrees: input.value === '' ? null : input.valueAsNumber});
+    if (input && input.reportValidity()) run('match-yaw', {degrees: input.value === '' ? null : input.valueAsNumber});
   });
   element('patch-list').addEventListener('click', (event) => {
     const item = event.target.closest('[data-patch]');
@@ -658,11 +882,11 @@
       if (visible) placePreviewMarker(previewOrigin, x / previewImage.width, y / previewImage.height);
       if (frame === 'map') previewGrid = {origin, resolution};
       previewImage.toggleAttribute('data-map', !!previewGrid);
-      previewCoordinates.textContent = previewGrid ? '点击图中任意一点，查看 map 坐标。' : '场地工程不提供 map 坐标。';
+      previewCoordinates.textContent = previewGrid ? '点击图中任意一点，查看地图坐标。' : '场地工程不提供地图坐标。';
       const frameLabel = frame === 'map'
-        ? (matches_prior ? '与匹配模式的先验地图一致' : '工程 map 坐标，未核实与匹配模式的先验地图一致')
+        ? (matches_prior ? '与匹配模式的先验地图一致' : '工程地图坐标，未核实与匹配模式的先验地图一致')
         : '场地坐标，不显示地图原点';
-      const originLabel = frame !== 'map' ? '' : (visible ? ' · +X 向右，+Y 向上' : ' · map (0, 0) 不在预览范围内');
+      const originLabel = frame !== 'map' ? '' : (visible ? ' · +X 向右，+Y 向上' : ' · 原点 (0, 0) 不在预览范围内');
       previewStatus.textContent = `${source} · ${frameLabel}${originLabel} · ` +
         `${resolution.toFixed(3)} m/格 · ${annotated}/${patches} 个面片已标注`;
       previewZoom = 1;

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -eo pipefail
+export ROS_LOCALHOST_ONLY=1
 web_workspace=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 for web_setup in /opt/ros/jazzy/setup.bash "$web_workspace/install/local_setup.bash"; do
   if [[ ! -f "$web_setup" ]]; then

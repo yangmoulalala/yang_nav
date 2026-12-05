@@ -8,7 +8,6 @@ ament_python_install_package(${PROJECT_NAME})
 install(PROGRAMS
           scripts/terrain_export.py
           scripts/tunnel_zones.py
-          scripts/surface_studio.py
           scripts/terrain_obstacles.py
         DESTINATION lib/${PROJECT_NAME})
 

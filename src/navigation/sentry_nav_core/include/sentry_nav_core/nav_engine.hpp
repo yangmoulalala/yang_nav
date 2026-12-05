@@ -1,0 +1,134 @@
+#pragma once
+
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "sentry_nav_core/always_plan_astar.hpp"
+#include "sentry_nav_core/local_costmap.hpp"
+#include "sentry_nav_core/omni_mppi.hpp"
+#include "sentry_nav_core/terrain_grid.hpp"
+
+namespace sentry_nav_core {
+
+/// Explicit yaw_mode (Fix #01): completely decouples slope zero-wr lock from free spin!
+enum YawMode : uint8_t {
+  YAW_FREE_SPIN = 0,    // Normal cruising: MCU free-spins, normal height
+  YAW_NAV_WR = 1,       // Slope alignment: MCU obeys wr (even when wr==0), normal height
+  YAW_TUNNEL_DUCK = 2   // Tunnel passage:  MCU stops spin + ducks to 240mm + obeys wr
+};
+
+struct NavEngineConfig {
+  bool use_prior_terrain_map = true;
+  float arena_length_m = 12.0f;
+  float arena_width_m = 8.0f;
+  float tunnel_trigger_margin_m = 1.0f;
+  float tunnel_exit_hysteresis_m = 0.35f;
+  float slope_exit_hysteresis_m = 0.30f;
+  float xy_goal_tolerance_m = 0.15f;
+  float reacquire_distance_m = 0.25f;
+  float replan_period_s = 0.20f;
+  float stuck_check_window_s = 1.5f;
+  float stuck_min_displacement_m = 0.05f;
+  float stuck_escape_speed_mps = 0.45f;
+  float stuck_escape_duration_s = 0.9f;
+  float overhead_confirm_s = 0.30f;
+
+  CostmapConfig costmap;
+  PlannerConfig planner;
+  MppiConfig mppi;
+};
+
+struct NavStepInput {
+  double now_s = 0.0;
+  Eigen::Isometry3d T_map_odom = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d T_odom_gimbal = Eigen::Isometry3d::Identity();
+  Eigen::Vector2f vel_map{0.f, 0.f};
+  float yaw_enc_rad = 0.f;          // base_link +X -> gimbal_nav +X (CCW positive)
+  float spin_rate_radps = 0.f;      // estimated chassis spin rate
+  bool has_goal = false;
+  Eigen::Vector2f goal_xy{0.f, 0.f};
+  bool emergency_locked = false;    // WebUI manual control lock ONLY!
+  std::vector<Eigen::Vector3f> cloud_in_gimbal;
+  bool has_new_cloud = true;        // False when 50Hz tick has no fresh LiDAR frame (avoids turret-sweep ghosting!)
+  Eigen::Isometry3d T_odom_gimbal_cloud = Eigen::Isometry3d::Identity();
+  bool has_cloud_pose = false;      // True when T_odom_gimbal_cloud holds capture-time TF of cloud_in_gimbal
+};
+
+struct NavStepOutput {
+  // Final gimbal_nav command sent to STM32H723
+  float vx_gimbal = 0.f;
+  float vy_gimbal = 0.f;
+  float wr_radps = 0.f;
+  uint8_t yaw_mode = YAW_FREE_SPIN;
+  uint8_t is_through_hole = 0;      // Convenience mirror: 1 iff yaw_mode == YAW_TUNNEL_DUCK
+  bool pause_tx_for_lock = false;   // True ONLY when WebUI emergency_locked == true
+  bool pause_match_update = false;  // Gate A: true during TUNNEL_DUCK
+
+  // Structured FSM state for WebUI visualization & flight blackbox
+  PassageMode passage_mode = PassageMode::FREE_CRUISE;
+  std::string nav_state = "IDLE";   // IDLE | HOLDING_GOAL | NAVIGATING | ESCAPE_STUCK | EMERGENCY_LOCKED
+  std::string detail = "";
+  float dist_to_goal_m = 0.f;
+  float min_clearance_m = 10.f;
+  double mppi_ms = 0.0;
+
+  PlanResult plan;
+  MppiOutput mppi;
+};
+
+/// Top-level single-loop navigation engine (< 200 lines of crystal-clear scheduling).
+/// Zero ROS dependency — shared directly by ROS 2 NavNode, fast light_sim, and gtest!
+class NavEngine {
+public:
+  bool loadConfigYaml(const std::string& yaml_path, std::string* error = nullptr);
+  void configure(const NavEngineConfig& cfg);
+  bool loadTerrainBin(const std::string& bin_path, std::string* error = nullptr);
+  TerrainGrid& terrain() { return terrain_; }
+  const TerrainGrid& terrain() const { return terrain_; }
+  const LocalCostmap& costmap() const { return costmap_; }
+  LocalCostmap& costmap() { return costmap_; }
+  const NavEngineConfig& config() const { return cfg_; }
+  void setUsePriorTerrain(bool use_prior) { cfg_.use_prior_terrain_map = use_prior; }
+  void setObsZMax(float z_max_m) {
+    costmap_.setObsZMax(z_max_m);
+    cfg_.costmap.normal_obs_z_max_m = costmap_.obsZMax();
+    cfg_.costmap.duck_obs_z_max_m = costmap_.obsZMax();
+  }
+  float obsZMax() const { return costmap_.obsZMax(); }
+
+  /// Single 50Hz deterministic step: input latest state + goal -> output gimbal_nav velocity & yaw_mode.
+  NavStepOutput step(const NavStepInput& in);
+
+private:
+  PassageMode updatePassageMode(const Eigen::Vector2f& pos_xy, float speed_mps, double now_s);
+
+  NavEngineConfig cfg_;
+  TerrainGrid terrain_;
+  LocalCostmap costmap_;
+  AlwaysPlanAStar planner_;
+  OmniMppiController mppi_;
+
+  // Single top-level explicit hysteretic state
+  PassageMode passage_mode_ = PassageMode::FREE_CRUISE;
+  bool holding_goal_ = false;
+  bool has_last_raw_goal_ = false;
+  Eigen::Vector2f last_raw_goal_xy_{0.f, 0.f};
+  bool has_tunnel_anchor_ = false;
+  Eigen::Vector2f tunnel_anchor_xy_{0.f, 0.f};
+  double last_replan_s_ = -1e9;
+  PlanResult last_plan_;
+
+  // Gate B overhead clearance persistence timer
+  double overhead_clear_since_s_ = -1.0;
+
+  // Stuck watchdog state
+  Eigen::Vector2f stuck_anchor_xy_{0.f, 0.f};
+  double stuck_anchor_s_ = -1.0;
+  double escape_until_s_ = -1.0;
+  Eigen::Vector2f escape_dir_{1.f, 0.f};
+};
+
+}  // namespace sentry_nav_core

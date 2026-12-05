@@ -105,6 +105,161 @@ class Project:
         self.match_yaw_deg = degrees
         self.commit()
 
+    def set_origin(self, origin_x, origin_y, x_axis_yaw_deg=0.0, log=print):
+        """Re-frame the entire project so (origin_x, origin_y) becomes (0, 0) and
+        x_axis_yaw_deg (CCW in current frame) becomes the new +X axis (right-handed, +Z up).
+
+        Exact lossless grid transform for 0/90/180/270 deg; nearest-neighbor resample for arbitrary angles.
+        """
+        ox = float(origin_x)
+        oy = float(origin_y)
+        yaw_deg = float(x_axis_yaw_deg)
+        if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(yaw_deg)):
+            raise ValueError('地图原点坐标与方向必须是有效数值')
+
+        res = float(self.surf.resolution)
+        ox0, oy0 = float(self.surf.origin[0]), float(self.surf.origin[1])
+        h, w = self.shape
+        theta = math.radians(yaw_deg)
+        ct, st = math.cos(theta), math.sin(theta)
+
+        def transform_pt(px, py):
+            dx, dy = float(px) - ox, float(py) - oy
+            return (ct * dx + st * dy, -st * dx + ct * dy)
+
+        def rotate_grad(gx, gy):
+            if gx is None or gy is None:
+                return None, None
+            ngx = (ct * gx + st * gy).astype(gx.dtype)
+            ngy = (-st * gx + ct * gy).astype(gy.dtype)
+            return ngx, ngy
+
+        norm_deg = yaw_deg % 360.0
+        nearest_90 = round(norm_deg / 90.0) % 4
+        exact_90 = abs(((norm_deg - nearest_90 * 90.0 + 180.0) % 360.0) - 180.0) < 1e-4
+
+        if exact_90:
+            def xform_grid(arr):
+                if arr is None:
+                    return None
+                if nearest_90 == 0:
+                    return arr.copy()
+                if nearest_90 == 1:  # +90 deg: x' = y - oy, y' = -(x - ox)
+                    return np.ascontiguousarray(arr[:, ::-1].T)
+                if nearest_90 == 2:  # 180 deg: x' = -(x - ox), y' = -(y - oy)
+                    return np.ascontiguousarray(arr[::-1, ::-1])
+                # 270 / -90 deg: x' = -(y - oy), y' = x - ox
+                return np.ascontiguousarray(arr[::-1, :].T)
+
+            if nearest_90 == 0:
+                new_origin = (ox0 - ox, oy0 - oy)
+            elif nearest_90 == 1:
+                new_origin = (oy0 - oy, ox - (ox0 + w * res))
+            elif nearest_90 == 2:
+                new_origin = (ox - (ox0 + w * res), oy - (oy0 + h * res))
+            else:
+                new_origin = (oy - (oy0 + h * res), ox0 - ox)
+
+            new_z = xform_grid(self.surf.z)
+            new_cl = xform_grid(self.surf.clearance)
+            new_gx, new_gy = rotate_grad(xform_grid(self.surf.gx), xform_grid(self.surf.gy))
+            new_seg = xform_grid(self.seg)
+            new_owner = xform_grid(self.owner)
+            new_ref_fill = xform_grid(self.reference_fill)
+            new_scan = None
+            if self.scan_surface is not None:
+                sgx, sgy = rotate_grad(xform_grid(self.scan_surface.gx), xform_grid(self.scan_surface.gy))
+                new_scan = ss.Surface(xform_grid(self.scan_surface.z), res, new_origin,
+                                      xform_grid(self.scan_surface.clearance), sgx, sgy)
+        else:
+            # Arbitrary angle: compute bounding box of valid cells (fallback to grid corners)
+            valid = np.isfinite(self.surf.z)
+            if valid.any():
+                vr, vc = np.nonzero(valid)
+                xs = ox0 + (vc.astype(np.float64) + 0.5) * res
+                ys = oy0 + (vr.astype(np.float64) + 0.5) * res
+                x_new = ct * (xs - ox) + st * (ys - oy)
+                y_new = -st * (xs - ox) + ct * (ys - oy)
+                xmin, xmax = float(x_new.min()) - res, float(x_new.max()) + res
+                ymin, ymax = float(y_new.min()) - res, float(y_new.max()) + res
+            else:
+                corners = [transform_pt(x, y) for x in (ox0, ox0 + w * res) for y in (oy0, oy0 + h * res)]
+                xmin = min(p[0] for p in corners)
+                xmax = max(p[0] for p in corners)
+                ymin = min(p[1] for p in corners)
+                ymax = max(p[1] for p in corners)
+
+            new_w = max(1, int(math.ceil((xmax - xmin) / res)))
+            new_h = max(1, int(math.ceil((ymax - ymin) / res)))
+            if new_w * new_h > 40_000_000:
+                raise ValueError(f'变换后网格尺寸过大: {new_w}×{new_h}')
+            new_origin = (xmin, ymin)
+
+            gx_c = xmin + (np.arange(new_w, dtype=np.float64) + 0.5) * res
+            gy_r = ymin + (np.arange(new_h, dtype=np.float64) + 0.5) * res
+            XX, YY = np.meshgrid(gx_c, gy_r)
+            # Inverse map: p_old = O + R(+theta) * p_new
+            old_x = ox + ct * XX - st * YY
+            old_y = oy + st * XX + ct * YY
+            src_c = np.floor((old_x - ox0) / res).astype(np.int64)
+            src_r = np.floor((old_y - oy0) / res).astype(np.int64)
+            in_bounds = (src_c >= 0) & (src_c < w) & (src_r >= 0) & (src_r < h)
+            sc = np.where(in_bounds, src_c, 0)
+            sr = np.where(in_bounds, src_r, 0)
+
+            def sample_grid(arr, fill_val):
+                if arr is None:
+                    return None
+                out = np.full((new_h, new_w), fill_val, dtype=arr.dtype)
+                out[in_bounds] = arr[sr[in_bounds], sc[in_bounds]]
+                return out
+
+            new_z = sample_grid(self.surf.z, np.nan)
+            new_cl = sample_grid(self.surf.clearance, np.inf)
+            new_gx, new_gy = rotate_grad(sample_grid(self.surf.gx, np.nan), sample_grid(self.surf.gy, np.nan))
+            new_seg = sample_grid(self.seg, 0)
+            new_owner = sample_grid(self.owner, 0)
+            new_ref_fill = sample_grid(self.reference_fill, False)
+            new_scan = None
+            if self.scan_surface is not None:
+                sgx, sgy = rotate_grad(sample_grid(self.scan_surface.gx, np.nan),
+                                       sample_grid(self.scan_surface.gy, np.nan))
+                new_scan = ss.Surface(sample_grid(self.scan_surface.z, np.nan), res, new_origin,
+                                      sample_grid(self.scan_surface.clearance, np.inf), sgx, sgy)
+
+        # Rotate explicit annotation directions, landmarks, and match_yaw_deg
+        new_ann = {}
+        for pid, entry in self.ann.items():
+            b = dict(entry)
+            if b.get('dir') is not None:
+                b['dir'] = (float(b['dir']) - yaw_deg) % 360.0
+            new_ann[pid] = b
+
+        new_landmarks = {name: transform_pt(pt[0], pt[1]) for name, pt in self.landmarks.items()}
+        if self.match_yaw_deg is not None:
+            m_yaw = ((float(self.match_yaw_deg) - yaw_deg + 180.0) % 360.0) - 180.0
+            self.match_yaw_deg = m_yaw
+
+        self.surf = ss.Surface(new_z, res, new_origin, new_cl, new_gx, new_gy)
+        self.scan_surface = new_scan
+        self.seg = new_seg
+        self.owner = new_owner
+        self.reference_fill = new_ref_fill
+        self.ann = new_ann
+        self.landmarks = new_landmarks
+        self.reg = None
+        self.grad = ss.cell_gradient(self.surf, self.params)
+        self.history.clear()
+        self.refresh()
+        log('重设地图原点：原坐标 (%.3f, %.3f) 方向 %.1f° -> 新原点 (0, 0)，网格 %dx%d'
+            % (ox, oy, yaw_deg, self.shape[1], self.shape[0]))
+        return {
+            'origin': list(self.surf.origin),
+            'width': int(self.shape[1]),
+            'height': int(self.shape[0]),
+            'applied': {'x': ox, 'y': oy, 'yaw_deg': yaw_deg},
+        }
+
     # ------------------------------------------------------------------ segmentation
     def segment(self, params=None, log=print):
         """(Re)run the segmentation; annotations move to the most-overlapping new patch."""

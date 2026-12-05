@@ -3,10 +3,46 @@
 Only the simulator reads the physical joint. Localization receives the same
 rigid gimbal_nav subtree as hardware; feedback does not create a chassis TF.
 """
+from dataclasses import dataclass
 import math
 import time
 
-from chassis_comm.command_state import CommandState
+
+@dataclass
+class _TwistCmd:
+    vx: float = 0.0
+    vy: float = 0.0
+    wz: float = 0.0
+
+
+class _CommandState:
+    """Self-contained command watchdog helper (decoupled from C++20 chassis_comm)."""
+
+    def __init__(self, vel_timeout: float = 0.3, action_timeout: float = 0.3, action_only_yaw: bool = True):
+        self.vel_timeout = vel_timeout
+        self.action_timeout = action_timeout
+        self.action_only_yaw = action_only_yaw
+        self._vx = 0.0
+        self._vy = 0.0
+        self._stamp: float | None = None
+
+    def invalidate_velocity(self) -> None:
+        self._vx = 0.0
+        self._vy = 0.0
+        self._stamp = None
+
+    def update_velocity(self, vx: float, vy: float, stamp: float) -> None:
+        if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(stamp)):
+            self.invalidate_velocity()
+            raise ValueError('velocity command must be finite')
+        self._vx = float(vx)
+        self._vy = float(vy)
+        self._stamp = float(stamp)
+
+    def command(self, stamp: float) -> _TwistCmd:
+        if self._stamp is None or not (0.0 <= stamp - self._stamp <= self.vel_timeout):
+            return _TwistCmd()
+        return _TwistCmd(vx=self._vx, vy=self._vy, wz=0.0)
 
 
 class DriveState:
@@ -15,7 +51,7 @@ class DriveState:
             raise ValueError('gimbal_yaw_offset must be finite')
         if not all(math.isfinite(v) and v > 0 for v in (command_timeout, feedback_timeout)):
             raise ValueError('timeouts must be finite and positive')
-        self.commands = CommandState(command_timeout, command_timeout, action_only_yaw=True)
+        self.commands = _CommandState(command_timeout, command_timeout, action_only_yaw=True)
         self.yaw_offset = yaw_offset
         self.feedback_timeout = feedback_timeout
         self.angle = 0.0
@@ -49,6 +85,7 @@ class DriveState:
 
 
 def main(args=None):
+    import json
     import rclpy
     from geometry_msgs.msg import Twist
     from rclpy.clock import Clock, ClockType
@@ -56,7 +93,7 @@ def main(args=None):
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile
     from sensor_msgs.msg import JointState
-    from std_msgs.msg import Bool, Float32, Float64
+    from std_msgs.msg import Bool, Float32, Float64, String, UInt8
 
     class ChassisSim(Node):
         def __init__(self):
@@ -65,29 +102,56 @@ def main(args=None):
                 self.declare_parameter('gimbal_yaw_offset', 0.0).value,
                 self.declare_parameter('command_timeout', 0.3).value,
                 self.declare_parameter('big_yaw_timeout', 0.1).value)
+            self.yaw_mode = 0
+            self.pause_tx = False
+            self.last_wz = 0.0
+            self.last_wz_stamp = None
+            self.tx_frames = 0
+            self.rx_frames = 0
             self.drive = self.create_publisher(Twist, '/sim/chassis_cmd_vel', 1)
             self.target = self.create_publisher(Float64, '/sim/yaw_joint_target', 1)
             self.angle = self.create_publisher(Float32, '/chassis/big_yaw', 20)
             self.status = self.create_publisher(Bool, '/chassis/big_yaw_online', QoSProfile(
                 depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self.status_json = self.create_publisher(String, '/chassis/status_json', 10)
             self.was_online = False
             self.status.publish(Bool(data=False))
             self.create_subscription(Twist, '/cmd_vel', self.velocity, 1)
+            self.create_subscription(UInt8, '/chassis/yaw_mode', self.on_yaw_mode, 10)
+            self.create_subscription(Bool, '/chassis/pause_tx', self.on_pause_tx, 10)
             self.create_subscription(JointState, '/sim/joint_states', self.feedback, 10)
             self.create_subscription(Float64, '/sim/turret_yaw', self.turn_turret, 1)
             steady = Clock(clock_type=ClockType.STEADY_TIME)
             self.create_timer(0.01, self.tick, clock=steady)
             self.create_timer(0.005, self.publish_feedback, clock=steady)
-            self.get_logger().info('MCU simulation: gimbal_nav XY at 100 Hz; angular.z ignored; '
-                                   'big-yaw feedback at 200 Hz; no physical serial port.')
+            self.create_timer(0.1, self.publish_status_json, clock=steady)
+            self.get_logger().info('Gazebo MCU simulation: gimbal_nav XY at 100 Hz; yaw_mode=1/2 obeys angular.z; '
+                                   'big-yaw feedback at 200 Hz.')
+
+        def on_yaw_mode(self, msg):
+            self.yaw_mode = int(msg.data)
+
+        def on_pause_tx(self, msg):
+            self.pause_tx = bool(msg.data)
+            if self.pause_tx:
+                # Immediately brake Gazebo chassis on emergency lock (no 0.3s watchdog coasting!)
+                self.state.commands.invalidate_velocity()
+                self.last_wz = 0.0
+                self.last_wz_stamp = None
+                self.drive.publish(Twist())
 
         def velocity(self, msg):
+            if self.pause_tx:
+                return
+            now = time.monotonic()
             try:
-                self.state.velocity(msg.linear.x, msg.linear.y, msg.angular.z, time.monotonic())
-                if abs(msg.angular.z) > 1e-6:
-                    self.get_logger().warning('Ignoring navigation angular.z, as on hardware.',
-                                              throttle_duration_sec=2.0)
+                self.state.velocity(msg.linear.x, msg.linear.y, msg.angular.z, now)
+                self.last_wz = float(msg.angular.z) if math.isfinite(msg.angular.z) else 0.0
+                self.last_wz_stamp = now
+                self.tx_frames += 1
             except ValueError as exc:
+                self.last_wz = 0.0
+                self.last_wz_stamp = None
                 self.get_logger().error(str(exc), throttle_duration_sec=2.0)
 
         def feedback(self, msg):
@@ -95,6 +159,7 @@ def main(args=None):
                 index = msg.name.index('yaw_joint')
                 if index < len(msg.position):
                     self.state.feedback(msg.position[index], time.monotonic())
+                    self.rx_frames += 1
 
         def turn_turret(self, msg):
             if math.isfinite(msg.data):
@@ -108,9 +173,35 @@ def main(args=None):
             if online:
                 self.angle.publish(Float32(data=self.state.angle))
 
+        def publish_status_json(self):
+            now = time.monotonic()
+            online = self.state.online(now)
+            payload = {
+                'transport': 'gazebo',
+                'port': 'Gazebo Harmonic',
+                'online': online,
+                'pause_tx': self.pause_tx,
+                'tx_frames': self.tx_frames,
+                'rx_frames': self.rx_frames,
+                'bad_crc': 0,
+                'yaw_enc': round(float(self.state.angle), 4),
+            }
+            self.status_json.publish(String(data=json.dumps(payload)))
+
         def tick(self):
+            now = time.monotonic()
             cmd = Twist()
-            cmd.linear.x, cmd.linear.y = self.state.output(time.monotonic())
+            if self.pause_tx:
+                self.drive.publish(cmd)
+                return
+            cmd.linear.x, cmd.linear.y = self.state.output(now)
+            # Clear angular.z on velocity watchdog expiry (Fix P0-5 #5!)
+            wz_fresh = (
+                self.last_wz_stamp is not None
+                and 0.0 <= now - self.last_wz_stamp <= self.state.commands.vel_timeout
+            )
+            if self.state.online(now) and wz_fresh and self.yaw_mode in (1, 2):
+                cmd.angular.z = max(-3.0, min(3.0, self.last_wz))
             self.drive.publish(cmd)
 
     rclpy.init(args=args)

@@ -37,7 +37,7 @@ namespace zlio::ros {
 class OdometryNode final : public rclcpp::Node {
 public:
     /// 创建输入通道、估计对象和 ROS 接口。
-    OdometryNode();
+    explicit OdometryNode(const rclcpp::NodeOptions& options = rclcpp::NodeOptions());
     /// 排空输入并结束估计线程。
     ~OdometryNode() override;
 
@@ -135,6 +135,10 @@ private:
     bool armed_ = true;
     double output_resolution_ = 0;
     double imu_acceleration_scale_ = 0;
+    double max_valid_speed_mps_ = 5.0;
+    double max_single_step_jump_m_ = 0.40;
+    Vec3 last_valid_pos_ = Vec3::Zero();
+    bool has_last_valid_pos_ = false;
     std::uint64_t epoch_ = 0, sequence_ = 0;
     localization_interfaces::ResetTransactionCache reset_cache_;
     std::mutex prediction_mutex_;

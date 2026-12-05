@@ -1,39 +1,21 @@
 <?xml version="1.0"?>
-<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>nav_bringup</name>
-  <version>0.1.0</version>
-  <description>Launch files, Nav2 parameters, behaviour trees and RViz layout for sentry navigation (v2).</description>
-  <maintainer email="yang@todo.todo">yang</maintainer>
+  <version>2.0.0</version>
+  <description>Unified single-process ROS 2 zero-copy bringup for yang_nav v2 (zero Nav2).</description>
+  <maintainer email="yang@yang-nav.local">yang</maintainer>
   <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
-  <exec_depend>rclpy</exec_depend>
-  <exec_depend>bringup</exec_depend>
-  <exec_depend>action_msgs</exec_depend>
-  <exec_depend>geometry_msgs</exec_depend>
-  <exec_depend>visualization_msgs</exec_depend>
-  <exec_depend>lifecycle_msgs</exec_depend>
-  <exec_depend>nav2_msgs</exec_depend>
-  <exec_depend>std_msgs</exec_depend>
-  <exec_depend>tf2_ros_py</exec_depend>
-  <exec_depend>nav_safety</exec_depend>
-  <exec_depend>nav_behaviors</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rclcpp_components</exec_depend>
+  <exec_depend>frontend</exec_depend>
+  <exec_depend>pnav_localization</exec_depend>
+  <exec_depend>sentry_nav_core</exec_depend>
+  <exec_depend>chassis_comm</exec_depend>
   <exec_depend>nav_terrain</exec_depend>
-  <exec_depend>nav2_collision_monitor</exec_depend>
-  <exec_depend>navigation2</exec_depend>
-  <exec_depend>nav2_common</exec_depend>
-  <exec_depend>nav2_map_server</exec_depend>
-  <exec_depend>nav2_lifecycle_manager</exec_depend>
-  <exec_depend>nav2_mppi_controller</exec_depend>
-  <exec_depend>nav2_smac_planner</exec_depend>
-  <exec_depend>rviz2</exec_depend>
-
-  <test_depend>ament_cmake_pytest</test_depend>
-  <test_depend>nav_msgs</test_depend>
-  <test_depend>sensor_msgs</test_depend>
-  <test_depend>sensor_msgs_py</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

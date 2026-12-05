@@ -1,0 +1,97 @@
+#pragma once
+
+#include <Eigen/Core>
+#include <cstdint>
+#include <random>
+#include <vector>
+
+#include "sentry_nav_core/local_costmap.hpp"
+
+namespace sentry_nav_core {
+
+enum class PassageMode : uint8_t {
+  FREE_CRUISE = 0,   // yaw_mode = 0 (FREE_SPIN): 2-DOF MPPI (vx, vy), wr = 0
+  SLOPE_ALIGN = 1,   // yaw_mode = 1 (NAV_WR):    3-DOF MPPI (vx, vy, wr), hole = 0
+  TUNNEL_DUCK = 2    // yaw_mode = 2 (TUNNEL_DUCK): 3-DOF MPPI (vx, vy, wr), hole = 1
+};
+
+inline const char* passageModeName(PassageMode m) {
+  switch (m) {
+    case PassageMode::FREE_CRUISE: return "FREE_CRUISE";
+    case PassageMode::SLOPE_ALIGN: return "SLOPE_ALIGN";
+    case PassageMode::TUNNEL_DUCK: return "TUNNEL_DUCK";
+  }
+  return "FREE_CRUISE";
+}
+
+struct MppiConfig {
+  int horizon_steps = 20;
+  float dt_s = 0.05f;
+  int num_samples = 256;
+  float temperature = 0.35f;
+  float noise_std_vx = 0.45f;
+  float noise_std_vy = 0.45f;
+  float noise_std_wr = 0.80f;
+  float max_vel_xy_mps = 2.2f;
+  float tunnel_max_vel_mps = 0.85f;
+  float slope_max_vel_mps = 1.4f;
+  float max_acc_xy_mps2 = 4.0f;
+  float max_wr_radps = 2.8f;
+  float max_acc_wr_radps2 = 8.0f;
+  float brake_window_s = 0.25f;
+  float weight_path = 14.0f;
+  float weight_progress = 10.0f;
+  float weight_obstacle = 45.0f;
+  float weight_smooth = 1.5f;
+  float weight_yaw_align = 22.0f;
+  // Enhancements inspired by tdt-nav-kit (toggleable for clean ablation testing)
+  bool enable_cubic_shot_seed = true;    // Analytical cubic BVP optimal-time Shot seed trajectory
+  float weight_passage_axis_vel = 1.8f;  // Gentle lateral-velocity alignment along tunnel/slope axis
+};
+
+struct MppiInput {
+  Eigen::Vector2f pos_map{0.f, 0.f};
+  Eigen::Vector2f vel_map{0.f, 0.f};
+  float yaw_base_map = 0.f;
+  float spin_rate_radps = 0.f;
+  PassageMode mode = PassageMode::FREE_CRUISE;
+  float target_axis_rad = 0.f;
+  bool use_axis_prior = false;
+};
+
+struct MppiOutput {
+  Eigen::Vector2f vel_world{0.f, 0.f};
+  float wr_radps = 0.f;
+  float min_predicted_clearance_m = 10.f;
+  double solve_time_ms = 0.0;
+  std::vector<Eigen::Vector2f> best_trajectory;
+};
+
+/// 90-degree 4-way symmetric shortest yaw error in [-pi/4, +pi/4].
+inline float symmetricYawError90(float target_rad, float current_rad) {
+  const float d = target_rad - current_rad;
+  return 0.25f * std::atan2(std::sin(4.0f * d), std::cos(4.0f * d));
+}
+
+/// Standalone 50Hz C++20 Omni-MPPI controller:
+/// - Fixed-world frame (map) rollout & acceleration limits
+/// - Automatically runs 2-DOF (vx, vy) in FREE_CRUISE and 3-DOF (vx, vy, wr) in TUNNEL_DUCK/SLOPE_ALIGN
+/// - Queries conservative 3x3 disk cover on Signed ESDF
+/// - Always injects 1 deterministic Pure-Pursuit seed trajectory (guaranteed never degenerate!)
+class OmniMppiController {
+public:
+  OmniMppiController();
+  void configure(const MppiConfig& cfg);
+  void resetWarmStart();
+
+  MppiOutput solve(const MppiInput& in,
+                   const std::vector<Eigen::Vector2f>& path,
+                   const LocalCostmap& costmap);
+
+private:
+  MppiConfig cfg_;
+  std::vector<Eigen::Vector3f> warm_u_;  // (vx_world, vy_world, wr) per step
+  std::mt19937 rng_;
+};
+
+}  // namespace sentry_nav_core

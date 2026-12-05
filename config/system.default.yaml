@@ -1,0 +1,22 @@
+# yang_nav v2 系统、WebUI 与全链路断电安全归档配置模板
+
+ros:
+  localhost_only: true            # 强制 ROS_LOCALHOST_ONLY=1，根除双网卡 DDS 断流
+  domain_id: 0
+
+web:
+  host: "0.0.0.0"
+  port: 8080
+  stream_fps: 10.0                # WebSocket 遥测与状态机推流帧率 (Hz)
+  default_control_locked: true    # 真车页面默认开启防误触操控锁
+
+logging:
+  log_level: info                 # debug | info | warn | error
+  logs_root: logs                 # 统一断电安全归档目录 logs/<YYYYMMDD_HHMMSS>/
+  jsonl_rate_hz: 20.0             # 飞行黑匣子记录频率 (Hz)
+  jsonl_fsync_period_s: 1.0       # 黑匣子与运行日志 fdatasync 刷盘周期 (s)
+  bag_auto_record: true           # 启动导航自动开启分片封口 MCAP 录包
+  bag_segment_duration_s: 10.0    # MCAP 独立封口分片时长 (s)
+  logs_max_gb: 10.0               # logs/ 总容量上限 (GB)，超限自动淘汰最旧目录
+  logs_keep_sessions: 30          # 最多保留会话数
+  diag_export_seconds: 60         # Web 一键导出最近 N 秒诊断压缩包

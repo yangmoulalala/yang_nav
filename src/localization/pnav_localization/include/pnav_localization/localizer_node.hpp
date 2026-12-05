@@ -1,0 +1,130 @@
+#pragma once
+
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/transform_listener.h>
+
+#include <atomic>
+#include <deque>
+#include <localization_interfaces/msg/frontend_frame.hpp>
+#include <localization_interfaces/msg/frontend_odometry.hpp>
+#include <localization_interfaces/msg/frontend_session.hpp>
+#include <memory>
+#include <mutex>
+#include <nav_msgs/msg/odometry.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <string>
+#include <thread>
+
+#include "pnav_localization/auto_mapper.hpp"
+#include "pnav_localization/lowband_matcher.hpp"
+
+namespace pnav_localization {
+
+class LocalizerNode : public rclcpp::Node {
+public:
+  explicit LocalizerNode(const rclcpp::NodeOptions& options = rclcpp::NodeOptions());
+  ~LocalizerNode() override;
+
+private:
+  struct AccumFrame {
+    double stamp_s = 0.0;
+    Eigen::Isometry3d T_odom_sensor = Eigen::Isometry3d::Identity();
+    PointList points_sensor;
+  };
+
+  void loadNavigationConfig(const std::string& config_path);
+  bool lookupImuFromBody();
+  void onFrontendOdometry(const localization_interfaces::msg::FrontendOdometry::SharedPtr msg);
+  void onFrontendFrame(const localization_interfaces::msg::FrontendFrame::SharedPtr msg);
+  void onFrontendSession(const localization_interfaces::msg::FrontendSession::SharedPtr msg);
+  void onCommandJson(const std_msgs::msg::String::SharedPtr msg);
+  void onTriggerMatch(const std_srvs::srv::Trigger::Request::SharedPtr req,
+                      std_srvs::srv::Trigger::Response::SharedPtr res);
+
+  void publishPoseAndTf(const nav_msgs::msg::Odometry& odom_msg,
+                        const Eigen::Isometry3d& T_odom_sensor);
+  void publishStatusJson();
+  PointList buildAccumulatedLeveledCloud(const Eigen::Isometry3d& T_odom_body_latest,
+                                         double latest_stamp_s) const;
+  void launchAsyncMatch(double hint_x, double hint_y, double hint_yaw, bool auto_apply);
+  void runStartupOrManualMatch(double hint_x, double hint_y, double hint_yaw, bool auto_apply);
+  void applyMapBodyPose(double x, double y, double yaw, bool anchor_z = true);
+
+  // Configuration
+  std::string config_path_;
+  std::string map_frame_ = "map";
+  std::string odom_frame_ = "lio_odom";
+  std::string sensor_frame_ = "mid360_imu_link";
+  std::string body_frame_ = "gimbal_nav";
+  std::string prior_pcd_path_;
+
+  bool use_prior_terrain_map_ = true;
+  bool match_on_startup_ = true;
+  bool continuous_match_correction_ = true;
+  double spawn_x_ = 1.25, spawn_y_ = 1.25, spawn_yaw_ = 1.5708;
+  double body_height_m_ = 0.05;  // True URDF gimbal_nav height above floor (m)
+  double accum_window_s_ = 0.35;
+  int max_accum_frames_ = 4;
+  double continuous_period_s_ = 0.5;
+  double soft_max_trans_step_m_ = 0.03;
+  double soft_max_rot_step_rad_ = 1.5 * M_PI / 180.0;
+
+  // Extrinsic sensor <- body (guarded by state_mtx_)
+  Eigen::Isometry3d T_sensor_body_ = Eigen::Isometry3d::Identity();
+  bool has_body_extrinsic_ = false;
+
+  // Core components (matcher_ guarded by matcher_mtx_)
+  mutable std::mutex matcher_mtx_;
+  LowBandMatcher matcher_;
+  AutoMapper auto_mapper_;
+
+  // Live state (guarded by state_mtx_)
+  mutable std::mutex state_mtx_;
+  Eigen::Isometry3d T_map_odom_ = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d last_T_odom_body_ = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d last_T_map_body_ = Eigen::Isometry3d::Identity();
+  bool has_odom_ = false;
+  uint64_t current_epoch_ = 0;
+  bool has_epoch_ = false;
+  bool pending_epoch_reanchor_ = false;
+  bool startup_match_done_ = false;
+  double last_startup_attempt_s_ = -1e9;
+  bool pause_match_update_ = false;  // Gate A during TUNNEL_DUCK
+  double last_continuous_match_s_ = -1e9;
+  double last_sensor_wall_s_ = 0.0;
+  std::string loc_mode_str_ = "WAIT_SENSORS";
+  std::string loc_detail_str_ = "waiting for ZLIO frames";
+
+  std::deque<AccumFrame> accum_frames_;
+  MatchResult last_match_;
+  bool has_pending_match_ = false;
+
+  // Async background matcher worker (keeps 200Hz TF publishing completely non-blocking!)
+  std::atomic<bool> match_busy_{false};
+  std::mutex match_thread_mtx_;
+  std::thread match_thread_;
+
+  // ROS interfaces
+  std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
+  std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+
+  rclcpp::Subscription<localization_interfaces::msg::FrontendOdometry>::SharedPtr pred_sub_;
+  rclcpp::Subscription<localization_interfaces::msg::FrontendFrame>::SharedPtr frame_sub_;
+  rclcpp::Subscription<localization_interfaces::msg::FrontendSession>::SharedPtr session_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr pause_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr cmd_sub_;
+
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr trigger_match_srv_;
+  rclcpp::TimerBase::SharedPtr status_timer_;
+};
+
+}  // namespace pnav_localization
