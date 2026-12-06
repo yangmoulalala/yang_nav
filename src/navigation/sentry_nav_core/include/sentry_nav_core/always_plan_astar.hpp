@@ -30,6 +30,7 @@ struct PlanResult {
   bool start_was_in_obstacle = false;
   bool used_straight_breakout = false;
   bool goal_projected = false;
+  bool goal_in_obstacle = false;
   bool rerouted_around_block = false;
   bool fallback_ignored_dynamic = false;
   std::string status = "OK";
@@ -38,7 +39,7 @@ struct PlanResult {
 /// Never-abort Always-Plan A* global planner:
 /// 1. Enemy blocking -> replans alternate corridor/tunnel (with hysteresis)
 /// 2. Start in obstacle -> outward Signed ESDF escape + straight-line breakout fallback
-/// 3. Goal occupied/in obstacle -> BFS nearest reachable free proxy goal
+/// 3. Goal occupied/in obstacle -> plan directly into the raw goal (ram through until reached!)
 /// 4. Unknown/out-of-map -> optimistic passable cost
 class AlwaysPlanAStar {
 public:

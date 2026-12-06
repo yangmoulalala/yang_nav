@@ -157,6 +157,7 @@ async function loadMapVisuals() {
     ]);
     priorPoints = p.points || [];
     terrainOverlay = Object.assign({ length_m: 8.0, width_m: 12.0, tunnel_pts: [], trigger_pts: [] }, ov);
+    recomputeStaticBounds();
     if (element('st-len') && Number.isFinite(Number(terrainOverlay.length_m))) {
       element('st-len').value = Number(terrainOverlay.length_m).toFixed(1);
     }
@@ -245,48 +246,120 @@ function colorSvgNode(id, color) {
   rect.setAttribute('stroke', map[color] || '#38bdf8');
 }
 
-// ---- 场地画布坐标映射（自适应 RMUL 8×12m / RMUC 28×15m） ----
+// ---- 场地画布坐标映射（自适应 RMUL/RMUC 及任意原点偏移的先验地图与实时位姿） ----
+let cachedStaticBounds = null;
+
 function arenaDims() {
   const L = Number(terrainOverlay.length_m || 8.0);
   const W = Number(terrainOverlay.width_m || 12.0);
   return [L > 1 ? L : 8.0, W > 1 ? W : 12.0];
 }
 
-function worldToCanvas(x, y, w, h) {
+function arenaBox() {
   const [L, W] = arenaDims();
+  if (Number.isFinite(Number(terrainOverlay.origin_x)) && Number.isFinite(Number(terrainOverlay.origin_y)) &&
+      Number(terrainOverlay.span_x) > 1 && Number(terrainOverlay.span_y) > 1) {
+    const ox = Number(terrainOverlay.origin_x);
+    const oy = Number(terrainOverlay.origin_y);
+    return [ox, ox + Number(terrainOverlay.span_x), oy, oy + Number(terrainOverlay.span_y)];
+  }
+  return [0, L, 0, W];
+}
+
+function recomputeStaticBounds() {
+  let [minX, maxX, minY, maxY] = arenaBox();
+  const includePts = pts => {
+    if (!Array.isArray(pts)) return;
+    for (let i = 0; i < pts.length; i++) {
+      const px = Number(pts[i][0]);
+      const py = Number(pts[i][1]);
+      if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+      if (Math.abs(px) > 200 || Math.abs(py) > 200) continue;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+  };
+  includePts(priorPoints);
+  includePts(terrainOverlay.tunnel_pts);
+  includePts(terrainOverlay.trigger_pts);
+  cachedStaticBounds = [minX, maxX, minY, maxY];
+}
+
+function mapViewBounds() {
+  if (!cachedStaticBounds) recomputeStaticBounds();
+  let [minX, maxX, minY, maxY] = cachedStaticBounds;
+  const pose = lastState && lastState.localization && lastState.localization.pose;
+  if (pose && Number.isFinite(Number(pose.x)) && Number.isFinite(Number(pose.y))) {
+    const rx = Number(pose.x), ry = Number(pose.y);
+    if (Math.abs(rx) <= 200 && Math.abs(ry) <= 200) {
+      if (rx - 0.6 < minX) minX = rx - 0.6;
+      if (rx + 0.6 > maxX) maxX = rx + 0.6;
+      if (ry - 0.6 < minY) minY = ry - 0.6;
+      if (ry + 0.6 > maxY) maxY = ry + 0.6;
+    }
+  }
+  const goal = lastState && lastState.navigation && lastState.navigation.goal;
+  if (goal && Number.isFinite(Number(goal.x)) && Number.isFinite(Number(goal.y))) {
+    const gx = Number(goal.x), gy = Number(goal.y);
+    if (Math.abs(gx) <= 200 && Math.abs(gy) <= 200) {
+      if (gx - 0.5 < minX) minX = gx - 0.5;
+      if (gx + 0.5 > maxX) maxX = gx + 0.5;
+      if (gy - 0.5 < minY) minY = gy - 0.5;
+      if (gy + 0.5 > maxY) maxY = gy + 0.5;
+    }
+  }
+  const spanX = Math.max(1.0, maxX - minX);
+  const spanY = Math.max(1.0, maxY - minY);
+  const margin = Math.max(0.35, Math.min(1.5, Math.max(spanX, spanY) * 0.04));
+  return [minX - margin, maxX + margin, minY - margin, maxY + margin];
+}
+
+function viewTransform(w, h) {
+  const [minX, maxX, minY, maxY] = mapViewBounds();
+  const spanX = Math.max(1e-3, maxX - minX);
+  const spanY = Math.max(1e-3, maxY - minY);
   const pad = 26;
-  const s = Math.min((w - 2 * pad) / (L + 0.6), (h - 2 * pad) / (W + 0.6));
-  const ox = (w - (L + 0.6) * s) / 2 + 0.3 * s;
-  const oy = h - ((h - (W + 0.6) * s) / 2 + 0.3 * s);
+  const s = Math.min((w - 2 * pad) / spanX, (h - 2 * pad) / spanY);
+  const ox = (w - spanX * s) / 2 - minX * s;
+  const oy = h - ((h - spanY * s) / 2 - minY * s);
+  return [ox, oy, s, minX, maxX, minY, maxY];
+}
+
+function worldToCanvas(x, y, w, h) {
+  const [ox, oy, s] = viewTransform(w, h);
   return [ox + x * s, oy - y * s, s];
 }
 
 function canvasToWorld(cx, cy, w, h) {
-  const [L, W] = arenaDims();
-  const pad = 26;
-  const s = Math.min((w - 2 * pad) / (L + 0.6), (h - 2 * pad) / (W + 0.6));
-  const ox = (w - (L + 0.6) * s) / 2 + 0.3 * s;
-  const oy = h - ((h - (W + 0.6) * s) / 2 + 0.3 * s);
+  const [ox, oy, s] = viewTransform(w, h);
   return [(cx - ox) / s, (oy - cy) / s];
 }
 
 function drawArenaBase(ctx, w, h) {
-  const [L, W] = arenaDims();
+  const [ax0, ax1, ay0, ay1] = arenaBox();
+  const [ox, oy, s, minX, maxX, minY, maxY] = viewTransform(w, h);
   ctx.fillStyle = '#0b1017';
   ctx.fillRect(0, 0, w, h);
   ctx.strokeStyle = '#1d2838';
   ctx.lineWidth = 1;
-  const step = L > 16 ? 2 : 1;
-  for (let x = 0; x <= L; x += step) {
-    const [px] = worldToCanvas(x, 0, w, h);
+  const spanMax = Math.max(maxX - minX, maxY - minY);
+  const step = spanMax > 16 ? 2 : 1;
+  const gxStart = Math.floor(minX / step) * step;
+  const gxEnd = Math.ceil(maxX / step) * step;
+  const gyStart = Math.floor(minY / step) * step;
+  const gyEnd = Math.ceil(maxY / step) * step;
+  for (let x = gxStart; x <= gxEnd; x += step) {
+    const px = ox + x * s;
     ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
   }
-  for (let y = 0; y <= W; y += step) {
-    const [, py] = worldToCanvas(0, y, w, h);
+  for (let y = gyStart; y <= gyEnd; y += step) {
+    const py = oy - y * s;
     ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(w, py); ctx.stroke();
   }
-  const [x0, y0] = worldToCanvas(0, W, w, h);
-  const [x1, y1] = worldToCanvas(L, 0, w, h);
+  const x0 = ox + ax0 * s, y0 = oy - ay1 * s;
+  const x1 = ox + ax1 * s, y1 = oy - ay0 * s;
   ctx.strokeStyle = '#38bdf888';
   ctx.lineWidth = 2;
   ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
@@ -294,12 +367,13 @@ function drawArenaBase(ctx, w, h) {
   // 灰色低空先验场地墙体
   ctx.fillStyle = '#94a3b866';
   for (let i = 0; i < priorPoints.length; i++) {
-    const [px, py] = worldToCanvas(priorPoints[i][0], priorPoints[i][1], w, h);
+    const px = ox + priorPoints[i][0] * s;
+    const py = oy - priorPoints[i][1] * s;
     ctx.fillRect(px - 1, py - 1, 2.2, 2.2);
   }
 
   // 原点 (0, 0) 与 +X / +Y 坐标轴指示
-  const [oxp, oyp] = worldToCanvas(0, 0, w, h);
+  const oxp = ox, oyp = oy;
   ctx.save();
   ctx.lineWidth = 2.2;
   ctx.font = 'bold 11px sans-serif';
@@ -1101,8 +1175,8 @@ function bindPoseDragCanvas(canvas, alwaysPosePick) {
     if (e.button !== 0) return;
     if (!alwaysPosePick && !posePickMode) return;
     const [wx, wy] = eventToWorld(canvas, e);
-    const [L, W] = arenaDims();
-    if (wx < -0.5 || wx > L + 0.5 || wy < -0.5 || wy > W + 0.5) return;
+    const [minX, maxX, minY, maxY] = mapViewBounds();
+    if (wx < minX - 0.5 || wx > maxX + 0.5 || wy < minY - 0.5 || wy > maxY + 0.5) return;
     const curYaw = Number((lastState && lastState.localization && lastState.localization.pose && lastState.localization.pose.yaw) || 0);
     poseDrag = { canvasId: canvas.id, x: wx, y: wy, yaw: curYaw, moved: false };
     if (lastState) {
@@ -1148,8 +1222,8 @@ function bindPoseDragCanvas(canvas, alwaysPosePick) {
     }
     if (!alwaysPosePick && !posePickMode) {
       const [wx, wy] = eventToWorld(canvas, e);
-      const [L, W] = arenaDims();
-      if (wx >= 0 && wx <= L && wy >= 0 && wy <= W) sendGoal(wx, wy);
+      const [minX, maxX, minY, maxY] = mapViewBounds();
+      if (wx >= minX && wx <= maxX && wy >= minY && wy <= maxY) sendGoal(wx, wy);
     }
   });
 }

@@ -255,6 +255,10 @@ def load_terrain_overlay() -> dict:
     ver, w, h, res, ox, oy, _margin = struct.unpack('<IIIffff', raw[8:36])
     if ver != 2 or w <= 0 or h <= 0:
         return out
+    out['origin_x'] = round(float(ox), 4)
+    out['origin_y'] = round(float(oy), 4)
+    out['span_x'] = round(float(w * res), 4)
+    out['span_y'] = round(float(h * res), 4)
     n = w * h
     if len(raw) < 36 + 2 * n:
         return out

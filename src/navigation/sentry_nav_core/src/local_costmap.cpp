@@ -81,13 +81,15 @@ void edt2d(const std::vector<uint8_t>& mask, uint8_t target_val, int w, int h, f
 
 }  // namespace
 
-void LocalCostmap::configure(const CostmapConfig& cfg) {
-  cfg_ = cfg;
-  res_ = std::max(0.02f, cfg_.grid_resolution_m);
-  origin_x_ = -cfg_.grid_padding_m;
-  origin_y_ = -cfg_.grid_padding_m;
-  width_ = static_cast<int>(std::ceil((cfg_.arena_length_m + 2.0f * cfg_.grid_padding_m) / res_));
-  height_ = static_cast<int>(std::ceil((cfg_.arena_width_m + 2.0f * cfg_.grid_padding_m) / res_));
+void LocalCostmap::resizeMapGrid(float xmin, float xmax, float ymin, float ymax) {
+  arena_xmin_ = xmin;
+  arena_xmax_ = std::max(xmin + 1.0f, xmax);
+  arena_ymin_ = ymin;
+  arena_ymax_ = std::max(ymin + 1.0f, ymax);
+  origin_x_ = arena_xmin_ - cfg_.grid_padding_m;
+  origin_y_ = arena_ymin_ - cfg_.grid_padding_m;
+  width_ = static_cast<int>(std::ceil((arena_xmax_ - arena_xmin_ + 2.0f * cfg_.grid_padding_m) / res_));
+  height_ = static_cast<int>(std::ceil((arena_ymax_ - arena_ymin_ + 2.0f * cfg_.grid_padding_m) / res_));
   const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
 
   static_base_occ_.assign(n, 0);
@@ -102,13 +104,6 @@ void LocalCostmap::configure(const CostmapConfig& cfg) {
   prev_fused_occ_.clear();
   esdf_cache_valid_ = false;
   last_edt_skipped_ = false;
-  static_cache_valid_ = false;
-  cached_terrain_ptr_ = nullptr;
-  cached_terrain_w_ = -1;
-  cached_terrain_h_ = -1;
-  last_use_prior_ = true;
-  moving_obstacles_.clear();
-  last_track_s_ = -1.0;
 
   const int max_dim = std::max(width_, height_);
   edt_tmp_.resize(n);
@@ -119,6 +114,19 @@ void LocalCostmap::configure(const CostmapConfig& cfg) {
   edt_z_.resize(max_dim + 1);
   edt_v_.resize(max_dim);
   tactical_mask_.configure(width_, height_, res_, origin_x_, origin_y_);
+}
+
+void LocalCostmap::configure(const CostmapConfig& cfg) {
+  cfg_ = cfg;
+  res_ = std::max(0.02f, cfg_.grid_resolution_m);
+  resizeMapGrid(0.0f, cfg_.arena_length_m, 0.0f, cfg_.arena_width_m);
+  static_cache_valid_ = false;
+  cached_terrain_ptr_ = nullptr;
+  cached_terrain_w_ = -1;
+  cached_terrain_h_ = -1;
+  last_use_prior_ = true;
+  moving_obstacles_.clear();
+  last_track_s_ = -1.0;
 
   // Continuous odom-frame dynamic cache (64m x 64m @ 0.05m -> covers full 28m RMUC from any spawn!)
   odom_origin_x_ = -32.0f;
@@ -178,6 +186,19 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
   cached_terrain_h_ = th;
   static_cache_valid_ = true;
 
+  // Align costmap grid origin & span with prior_terrain so centered/offset-origin maps (e.g. RMUC [-14,14]x[-8,8])
+  // cover 100% of the field instead of only the first quadrant!
+  if (active) {
+    const float tx0 = prior_terrain->originX();
+    const float ty0 = prior_terrain->originY();
+    const float tx1 = tx0 + static_cast<float>(prior_terrain->width()) * prior_terrain->resolution();
+    const float ty1 = ty0 + static_cast<float>(prior_terrain->height()) * prior_terrain->resolution();
+    if (std::abs(tx0 - arena_xmin_) > 1e-3f || std::abs(tx1 - arena_xmax_) > 1e-3f ||
+        std::abs(ty0 - arena_ymin_) > 1e-3f || std::abs(ty1 - arena_ymax_) > 1e-3f) {
+      resizeMapGrid(tx0, tx1, ty0, ty1);
+    }
+  }
+
   for (int r = 0; r < height_; ++r) {
     const float wy = origin_y_ + (r + 0.5f) * res_;
     for (int c = 0; c < width_; ++c) {
@@ -186,8 +207,8 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
       uint8_t s_occ = 0;
       uint8_t nogo = 0;
       uint8_t unk = 0;
-      const bool outside_arena = (wx < 0.0f || wx > cfg_.arena_length_m ||
-                                  wy < 0.0f || wy > cfg_.arena_width_m);
+      const bool outside_arena = (wx < arena_xmin_ || wx > arena_xmax_ ||
+                                  wy < arena_ymin_ || wy > arena_ymax_);
       if (active) {
         TerrainLabel lab = prior_terrain->labelAt(wx, wy);
         if (lab != TERRAIN_OBSTACLE && prior_terrain->resolution() < res_ * 0.8f) {
@@ -524,7 +545,7 @@ void LocalCostmap::update(double now_s,
 
   for (int r = 0; r < height_; ++r) {
     const float wy = origin_y_ + (r + 0.5f) * res_;
-    const bool y_out = (wy < 0.0f || wy > cfg_.arena_width_m);
+    const bool y_out = (wy < arena_ymin_ || wy > arena_ymax_);
     const size_t row_off = static_cast<size_t>(r) * width_;
     for (int c = 0; c < width_; ++c) {
       const float wx = origin_x_ + (c + 0.5f) * res_;
@@ -546,7 +567,7 @@ void LocalCostmap::update(double now_s,
       }
 
       // Near-field 3.0m live override: erase ghost shifted prior wall when 3D rays cleanly pass through!
-      if (s_occ && !y_out && wx >= 0.0f && wx <= cfg_.arena_length_m && ray_cleared && !d_occ) {
+      if (s_occ && !y_out && wx >= arena_xmin_ && wx <= arena_xmax_ && ray_cleared && !d_occ) {
         const float dx = wx - robot_map_xy.x();
         const float dy = wy - robot_map_xy.y();
         if (dx * dx + dy * dy <= near_r2) {
@@ -570,7 +591,7 @@ void LocalCostmap::update(double now_s,
         const size_t idx = static_cast<size_t>(r) * width_ + c;
         if (!dyn_occ_[idx]) continue;
         const float wx = origin_x_ + (c + 0.5f) * res_;
-        if (wx < 0.0f || wx > cfg_.arena_length_m || wy < 0.0f || wy > cfg_.arena_width_m) {
+        if (wx < arena_xmin_ || wx > arena_xmax_ || wy < arena_ymin_ || wy > arena_ymax_) {
           dyn_occ_[idx] = 0;
           continue;
         }

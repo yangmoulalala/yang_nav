@@ -231,10 +231,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   }
 
   // 4. Periodic 5-10Hz Always-Plan A* global planning.
-  // Also refresh projection at 2.5Hz while HOLDING a projected goal so freeing of an occupied goal is claimed immediately!
-  const bool refresh_projected_hold =
-      holding_goal_ && last_plan_.goal_projected && (in.now_s - last_replan_s_) >= 0.40;
-  if (last_plan_.path.empty() || goal_changed || refresh_projected_hold ||
+  if (last_plan_.path.empty() || goal_changed ||
       (!holding_goal_ && (in.now_s - last_replan_s_) >= cfg_.replan_period_s)) {
     const TerrainGrid* tptr = (cfg_.use_prior_terrain_map && !terrain_.empty()) ? &terrain_ : nullptr;
     last_plan_ = planner_.plan(pos_xy, in.goal_xy, costmap_, in.now_s, tptr);
@@ -242,7 +239,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   }
   out.plan = last_plan_;
 
-  // Evaluate goal hold against effective_goal (equals raw goal when free; safe projected cell when goal is inside a wall!)
+  // Always evaluate goal hold against the raw goal (never stop early at a projected proxy point!)
   const Eigen::Vector2f eff_goal = last_plan_.effective_goal.allFinite() ? last_plan_.effective_goal : in.goal_xy;
   const float dist_goal = (eff_goal - pos_xy).norm();
   out.dist_to_goal_m = dist_goal;
@@ -250,7 +247,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   // Hysteretic goal hold: stop translating inside xy_goal_tolerance; auto-reacquire if bumped > reacquire_distance!
   if (holding_goal_) {
     if (dist_goal > cfg_.reacquire_distance_m) {
-      holding_goal_ = false;  // Bumped away or projected goal cleared! Immediately re-engage navigation!
+      holding_goal_ = false;  // Bumped away! Immediately re-engage navigation!
       mppi_.resetWarmStart();
       last_replan_s_ = -1e9;
     }
@@ -260,18 +257,38 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
 
   if (holding_goal_) {
     out.nav_state = "HOLDING_GOAL";
-    out.detail = last_plan_.goal_projected
-                     ? "at nearest safe point to occupied goal"
-                     : ("at goal (free spin; auto-reacquire if bumped > " +
-                        std::to_string(cfg_.reacquire_distance_m).substr(0, 4) + "m)");
+    out.detail = "at goal (free spin; auto-reacquire if bumped > " +
+                 std::to_string(cfg_.reacquire_distance_m).substr(0, 4) + "m)";
     stuck_anchor_s_ = -1.0;
     escape_until_s_ = -1.0;
     return out;
   }
 
-  // 5. Stuck watchdog: if making < 5cm progress for 1.5s while > 0.35m from goal, inject ESDF-checked safe escape pulse
-  if (dist_goal < 0.35f) {
+  // Compute goal-ramming radius when goal itself lies inside/on an obstacle:
+  // covers both obstacle depth around goal and the terminal obstacle-penetration segment of the planned path.
+  float goal_ram_radius = 0.0f;
+  if (last_plan_.goal_in_obstacle) {
+    const float goal_sd = costmap_.signedDistance(eff_goal.x(), eff_goal.y());
+    const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
+    const float clear_thresh = r_circ + 0.14f;
+    float entry_dist = 0.0f;
+    for (int i = static_cast<int>(last_plan_.path.size()) - 1; i >= 0; --i) {
+      const Eigen::Vector2f& pt = last_plan_.path[static_cast<size_t>(i)];
+      if (costmap_.signedDistance(pt.x(), pt.y()) < clear_thresh) {
+        entry_dist = std::max(entry_dist, (pt - eff_goal).norm());
+      } else {
+        break;
+      }
+    }
+    goal_ram_radius = std::max(std::max(0.0f, -goal_sd) + clear_thresh + 0.25f, entry_dist + 0.25f);
+  }
+  const bool ramming_goal = last_plan_.goal_in_obstacle && (dist_goal <= goal_ram_radius);
+
+  // 5. Stuck watchdog: if making < 5cm progress for 1.5s while > 0.35m from goal (and NOT intentionally ramming goal),
+  // inject ESDF-checked safe escape pulse
+  if (dist_goal < 0.35f || ramming_goal) {
     stuck_anchor_s_ = -1.0;
+    escape_until_s_ = -1.0;
   } else if (stuck_anchor_s_ < 0.0) {
     stuck_anchor_xy_ = pos_xy;
     stuck_anchor_s_ = in.now_s;
@@ -322,6 +339,8 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     mi.yaw_base_map = yaw_base;
     mi.spin_rate_radps = in.spin_rate_radps;
     mi.mode = passage_mode_;
+    mi.allow_goal_ram = last_plan_.goal_in_obstacle;
+    mi.goal_ram_radius_m = goal_ram_radius;
     if (passage_mode_ != PassageMode::FREE_CRUISE && cfg_.use_prior_terrain_map && !terrain_.empty()) {
       const Eigen::Vector2f axis_q =
           (passage_mode_ == PassageMode::TUNNEL_DUCK && !terrain_.inTunnelTrigger(pos_xy.x(), pos_xy.y()) &&

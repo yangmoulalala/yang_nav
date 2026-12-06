@@ -374,3 +374,129 @@ TEST(NavEngineTest, UnifiedObsZMaxDefaultsTo21cmAndSupportsLiveUpdate) {
   eng.costmap().update(1.3, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, nullptr, false, false, false);
   EXPECT_FALSE(eng.costmap().isCellDynamicOccupied(c, r));
 }
+
+// Goal inside static obstacle must NOT project to nearest free cell; must ram directly into goal until reached!
+TEST(NavEngineTest, GoalInsideStaticObstacleRamsDirectlyUntilReached) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 6.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+  // Solid obstacle block covering x in [5.0, 7.0], y in [2.0, 4.0]
+  eng.terrain().setRect(5.0f, 2.0f, 7.0f, 4.0f, TERRAIN_OBSTACLE);
+
+  const Eigen::Vector2f raw_goal(5.6f, 3.0f);  // 0.6m deep inside the obstacle!
+  NavStepInput in;
+  in.has_goal = true;
+  in.goal_xy = raw_goal;
+
+  // 1. Stalled at the front face (4.7, 3.0) for > 2.0s (past stuck_check_window_s=1.5s):
+  //    must NOT project goal, must NOT hold early, must NOT trigger ESCAPE_STUCK, and must keep pushing +X!
+  in.T_odom_gimbal = pose2d(4.7, 3.0, 0.0);
+  in.vel_map = Eigen::Vector2f::Zero();
+  NavStepOutput last_out;
+  for (int i = 0; i <= 110; ++i) {
+    in.now_s = 1.0 + i * 0.02;
+    last_out = eng.step(in);
+    EXPECT_FALSE(last_out.plan.goal_projected);
+    EXPECT_TRUE(last_out.plan.goal_in_obstacle);
+    EXPECT_NEAR(last_out.plan.effective_goal.x(), raw_goal.x(), 1e-4f);
+    EXPECT_NEAR(last_out.plan.effective_goal.y(), raw_goal.y(), 1e-4f);
+    ASSERT_FALSE(last_out.plan.path.empty());
+    EXPECT_NEAR(last_out.plan.path.back().x(), raw_goal.x(), 1e-3f);
+    EXPECT_NEAR(last_out.plan.path.back().y(), raw_goal.y(), 1e-3f);
+    EXPECT_EQ(last_out.nav_state, "NAVIGATING");
+    EXPECT_GT(last_out.vx_gimbal, 0.25f) << "Must keep ramming +X into obstacle goal even when stalled!";
+  }
+
+  // 2. Closed-loop ramming integration from (4.2, 3.0) straight into (5.6, 3.0) -> must actually reach raw_goal!
+  Eigen::Vector2f pos(4.2f, 3.0f);
+  Eigen::Vector2f vel(0.0f, 0.0f);
+  bool reached_goal = false;
+  for (int i = 0; i < 200; ++i) {
+    in.now_s = 4.0 + i * 0.02;
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0);
+    in.vel_map = vel;
+    const NavStepOutput out = eng.step(in);
+    if (out.nav_state == "HOLDING_GOAL") {
+      EXPECT_LE((pos - raw_goal).norm(), cfg.xy_goal_tolerance_m + 1e-3f);
+      reached_goal = true;
+      break;
+    }
+    vel = 0.7f * vel + 0.3f * Eigen::Vector2f(out.vx_gimbal, out.vy_gimbal);
+    pos += vel * 0.02f;
+  }
+  EXPECT_TRUE(reached_goal) << "Robot must ram directly into occupied goal until reaching raw_goal! final_pos=("
+                            << pos.x() << ", " << pos.y() << ")";
+}
+
+// Goal occupied by a dynamic obstacle (e.g. enemy robot) must also be rammed directly without projection!
+TEST(NavEngineTest, GoalInsideDynamicObstacleRamsDirectly) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 6.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+
+  const Eigen::Vector2f raw_goal(5.5f, 3.0f);
+  NavStepInput in;
+  in.T_odom_gimbal = pose2d(4.0, 3.0, 0.0, 0.05);
+  in.has_goal = true;
+  in.goal_xy = raw_goal;
+
+  // Place dense dynamic obstacle cluster directly on top of raw_goal (5.5, 3.0) -> dx = 1.5m in gimbal frame
+  for (int dx = -3; dx <= 3; ++dx) {
+    for (int dy = -3; dy <= 3; ++dy) {
+      in.cloud_in_gimbal.emplace_back(1.5f + dx * 0.05f, dy * 0.05f, 0.10f);
+    }
+  }
+  // Two ticks to confirm dynamic obstacle
+  in.now_s = 1.0;
+  eng.step(in);
+  in.now_s = 1.04;
+  const NavStepOutput out = eng.step(in);
+
+  EXPECT_FALSE(out.plan.goal_projected);
+  EXPECT_TRUE(out.plan.goal_in_obstacle);
+  EXPECT_NEAR(out.plan.effective_goal.x(), raw_goal.x(), 1e-4f);
+  EXPECT_NEAR(out.plan.effective_goal.y(), raw_goal.y(), 1e-4f);
+  EXPECT_EQ(out.nav_state, "NAVIGATING");
+  EXPECT_GT(out.vx_gimbal, 0.15f);
+}
+
+// Centered-origin prior terrain (e.g. RMUC [-14, 14] x [-8, 8]) must cover ALL 4 quadrants in LocalCostmap!
+TEST(NavEngineTest, CenteredOriginTerrainCoversAllFourQuadrants) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+
+  // Origin at (-6, -4), spanning [-6, +6] x [-4, +4]
+  eng.terrain().createSynthetic(240, 160, 0.05f, -6.0f, -4.0f);
+  eng.terrain().setRect(-4.5f, -2.5f, -3.5f, -1.5f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(3.5f, 1.5f, 4.5f, 2.5f, TERRAIN_OBSTACLE);
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(-2.0, -2.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(2.0f, 2.0f);
+  const NavStepOutput out = eng.step(in);
+  EXPECT_EQ(out.nav_state, "NAVIGATING");
+
+  int c1 = 0, r1 = 0, c2 = 0, r2 = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(-4.0f, -2.0f, c1, r1));
+  ASSERT_TRUE(eng.costmap().worldToCell(4.0f, 2.0f, c2, r2));
+  EXPECT_TRUE(eng.costmap().isCellOccupied(c1, r1, false)) << "Negative-quadrant static obstacle must be loaded!";
+  EXPECT_TRUE(eng.costmap().isCellOccupied(c2, r2, false)) << "Positive-quadrant static obstacle must be loaded!";
+}

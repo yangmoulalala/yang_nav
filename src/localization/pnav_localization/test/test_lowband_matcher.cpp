@@ -117,6 +117,46 @@ TEST(LowBandMatcherTest, PartialRankPreventsSlidingAlongSingleWall) {
   EXPECT_NEAR(res.pose_map.translation().x(), 6.0, 0.05);
 }
 
+TEST(LowBandMatcherTest, CenteredOriginMapSupportsNegativeCoordinates) {
+  // Shift synthetic 12x8m arena so origin is at center: x in [-6, 6], y in [-4, 4]
+  PointList prior = makeSyntheticArenaWalls();
+  for (auto& p : prior) {
+    p.x() -= 6.0f;
+    p.y() -= 4.0f;
+  }
+  LowBandMatcher matcher;
+  MatcherConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.match_z_min_m = 0.08f;
+  cfg.match_z_max_m = 1.00f;
+  cfg.search_radius_m = 1.5f;
+  matcher.setConfig(cfg);
+  ASSERT_TRUE(matcher.loadPriorCloud(prior));
+  EXPECT_GT(matcher.priorPointCount(), 1000u);
+
+  const double true_x = -3.8, true_y = -1.6, true_z = 0.20, true_yaw = -25.0 * M_PI / 180.0;
+  Eigen::Isometry3d T_true = Eigen::Isometry3d::Identity();
+  T_true.linear() = Eigen::AngleAxisd(true_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  T_true.translation() = Eigen::Vector3d(true_x, true_y, true_z);
+  const Eigen::Isometry3d T_inv = T_true.inverse();
+
+  PointList scan;
+  for (const auto& pw : prior) {
+    if ((pw.head<2>() - Eigen::Vector2f(true_x, true_y)).norm() < 7.0f) {
+      scan.push_back((T_inv * pw.cast<double>()).cast<float>());
+    }
+  }
+  Eigen::Isometry3d hint = Eigen::Isometry3d::Identity();
+  hint.linear() = Eigen::AngleAxisd((-25.0 + 35.0) * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  hint.translation() = Eigen::Vector3d(true_x + 0.4, true_y - 0.3, true_z);
+
+  const MatchResult res = matcher.matchAroundHint(scan, hint, /*full_yaw_sweep=*/false);
+  EXPECT_EQ(res.confidence, MatchConfidence::GREEN);
+  EXPECT_GT(res.inlier_ratio, 0.90);
+  EXPECT_LT((res.pose_map.translation().head<2>() - Eigen::Vector2d(true_x, true_y)).norm(), 0.05);
+}
+
 TEST(AutoMapperTest, RayClearingRemovesGhostAndAtomicPcdPersists) {
   const auto tmp_pcd = std::filesystem::temp_directory_path() / "pnav_test_auto_map.pcd";
   std::filesystem::remove(tmp_pcd);

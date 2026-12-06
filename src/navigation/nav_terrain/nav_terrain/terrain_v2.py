@@ -76,12 +76,93 @@ def propagate_approach_directions(
     return out
 
 
-def write_prior_low_pcd_from_terrain(path: Path, tmap: TerrainMap) -> int:
-    """Synthesize a clean low-band 3D wall PCD (prior_low.pcd) directly from exported TerrainMap.
+def _write_pcd_xyz_binary(path: Path, pts: np.ndarray) -> int:
+    pts = np.ascontiguousarray(pts, dtype='<f4')
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    hdr = (
+        '# .PCD v0.7 - Point Cloud Data file format\n'
+        'VERSION 0.7\n'
+        'FIELDS x y z\n'
+        'SIZE 4 4 4\n'
+        'TYPE F F F\n'
+        'COUNT 1 1 1\n'
+        f'WIDTH {len(pts)}\n'
+        'HEIGHT 1\n'
+        'VIEWPOINT 0 0 0 1 0 0 0\n'
+        f'POINTS {len(pts)}\n'
+        'DATA binary\n'
+    ).encode('ascii')
+    with open(tmp, 'wb') as f:
+        f.write(hdr)
+        f.write(pts.tobytes())
+        f.flush()
+    tmp.replace(path)
+    return int(len(pts))
 
-    Ensures EVERY WebUI-exported terrain directory can be selected directly for pnav_localizer
-    low-band matching without missing prior_low.pcd (Fix P0-1).
+
+def write_prior_low_pcd_from_mesh(
+    path: Path,
+    mesh_path: Path,
+    *,
+    z_min: float = 0.05,
+    z_max: float = 1.20,
+    spacing: float = 0.02,
+    voxel: float = 0.05,
+    step_offset_mm=None,
+) -> int:
+    """Sample a 3D STEP/STL/NPZ field mesh directly into a low-band prior_low.pcd.
+
+    Unlike label-based synthesis, this preserves ALL true 3D geometry (fortresses,
+    steps, slopes, walls, and tunnel facades) for accurate LiDAR localization matching.
     """
+    from nav_terrain.mesh_io import STEP_SUFFIXES, load_mesh
+
+    mesh_path = Path(mesh_path)
+    suffix = mesh_path.suffix.lower()
+    is_rmul_step = suffix in STEP_SUFFIXES and mesh_path.stem.casefold() == 'rmul2027_3v3_v1.0.0'
+    is_rmuc_step = suffix in STEP_SUFFIXES and mesh_path.stem.casefold() == 'rmuc2027_v1.0.0'
+    if step_offset_mm is None:
+        if is_rmul_step:
+            step_offset_mm = (6000.0, 0.0, -4000.0)
+        elif is_rmuc_step:
+            step_offset_mm = (0.0, 1624.3, -1941.0)
+        else:
+            step_offset_mm = (0.0, 0.0, 0.0)
+
+    tri = load_mesh(mesh_path, step_offset_mm=step_offset_mm)
+    if is_rmul_step:
+        tri = np.stack([tri[..., 2], -tri[..., 0], -tri[..., 1]], axis=-1)
+
+    if len(tri) == 0:
+        return 0
+    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    total = float(area.sum())
+    if total <= 0.0:
+        return 0
+    n = max(1, int(total / (spacing ** 2)))
+    rng = np.random.default_rng(42)
+    idx = rng.choice(len(tri), n, p=area / total)
+    u, v = rng.random(n), rng.random(n)
+    flip = (u + v) > 1.0
+    u[flip], v[flip] = 1.0 - u[flip], 1.0 - v[flip]
+    pts = a[idx] + u[:, None] * (b[idx] - a[idx]) + v[:, None] * (c[idx] - a[idx])
+    pts = pts[(pts[:, 2] >= z_min) & (pts[:, 2] <= z_max)]
+    if len(pts) == 0:
+        return 0
+
+    keys = np.floor(pts / voxel).astype(np.int64)
+    _, inv = np.unique(keys, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    cnt = np.bincount(inv)
+    pts = np.stack([np.bincount(inv, pts[:, i]) / cnt for i in range(3)], axis=1)
+    return _write_pcd_xyz_binary(path, pts)
+
+
+def write_prior_low_pcd_from_terrain(path: Path, tmap: TerrainMap) -> int:
+    """Fallback synthesizer when no 3D STEP/STL mesh source is available."""
     label = np.asarray(tmap.terrain, dtype=np.uint8)
     obs = (label == OBSTACLE)
     # Keep obstacle boundary cells (real vertical wall faces) to match LiDAR wall returns cleanly
@@ -114,29 +195,7 @@ def write_prior_low_pcd_from_terrain(path: Path, tmap: TerrainMap) -> int:
     keys = np.floor(pts / 0.05).astype(np.int32)
     _, uniq_idx = np.unique(keys, axis=0, return_index=True)
     pts = np.ascontiguousarray(pts[np.sort(uniq_idx)], dtype='<f4')
-
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    hdr = (
-        '# .PCD v0.7 - Point Cloud Data file format\n'
-        'VERSION 0.7\n'
-        'FIELDS x y z\n'
-        'SIZE 4 4 4\n'
-        'TYPE F F F\n'
-        'COUNT 1 1 1\n'
-        f'WIDTH {len(pts)}\n'
-        'HEIGHT 1\n'
-        'VIEWPOINT 0 0 0 1 0 0 0\n'
-        f'POINTS {len(pts)}\n'
-        'DATA binary\n'
-    ).encode('ascii')
-    with open(tmp, 'wb') as f:
-        f.write(hdr)
-        f.write(pts.tobytes())
-        f.flush()
-    tmp.replace(path)
-    return int(len(pts))
+    return _write_pcd_xyz_binary(path, pts)
 
 
 def write_terrain_bin(

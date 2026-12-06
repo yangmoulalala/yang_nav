@@ -35,6 +35,7 @@ from .v2_bridge import (
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
+_CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
 def _finite_json(value):
@@ -62,25 +63,31 @@ class V2RequestHandler(BaseHTTPRequestHandler):
 
     def send_json(self, code: int, data) -> None:
         raw = json.dumps(_finite_json(data), ensure_ascii=False, allow_nan=False).encode('utf-8')
-        self.send_response(code)
-        self.send_header('Content-Type', 'application/json; charset=utf-8')
-        self.send_header('Content-Length', str(len(raw)))
-        self.send_header('Cache-Control', 'no-store')
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(raw)
+        except _CLIENT_DISCONNECT_ERRORS:
+            return
 
     def send_bytes(self, code: int, content_type: str, data: bytes, filename: str | None = None,
                    extra_headers: dict[str, str] | None = None) -> None:
-        self.send_response(code)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(data)))
-        self.send_header('Cache-Control', 'no-store')
-        if filename:
-            self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
-        for k, v in (extra_headers or {}).items():
-            self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            if filename:
+                self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+        except _CLIENT_DISCONNECT_ERRORS:
+            return
 
     def read_json_body(self) -> dict:
         n = int(self.headers.get('Content-Length', '0') or '0')
@@ -181,6 +188,8 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {'error': f'未找到资源: {route}'})
             ctype = mimetypes.guess_type(str(target))[0] or 'application/octet-stream'
             return self.send_bytes(200, ctype, target.read_bytes())
+        except _CLIENT_DISCONNECT_ERRORS:
+            return
         except Exception as exc:
             return self.send_json(400, {'error': str(exc)})
 
@@ -271,6 +280,8 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 )
                 return self.send_json(200, {'ok': True, 'output': out.strip(), 'out_pcd': out_pcd})
             return self.send_json(404, {'error': f'未知接口: {route}'})
+        except _CLIENT_DISCONNECT_ERRORS:
+            return
         except Exception as exc:
             return self.send_json(400, {'error': str(exc)})
 

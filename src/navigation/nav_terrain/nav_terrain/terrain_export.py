@@ -254,10 +254,24 @@ def export(m, out, cfg, *, source, metadata=None):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     m.save(out / 'terrain.msgpack')
-    from nav_terrain.terrain_v2 import write_prior_low_pcd_from_terrain, write_terrain_bin
+    from nav_terrain.mesh_io import SUFFIXES
+    from nav_terrain.terrain_v2 import (
+        write_prior_low_pcd_from_mesh,
+        write_prior_low_pcd_from_terrain,
+        write_terrain_bin,
+    )
     write_terrain_bin(out / 'terrain.bin', m, tunnel_trigger_margin_m=1.0)
-    if not (out / 'prior_low.pcd').is_file():
-        write_prior_low_pcd_from_terrain(out / 'prior_low.pcd', m)
+    prior_pcd_out = out / 'prior_low.pcd'
+    if not prior_pcd_out.is_file():
+        src_path = Path(str(source)) if source else None
+        wrote_from_mesh = False
+        if src_path is not None and src_path.is_file() and src_path.suffix.lower() in SUFFIXES:
+            try:
+                wrote_from_mesh = write_prior_low_pcd_from_mesh(prior_pcd_out, src_path) > 0
+            except (ImportError, OSError, ValueError):
+                wrote_from_mesh = False
+        if not wrote_from_mesh:
+            write_prior_low_pcd_from_terrain(prior_pcd_out, m)
     if m.elevation is not None:
         ground = m.elevation.copy()
         ground[(m.terrain == OBSTACLE) | (m.terrain == UNKNOWN)] = np.nan

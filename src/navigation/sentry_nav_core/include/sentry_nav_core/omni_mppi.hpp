@@ -57,6 +57,8 @@ struct MppiInput {
   PassageMode mode = PassageMode::FREE_CRUISE;
   float target_axis_rad = 0.f;
   bool use_axis_prior = false;
+  bool allow_goal_ram = false;
+  float goal_ram_radius_m = 0.0f;
 };
 
 struct MppiOutput {

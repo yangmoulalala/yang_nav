@@ -81,12 +81,16 @@ def flag(value, name):
     return value
 
 
+def _normalize_path_str(value):
+    return str(value).strip().strip('"\'').replace('\\', '/')
+
+
 def path(value):
-    return (WORKSPACE / Path(value).expanduser()).resolve()
+    return (WORKSPACE / Path(_normalize_path_str(value)).expanduser()).resolve()
 
 
 def workspace_path(value, label):
-    raw = text(value, label)
+    raw = _normalize_path_str(text(value, label))
     target = path(raw)
     if not raw or not target.is_relative_to(WORKSPACE) or target == WORKSPACE:
         raise ValueError(f'{label}须位于项目工作区内')
@@ -94,7 +98,7 @@ def workspace_path(value, label):
 
 
 def map_output(value):
-    raw = text(value, '输出路径')
+    raw = _normalize_path_str(text(value, '输出路径'))
     selected = WORKSPACE / Path(raw).expanduser()
     target = selected.resolve()
     root = WORKSPACE / 'maps'

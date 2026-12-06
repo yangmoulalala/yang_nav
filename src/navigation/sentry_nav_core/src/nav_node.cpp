@@ -496,7 +496,7 @@ void NavNode::publishTelemetry(const NavStepOutput& out, const Eigen::Vector2f& 
     }
   }
   os << std::setprecision(2) << "],\"obs_static\":[";
-  const size_t sstep = std::max<size_t>(1, static_cells.size() / 480);
+  const size_t sstep = std::max<size_t>(1, static_cells.size() / 1800);
   first = true;
   for (size_t i = 0; i < static_cells.size(); i += sstep) {
     if (!first) os << ",";

@@ -72,6 +72,7 @@ public:
   float resolution() const { return res_; }
   float originX() const { return origin_x_; }
   float originY() const { return origin_y_; }
+  float chassisWidth() const { return cfg_.chassis_width_m; }
 
   bool worldToCell(float x, float y, int& col, int& row) const;
   void cellToWorld(int col, int row, float& x, float& y) const;
@@ -115,6 +116,7 @@ public:
   const std::vector<MovingObstacle>& movingObstacles() const { return moving_obstacles_; }
 
 private:
+  void resizeMapGrid(float xmin, float xmax, float ymin, float ymax);
   void computeDualSignedEdt(const std::vector<uint8_t>& occ, std::vector<float>& out_signed);
   void rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, bool use_prior);
   void updateMovingObstacleTracks(double now_s, const Eigen::Vector2f& robot_xy);
@@ -125,6 +127,10 @@ private:
   float res_ = 0.05f;
   float origin_x_ = -0.5f;
   float origin_y_ = -0.5f;
+  float arena_xmin_ = 0.0f;
+  float arena_xmax_ = 12.0f;
+  float arena_ymin_ = 0.0f;
+  float arena_ymax_ = 8.0f;
 
   // Odom-consistent storage: ring of live obstacle points in odom frame with TTL + 3D ray clearing
   struct OdomDynCell {

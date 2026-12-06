@@ -40,6 +40,10 @@ struct LowBandMatcher::Impl {
   std::vector<Eigen::Vector3f> prior_normals;
   std::unique_ptr<CloudAdaptor> adaptor;
   std::unique_ptr<KDTree> tree;
+  float roi_xmin = 0.f;
+  float roi_xmax = 0.f;
+  float roi_ymin = 0.f;
+  float roi_ymax = 0.f;
 };
 
 LowBandMatcher::LowBandMatcher() : impl_(std::make_unique<Impl>()) {}
@@ -70,14 +74,9 @@ std::vector<Eigen::Vector2f> LowBandMatcher::priorPreview2D(size_t max_points) c
 bool LowBandMatcher::loadPriorCloud(const PointList& raw_prior) {
   PointList filtered;
   filtered.reserve(raw_prior.size());
-  const float xmin = -cfg_.roi_margin_m;
-  const float xmax = cfg_.arena_length_m + cfg_.roi_margin_m;
-  const float ymin = -cfg_.roi_margin_m;
-  const float ymax = cfg_.arena_width_m + cfg_.roi_margin_m;
   for (const auto& p : raw_prior) {
     if (!p.allFinite()) continue;
     if (p.z() < cfg_.match_z_min_m || p.z() > cfg_.match_z_max_m) continue;
-    if (p.x() < xmin || p.x() > xmax || p.y() < ymin || p.y() > ymax) continue;
     filtered.push_back(p);
   }
   impl_->prior_pts = voxelDownsample(filtered, std::max(0.04f, cfg_.voxel_size_m * 0.75f));
@@ -85,6 +84,21 @@ bool LowBandMatcher::loadPriorCloud(const PointList& raw_prior) {
     impl_->tree.reset();
     return false;
   }
+
+  float px_min = impl_->prior_pts.front().x();
+  float px_max = px_min;
+  float py_min = impl_->prior_pts.front().y();
+  float py_max = py_min;
+  for (const auto& p : impl_->prior_pts) {
+    px_min = std::min(px_min, p.x());
+    px_max = std::max(px_max, p.x());
+    py_min = std::min(py_min, p.y());
+    py_max = std::max(py_max, p.y());
+  }
+  impl_->roi_xmin = px_min - cfg_.roi_margin_m;
+  impl_->roi_xmax = px_max + cfg_.roi_margin_m;
+  impl_->roi_ymin = py_min - cfg_.roi_margin_m;
+  impl_->roi_ymax = py_max + cfg_.roi_margin_m;
 
   impl_->adaptor = std::make_unique<CloudAdaptor>(CloudAdaptor{impl_->prior_pts});
   impl_->tree = std::make_unique<KDTree>(
@@ -174,10 +188,10 @@ MatchResult LowBandMatcher::refineLocal(const PointList& source_leveled,
   const float max_corr_sq = static_cast<float>(max_corr * max_corr);
   const double huber_d = static_cast<double>(cfg_.huber_delta_m);
 
-  const float xmin = -cfg_.roi_margin_m;
-  const float xmax = cfg_.arena_length_m + cfg_.roi_margin_m;
-  const float ymin = -cfg_.roi_margin_m;
-  const float ymax = cfg_.arena_width_m + cfg_.roi_margin_m;
+  const float xmin = impl_->roi_xmin;
+  const float xmax = impl_->roi_xmax;
+  const float ymin = impl_->roi_ymin;
+  const float ymax = impl_->roi_ymax;
 
   bool any_truncated = false;
 
@@ -382,7 +396,7 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
     for (double dy = -r; dy <= r + 1e-6; dy += xy_step) {
       if (dx * dx + dy * dy > (r + 0.1) * (r + 0.1)) continue;
       const double cx = hx + dx, cy = hy + dy;
-      if (cx < 0.0 || cx > cfg_.arena_length_m || cy < 0.0 || cy > cfg_.arena_width_m) continue;
+      if (cx < impl_->roi_xmin || cx > impl_->roi_xmax || cy < impl_->roi_ymin || cy > impl_->roi_ymax) continue;
       for (int yi = 0; yi < n_yaw; ++yi) {
         const double yw = yaw_start + yi * yaw_step_rad;
         hyps.push_back({cx, cy, hz, yw, 0.0});

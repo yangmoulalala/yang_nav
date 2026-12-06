@@ -152,6 +152,11 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
 
   const Eigen::Vector2f goal_xy = path.back();
   const float dist_to_goal = (goal_xy - in.pos_map).norm();
+  const bool ram_active = in.allow_goal_ram && (in.goal_ram_radius_m > 0.0f);
+  const float ram_radius = ram_active ? in.goal_ram_radius_m : 0.0f;
+  const bool robot_in_ram_zone = ram_active && (dist_to_goal <= ram_radius);
+  const float base_max_dv = cfg_.max_acc_xy_mps2 * dt;
+  const float step0_max_dv = robot_in_ram_zone ? std::max(base_max_dv, 0.85f) : base_max_dv;
 
   // Shift previous warm-start by 1 step
   if (static_cast<int>(warm_u_.size()) != H) warm_u_.assign(H, Eigen::Vector3f::Zero());
@@ -173,18 +178,22 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       Eigen::Vector2f v_des = (d_la > 1e-3f) ? Eigen::Vector2f(to_la * (speed_cap / d_la))
                                              : Eigen::Vector2f(0.f, 0.f);
 
-      // If currently inside obstacle, blend outward Signed ESDF escape gradient into seed!
-      const float cur_cl = costmap.sweptSquareClearance(sp.x(), sp.y(), syaw, spin_sweep);
-      if (cur_cl < 0.0f) {
-        const Eigen::Vector2f grad = costmap.signedGradient(sp.x(), sp.y());
-        if (grad.norm() > 0.05f) {
-          v_des = 0.4f * v_des + 0.6f * grad.normalized() * std::min(vmax, 0.55f);
+      // If currently inside obstacle (and not intentionally ramming into an occupied goal),
+      // blend outward Signed ESDF escape gradient into seed!
+      const bool sp_in_ram_zone = ram_active && (d_goal <= ram_radius);
+      if (!sp_in_ram_zone) {
+        const float cur_cl = costmap.sweptSquareClearance(sp.x(), sp.y(), syaw, spin_sweep);
+        if (cur_cl < 0.0f) {
+          const Eigen::Vector2f grad = costmap.signedGradient(sp.x(), sp.y());
+          if (grad.norm() > 0.05f) {
+            v_des = 0.4f * v_des + 0.6f * grad.normalized() * std::min(vmax, 0.55f);
+          }
         }
       }
 
       // Apply world-frame acceleration limit
       Eigen::Vector2f dv = v_des - sv;
-      const float max_dv = cfg_.max_acc_xy_mps2 * dt;
+      const float max_dv = (t == 0) ? step0_max_dv : base_max_dv;
       if (dv.norm() > max_dv) dv = dv.normalized() * max_dv;
       sv += dv;
       if (sv.norm() > vmax) sv = sv.normalized() * vmax;
@@ -282,7 +291,7 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
           base.y() + cfg_.noise_std_vy * norm(rng_));
       // Fixed-world acceleration clamp
       Eigen::Vector2f dv = v - prev_v;
-      const float max_dv = cfg_.max_acc_xy_mps2 * dt;
+      const float max_dv = (t == 0) ? step0_max_dv : base_max_dv;
       if (dv.norm() > max_dv) dv = dv.normalized() * max_dv;
       v = prev_v + dv;
       if (v.norm() > vmax) v = v.normalized() * vmax;
@@ -345,33 +354,38 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       J += w_path_eff * best_pd2 * dt;
 
       // 2. Flush-edge overlapping disk Signed ESDF clearance (zero thin-pillar miss + canyon self-centering!)
+      // When goal itself is inside an obstacle and rollout is within ram_radius, suppress obstacle repulsion
+      // so the robot rams directly into the goal until reached!
+      const bool in_ram_zone = ram_active && ((p - goal_xy).norm() <= ram_radius);
       const float cl = costmap.sweptSquareClearance(p.x(), p.y(), yaw, spin_sweep);
-      if (cl < 0.0f) {
-        // Inside obstacle: strong continuous linear+quadratic penalty pushing smoothly outward along gradient!
-        J += cfg_.weight_obstacle * (20.0f + 160.0f * (-cl) + 400.0f * cl * cl) * dt;
-      } else if (cl < safe_margin) {
-        const float pen = (safe_margin - cl) / safe_margin;
-        J += cfg_.weight_obstacle * (pen * pen) * dt;
-        // Smooth deceleration near close obstacles (anti-ramming)
-        const float spd = u.head<2>().norm();
-        const float allowed_v = vmax * std::clamp(cl / safe_margin, 0.25f, 1.0f);
-        if (spd > allowed_v) {
-          J += 12.0f * (spd - allowed_v) * (spd - allowed_v) * dt;
+      if (!in_ram_zone) {
+        if (cl < 0.0f) {
+          // Inside obstacle: strong continuous linear+quadratic penalty pushing smoothly outward along gradient!
+          J += cfg_.weight_obstacle * (20.0f + 160.0f * (-cl) + 400.0f * cl * cl) * dt;
+        } else if (cl < safe_margin) {
+          const float pen = (safe_margin - cl) / safe_margin;
+          J += cfg_.weight_obstacle * (pen * pen) * dt;
+          // Smooth deceleration near close obstacles (anti-ramming)
+          const float spd = u.head<2>().norm();
+          const float allowed_v = vmax * std::clamp(cl / safe_margin, 0.25f, 1.0f);
+          if (spd > allowed_v) {
+            J += 12.0f * (spd - allowed_v) * (spd - allowed_v) * dt;
+          }
         }
-      }
 
-      // 2b. Time-indexed predictive avoidance of moving dynamic obstacles (oncoming enemy robots!)
-      if (!moving_obs.empty()) {
-        const float pred_t = static_cast<float>(t + 1) * dt;
-        for (const auto& mo : moving_obs) {
-          if (mo.vel.squaredNorm() < 0.04f) continue;
-          const Eigen::Vector2f pred_p = mo.pos + mo.vel * pred_t;
-          const float d_mo = (p - pred_p).norm() - (r_pred_robot + mo.radius_m);
-          if (d_mo < 0.0f) {
-            J += cfg_.weight_obstacle * (18.0f + 140.0f * (-d_mo)) * dt;
-          } else if (d_mo < 0.25f) {
-            const float pen = (0.25f - d_mo) / 0.25f;
-            J += cfg_.weight_obstacle * 0.9f * (pen * pen) * dt;
+        // 2b. Time-indexed predictive avoidance of moving dynamic obstacles (oncoming enemy robots!)
+        if (!moving_obs.empty()) {
+          const float pred_t = static_cast<float>(t + 1) * dt;
+          for (const auto& mo : moving_obs) {
+            if (mo.vel.squaredNorm() < 0.04f) continue;
+            const Eigen::Vector2f pred_p = mo.pos + mo.vel * pred_t;
+            const float d_mo = (p - pred_p).norm() - (r_pred_robot + mo.radius_m);
+            if (d_mo < 0.0f) {
+              J += cfg_.weight_obstacle * (18.0f + 140.0f * (-d_mo)) * dt;
+            } else if (d_mo < 0.25f) {
+              const float pen = (0.25f - d_mo) / 0.25f;
+              J += cfg_.weight_obstacle * 0.9f * (pen * pen) * dt;
+            }
           }
         }
       }

@@ -673,8 +673,21 @@ PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
     res.start_was_in_obstacle = true;
   }
 
-  // 2. Project occupied goal to nearest safe free cell closest to robot (press tightly against front of enemy!)
-  res.effective_goal = projectGoalToFree(start_xy, goal_xy, costmap, res.goal_projected);
+  // 2. Never project occupied goals away: always plan directly into the raw goal_xy!
+  if (!goal_xy.allFinite()) {
+    res.effective_goal = start_xy.allFinite() ? start_xy : Eigen::Vector2f(1.25f, 6.75f);
+  } else {
+    res.effective_goal = goal_xy;
+  }
+  res.goal_projected = false;
+
+  int gc = 0, gr = 0;
+  const bool goal_in_grid = costmap.worldToCell(res.effective_goal.x(), res.effective_goal.y(), gc, gr);
+  const float goal_sd = costmap.signedDistance(res.effective_goal.x(), res.effective_goal.y());
+  const float r_circ = 0.5f * std::sqrt(2.0f) * costmap.chassisWidth();
+  if (goal_in_grid && (costmap.isCellOccupied(gc, gr, false) || goal_sd < r_circ)) {
+    res.goal_in_obstacle = true;
+  }
 
   // 3. Check enemy blocking persistence on active path
   bool confirmed_blocked = false;
@@ -733,7 +746,7 @@ PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
   else if (res.start_was_in_obstacle) res.status = "START_ESCAPE";
   else if (res.rerouted_around_block) res.status = "REROUTED_BLOCKED";
   else if (res.fallback_ignored_dynamic) res.status = "FALLBACK_STATIC";
-  else if (res.goal_projected) res.status = "GOAL_PROJECTED";
+  else if (res.goal_in_obstacle) res.status = "GOAL_IN_OBSTACLE_RAM";
   else res.status = "OK";
 
   return res;
