@@ -183,6 +183,101 @@ def test_bad_split_angle_rejected():
             tx.direction_components(m, SLOPE, bad)
 
 
+def _make_box_mesh_npz(path: Path, x0: float, x1: float, y0: float, y1: float, z0: float = 0.0, z1: float = 0.5):
+    """Create a minimal closed arena floor + 4 perimeter wall triangles as .npz mesh."""
+    verts = []
+    faces = []
+
+    def add_quad(p0, p1, p2, p3):
+        base = len(verts)
+        verts.extend([p0, p1, p2, p3])
+        faces.append([base, base + 1, base + 2])
+        faces.append([base, base + 2, base + 3])
+
+    # Floor (upward normal +Z)
+    add_quad([x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0])
+    # 4 vertical walls from z0 to z1
+    add_quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1])
+    add_quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1])
+    add_quad([x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1])
+    add_quad([x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1])
+    # Asymmetric interior wall near (x0 + 1.0, y0 + 0.5..1.5)
+    add_quad([x0 + 1.0, y0 + 0.5, z0], [x0 + 1.0, y0 + 1.5, z0], [x0 + 1.0, y0 + 1.5, z1], [x0 + 1.0, y0 + 0.5, z1])
+    np.savez(path, V=np.asarray(verts, np.float64), F=np.asarray(faces, np.int32))
+
+
+def test_set_origin_keeps_prior_low_pcd_aligned_with_terrain_bin(tmp_path):
+    from nav_terrain.mesh_io import load_mesh
+    from nav_terrain.point_cloud import read_pcd
+    from nav_terrain.surface_project import Project
+    from nav_terrain.surface_seg import SegParams
+    from nav_terrain.terrain_v2 import read_terrain_bin
+
+    mesh_path = tmp_path / 'arena.npz'
+    # Centered 6x4m arena: x in [-3, 3], y in [-2, 2]
+    _make_box_mesh_npz(mesh_path, -3.0, 3.0, -2.0, 2.0)
+    tri = load_mesh(mesh_path)
+    proj = Project.from_mesh(tri, SegParams(resolution=0.05), source=str(mesh_path))
+
+    # Re-frame to bottom-left corner (-3, -2) AND rotate +X by -90 deg (CCW 90 deg map rotation)
+    proj.set_origin(-3.0, -2.0, 0.0)
+    proj.set_origin(0.0, 0.0, -90.0)
+    archive = tmp_path / 'arena.surf.npz'
+    proj.save(archive)
+    reloaded = Project.load(archive)
+    assert reloaded.source_transform is not None
+
+    out_dir = tmp_path / 'out'
+    reloaded.export(out_dir)
+
+    tb = read_terrain_bin(out_dir / 'terrain.bin')
+    valid = np.isfinite(tb['z_ground'])
+    vr, vc = np.nonzero(valid)
+    ox, oy = tb['origin']
+    res = tb['resolution']
+    t_xmin, t_xmax = float(ox + vc.min() * res), float(ox + (vc.max() + 1) * res)
+    t_ymin, t_ymax = float(oy + vr.min() * res), float(oy + (vr.max() + 1) * res)
+
+    pts = read_pcd(out_dir / 'prior_low.pcd')
+    assert len(pts) > 100
+    assert abs(float(pts[:, 0].min()) - t_xmin) < 0.12
+    assert abs(float(pts[:, 0].max()) - t_xmax) < 0.12
+    assert abs(float(pts[:, 1].min()) - t_ymin) < 0.12
+    assert abs(float(pts[:, 1].max()) - t_ymax) < 0.12
+
+
+def test_legacy_surf_without_source_transform_still_aligns_prior_low_pcd(tmp_path):
+    from nav_terrain.mesh_io import load_mesh
+    from nav_terrain.point_cloud import read_pcd
+    from nav_terrain.surface_project import Project
+    from nav_terrain.surface_seg import SegParams
+    from nav_terrain.terrain_v2 import read_terrain_bin
+
+    mesh_path = tmp_path / 'legacy_arena.npz'
+    _make_box_mesh_npz(mesh_path, -3.0, 3.0, -2.0, 2.0)
+    proj = Project.from_mesh(load_mesh(mesh_path), SegParams(resolution=0.05), source=str(mesh_path))
+    proj.set_origin(-3.0, -2.0, 0.0)
+    # Simulate legacy archive saved before source_transform existed
+    proj.source_transform = None
+
+    out_dir = tmp_path / 'legacy_out'
+    proj.export(out_dir)
+    tb = read_terrain_bin(out_dir / 'terrain.bin')
+    valid = np.isfinite(tb['z_ground'])
+    vr, vc = np.nonzero(valid)
+    ox, oy = tb['origin']
+    res = tb['resolution']
+    t_xmin, t_xmax = float(ox + vc.min() * res), float(ox + (vc.max() + 1) * res)
+    t_ymin, t_ymax = float(oy + vr.min() * res), float(oy + (vr.max() + 1) * res)
+
+    pts = read_pcd(out_dir / 'prior_low.pcd')
+    assert len(pts) > 100
+    assert abs(float(pts[:, 0].min()) - t_xmin) < 0.12
+    assert abs(float(pts[:, 0].max()) - t_xmax) < 0.12
+    assert abs(float(pts[:, 1].min()) - t_ymin) < 0.12
+    assert abs(float(pts[:, 1].max()) - t_ymax) < 0.12
+
+
 def yaml_load(p):
     import yaml
     return yaml.safe_load(Path(p).read_text())

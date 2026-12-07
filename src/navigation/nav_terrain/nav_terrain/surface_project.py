@@ -47,8 +47,9 @@ def _overlapping_annotations(labels, previous, annotations):
 
 
 class Project:
-    def __init__(self, surf, params, frame, source=''):
+    def __init__(self, surf, params, frame, source='', source_transform=None):
         self.surf, self.params, self.frame, self.source = surf, params, frame, str(source)
+        self.source_transform = dict(source_transform) if isinstance(source_transform, dict) else None
         self.seg = self.owner = None
         self.grad = None
         self.stats = {}
@@ -62,14 +63,16 @@ class Project:
 
     # ------------------------------------------------------------------ construction
     @classmethod
-    def from_mesh(cls, tri, params, source='', log=print):
-        p = cls(ss.mesh_surface(tri, params, log), params, 'field', source)
+    def from_mesh(cls, tri, params, source='', log=print, source_transform=None):
+        st = dict(source_transform) if isinstance(source_transform, dict) else {'tx': 0.0, 'ty': 0.0, 'yaw_deg': 0.0}
+        p = cls(ss.mesh_surface(tri, params, log), params, 'field', source, source_transform=st)
         p.segment(log=log)
         return p
 
     @classmethod
-    def from_cloud(cls, points, params, source='', log=print):
-        p = cls(ss.cloud_surface(points, params, log), params, 'map', source)
+    def from_cloud(cls, points, params, source='', log=print, source_transform=None):
+        st = dict(source_transform) if isinstance(source_transform, dict) else {'tx': 0.0, 'ty': 0.0, 'yaw_deg': 0.0}
+        p = cls(ss.cloud_surface(points, params, log), params, 'map', source, source_transform=st)
         p.segment(log=log)
         return p
 
@@ -247,6 +250,15 @@ class Project:
         self.reference_fill = new_ref_fill
         self.ann = new_ann
         self.landmarks = new_landmarks
+        if isinstance(self.source_transform, dict):
+            cur_tx = float(self.source_transform.get('tx', 0.0))
+            cur_ty = float(self.source_transform.get('ty', 0.0))
+            cur_yaw = float(self.source_transform.get('yaw_deg', 0.0))
+            ntx, nty = transform_pt(cur_tx, cur_ty)
+            nyaw = ((cur_yaw - yaw_deg + 180.0) % 360.0) - 180.0
+            st_next = dict(self.source_transform)
+            st_next.update(tx=float(ntx), ty=float(nty), yaw_deg=float(nyaw))
+            self.source_transform = st_next
         self.reg = None
         self.grad = ss.cell_gradient(self.surf, self.params)
         self.history.clear()
@@ -664,6 +676,8 @@ class Project:
         m.extra['source'] = 'surface_studio %s' % self.source
         if self.reg is not None:
             m.extra['registration'] = dict(self.reg)
+        if isinstance(self.source_transform, dict):
+            m.extra['source_transform'] = dict(self.source_transform)
         return m, {'unannotated_cells': int((valid & (typ < 0)).sum()),
                     'blocked_cells': int((valid & ~pas).sum()), 'no_data_cells': int((~valid).sum()),
                     'unknown_cells': int((~valid).sum()), 'reference_filled_cells': int(self.reference_fill.sum())}

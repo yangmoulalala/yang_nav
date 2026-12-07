@@ -257,20 +257,37 @@ def export(m, out, cfg, *, source, metadata=None):
     from nav_terrain.mesh_io import SUFFIXES
     from nav_terrain.terrain_v2 import (
         write_prior_low_pcd_from_mesh,
+        write_prior_low_pcd_from_pcd,
         write_prior_low_pcd_from_terrain,
         write_terrain_bin,
     )
     write_terrain_bin(out / 'terrain.bin', m, tunnel_trigger_margin_m=1.0)
     prior_pcd_out = out / 'prior_low.pcd'
-    if not prior_pcd_out.is_file():
-        src_path = Path(str(source)) if source else None
-        wrote_from_mesh = False
+    src_path = Path(str(source)) if source else None
+    src_is_same_prior = (
+        src_path is not None and src_path.is_file() and prior_pcd_out.is_file()
+        and src_path.resolve() == prior_pcd_out.resolve()
+    )
+    if not src_is_same_prior:
+        source_transform = m.extra.get('source_transform') if isinstance(m.extra, dict) else None
+        wrote_prior = False
         if src_path is not None and src_path.is_file() and src_path.suffix.lower() in SUFFIXES:
             try:
-                wrote_from_mesh = write_prior_low_pcd_from_mesh(prior_pcd_out, src_path) > 0
+                wrote_prior = write_prior_low_pcd_from_mesh(
+                    prior_pcd_out, src_path,
+                    source_transform=source_transform, target_tmap=m,
+                ) > 0
             except (ImportError, OSError, ValueError):
-                wrote_from_mesh = False
-        if not wrote_from_mesh:
+                wrote_prior = False
+        elif src_path is not None and src_path.is_file() and src_path.suffix.lower() == '.pcd':
+            try:
+                wrote_prior = write_prior_low_pcd_from_pcd(
+                    prior_pcd_out, src_path,
+                    source_transform=source_transform, target_tmap=m,
+                ) > 0
+            except (ImportError, OSError, ValueError):
+                wrote_prior = False
+        if not wrote_prior:
             write_prior_low_pcd_from_terrain(prior_pcd_out, m)
     if m.elevation is not None:
         ground = m.elevation.copy()
@@ -322,6 +339,7 @@ def export(m, out, cfg, *, source, metadata=None):
         # map -> field registration from surface_studio (tools/nav_regress/goal.py converts world goals with it)
         'registration': m.extra.get('registration'),
         'frame': m.extra.get('frame'), 'landmarks': m.extra.get('landmarks', {}),
+        **({'source_transform': m.extra['source_transform']} if 'source_transform' in m.extra else {}),
         **({'match_yaw_deg': m.extra['match_yaw_deg']} if 'match_yaw_deg' in m.extra else {}),
     }
     meta.update(metadata or {})

@@ -19,6 +19,8 @@ def save_project(project, path):
     tmp = path.with_name(path.name + '.tmp.npz')
     if project.match_yaw_deg is not None:
         meta['match_yaw_deg'] = project.match_yaw_deg
+    if isinstance(getattr(project, 'source_transform', None), dict):
+        meta['source_transform'] = dict(project.source_transform)
     gradients = {'gx': surface.gx, 'gy': surface.gy} if surface.gx is not None else {}
     scan = {} if project.scan_surface is None else {'scan_z': project.scan_surface.z,
                                                    'scan_clearance': project.scan_surface.clearance}
@@ -32,7 +34,8 @@ def load_project(project_type, path):
         meta = json.loads(data['meta'].tobytes())
         surface = Surface(data['z'], float(meta['resolution']), tuple(meta['origin']), data['clearance'],
                           data.get('gx'), data.get('gy'))
-        project = project_type(surface, SegParams.from_dict(meta['params']), meta['frame'], meta.get('source', ''))
+        project = project_type(surface, SegParams.from_dict(meta['params']), meta['frame'], meta.get('source', ''),
+                               source_transform=meta.get('source_transform'))
         project.seg = data['seg'].astype(np.int32)
         project.owner = data['owner'].astype(np.int32)
         if 'reference_fill' in data:
