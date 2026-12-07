@@ -22,6 +22,7 @@ inline float pointToSegmentDist(const Eigen::Vector2f& a,
 bool segmentEsdfSafe(const Eigen::Vector2f& a,
                      const Eigen::Vector2f& b,
                      float min_sd,
+                     bool allow_static_obs,
                      bool allow_nogo,
                      bool allow_tactical,
                      const LocalCostmap& costmap,
@@ -34,11 +35,12 @@ bool segmentEsdfSafe(const Eigen::Vector2f& a,
     const Eigen::Vector2f p = a + t * (b - a);
     int c = 0, r = 0;
     if (costmap.worldToCell(p.x(), p.y(), c, r)) {
+      if (!allow_static_obs && costmap.isCellStaticBaseOccupied(c, r)) return false;
       if (costmap.isCellOccupied(c, r, ignore_dynamic)) return false;
       if (!allow_nogo && costmap.isCellSoftNoGo(c, r)) return false;
       if (!allow_tactical && costmap.tacticalMask().isMasked(c, r)) return false;
     }
-    if (!ignore_dynamic && costmap.signedDistance(p.x(), p.y()) < min_sd) {
+    if (!ignore_dynamic && costmap.planningSignedDistance(p.x(), p.y(), false) < min_sd) {
       return false;
     }
   }
@@ -87,12 +89,14 @@ void smoothPathConvexEsdf(std::vector<Eigen::Vector2f>& pts,
 
   const size_t m = pts.size();
   std::vector<float> orig_sd(m, 10.0f);
+  std::vector<uint8_t> allow_static_obs(m, 0);
   std::vector<uint8_t> allow_nogo(m, 0);
   std::vector<uint8_t> allow_tact(m, 0);
   for (size_t i = 0; i < m; ++i) {
-    orig_sd[i] = costmap.signedDistance(pts[i].x(), pts[i].y());
+    orig_sd[i] = costmap.planningSignedDistance(pts[i].x(), pts[i].y(), ignore_dynamic);
     int c = 0, r = 0;
     if (costmap.worldToCell(pts[i].x(), pts[i].y(), c, r)) {
+      allow_static_obs[i] = costmap.isCellStaticBaseOccupied(c, r) ? 1 : 0;
       allow_nogo[i] = costmap.isCellSoftNoGo(c, r) ? 1 : 0;
       allow_tact[i] = costmap.tacticalMask().isMasked(c, r) ? 1 : 0;
     }
@@ -102,11 +106,25 @@ void smoothPathConvexEsdf(std::vector<Eigen::Vector2f>& pts,
     if (!cand.allFinite()) return false;
     int c = 0, r = 0;
     if (costmap.worldToCell(cand.x(), cand.y(), c, r)) {
+      if (!allow_static_obs[i] && costmap.isCellStaticBaseOccupied(c, r)) return false;
       if (costmap.isCellOccupied(c, r, ignore_dynamic)) return false;
       if (!allow_nogo[i] && costmap.isCellSoftNoGo(c, r)) return false;
       if (!allow_tact[i] && costmap.tacticalMask().isMasked(c, r)) return false;
     }
-    if (!ignore_dynamic && costmap.signedDistance(cand.x(), cand.y()) < min_sd) {
+    // Also reject straddling a 1-cell thin static wall between neighbors
+    if (!allow_static_obs[i]) {
+      const Eigen::Vector2f m_prev = 0.5f * (cand + pts[i - 1]);
+      const Eigen::Vector2f m_next = 0.5f * (cand + pts[i + 1]);
+      if (!allow_static_obs[i - 1] && costmap.worldToCell(m_prev.x(), m_prev.y(), c, r) &&
+          costmap.isCellStaticBaseOccupied(c, r)) {
+        return false;
+      }
+      if (!allow_static_obs[i + 1] && costmap.worldToCell(m_next.x(), m_next.y(), c, r) &&
+          costmap.isCellStaticBaseOccupied(c, r)) {
+        return false;
+      }
+    }
+    if (!ignore_dynamic && costmap.planningSignedDistance(cand.x(), cand.y(), false) < min_sd) {
       return false;
     }
     return true;
@@ -119,7 +137,7 @@ void smoothPathConvexEsdf(std::vector<Eigen::Vector2f>& pts,
     next.back() = pts.back();
     for (size_t i = 1; i + 1 < m; ++i) {
       // Keep points inside obstacles monotonic outward only
-      const float cur_sd = costmap.signedDistance(pts[i].x(), pts[i].y());
+      const float cur_sd = costmap.planningSignedDistance(pts[i].x(), pts[i].y(), ignore_dynamic);
       const float min_sd = (orig_sd[i] <= 0.05f)
                                ? cur_sd
                                : (std::min(orig_sd[i], target_clearance_m) - 0.02f);
@@ -143,7 +161,7 @@ void smoothPathConvexEsdf(std::vector<Eigen::Vector2f>& pts,
       if (!ignore_dynamic && orig_sd[i] > 0.05f) {
         Eigen::Vector2f proj = target;
         for (int pstep = 0; pstep < 2; ++pstep) {
-          const float sd_p = costmap.signedDistance(proj.x(), proj.y());
+          const float sd_p = costmap.planningSignedDistance(proj.x(), proj.y(), false);
           if (sd_p >= min_sd) break;
           const Eigen::Vector2f grad = costmap.signedGradient(proj.x(), proj.y());
           const float gn = grad.norm();
@@ -337,7 +355,7 @@ bool AlwaysPlanAStar::isPathBlockedByDynamic(const std::vector<Eigen::Vector2f>&
     if (i > best_i) ahead += (path[i] - path[i - 1]).norm();
     int c = 0, r = 0;
     if (costmap.worldToCell(path[i].x(), path[i].y(), c, r)) {
-      if (costmap.isCellDynamicOccupied(c, r) && ++dyn_hits >= 2) return true;
+      if (!costmap.isCellTunnelBody(c, r) && costmap.isCellDynamicOccupied(c, r) && ++dyn_hits >= 2) return true;
     }
   }
   return false;
@@ -377,13 +395,15 @@ void AlwaysPlanAStar::postProcessPath(const std::vector<Eigen::Vector2f>& raw_pa
   // Precompute per-point ESDF clearance and soft-zone flags on raw_path
   const size_t n = raw_path.size();
   std::vector<float> raw_sd(n, 10.0f);
+  std::vector<uint8_t> raw_static_obs(n, 0);
   std::vector<uint8_t> raw_nogo(n, 0);
   std::vector<uint8_t> raw_tact(n, 0);
   std::vector<uint8_t> raw_tunnel(n, 0);
   for (size_t i = 0; i < n; ++i) {
-    raw_sd[i] = costmap.signedDistance(raw_path[i].x(), raw_path[i].y());
+    raw_sd[i] = costmap.planningSignedDistance(raw_path[i].x(), raw_path[i].y(), ignore_dynamic);
     int c = 0, r = 0;
     if (costmap.worldToCell(raw_path[i].x(), raw_path[i].y(), c, r)) {
+      raw_static_obs[i] = costmap.isCellStaticBaseOccupied(c, r) ? 1 : 0;
       raw_nogo[i] = costmap.isCellSoftNoGo(c, r) ? 1 : 0;
       raw_tact[i] = costmap.tacticalMask().isMasked(c, r) ? 1 : 0;
       raw_tunnel[i] = costmap.isCellTunnel(c, r) ? 1 : 0;
@@ -402,12 +422,14 @@ void AlwaysPlanAStar::postProcessPath(const std::vector<Eigen::Vector2f>& raw_pa
         return;
       }
       float sub_min_sd = 1e9f;
+      bool sub_static_obs = false;
       bool sub_nogo = false, sub_tact = false;
       bool tunnel_transition = false;
       float max_dev = -1.0f;
       size_t split_i = i0 + 1;
       for (size_t k = i0; k <= i1; ++k) {
         sub_min_sd = std::min(sub_min_sd, raw_sd[k]);
+        if (raw_static_obs[k]) sub_static_obs = true;
         if (raw_nogo[k]) sub_nogo = true;
         if (raw_tact[k]) sub_tact = true;
         if (k > i0 && raw_tunnel[k] != raw_tunnel[i0]) tunnel_transition = true;
@@ -423,7 +445,7 @@ void AlwaysPlanAStar::postProcessPath(const std::vector<Eigen::Vector2f>& raw_pa
       const bool safe = (!tunnel_transition || (i1 - i0 <= 4)) &&
                         (max_dev <= cfg_.dp_threshold_m) &&
                         segmentEsdfSafe(raw_path[i0], raw_path[i1], req_sd,
-                                        sub_nogo, sub_tact, costmap, ignore_dynamic);
+                                        sub_static_obs, sub_nogo, sub_tact, costmap, ignore_dynamic);
       if (safe) {
         dp_idx.push_back(i0);
       } else {
@@ -445,10 +467,12 @@ void AlwaysPlanAStar::postProcessPath(const std::vector<Eigen::Vector2f>& raw_pa
         const size_t ia = dp_idx[cur];
         const size_t ib = dp_idx[cand];
         float sub_min_sd = 1e9f;
+        bool sub_static_obs = false;
         bool sub_nogo = false, sub_tact = false;
         bool crosses_tunnel_boundary = false;
         for (size_t k = ia; k <= ib; ++k) {
           sub_min_sd = std::min(sub_min_sd, raw_sd[k]);
+          if (raw_static_obs[k]) sub_static_obs = true;
           if (raw_nogo[k]) sub_nogo = true;
           if (raw_tact[k]) sub_tact = true;
           if (raw_tunnel[k] != raw_tunnel[ia]) crosses_tunnel_boundary = true;
@@ -456,7 +480,7 @@ void AlwaysPlanAStar::postProcessPath(const std::vector<Eigen::Vector2f>& raw_pa
         if (crosses_tunnel_boundary) break;
         const float req_sd = std::min(sub_min_sd, cfg_.simplify_min_clearance_m) - 0.015f;
         if (segmentEsdfSafe(raw_path[ia], raw_path[ib], req_sd,
-                            sub_nogo, sub_tact, costmap, ignore_dynamic)) {
+                            sub_static_obs, sub_nogo, sub_tact, costmap, ignore_dynamic)) {
           best_next = cand;
         } else {
           break;
@@ -629,7 +653,12 @@ bool AlwaysPlanAStar::runAStar(const Eigen::Vector2f& start_xy,
       if (isClosed(nidx)) continue;
 
       const float cell_cost = costmap.cellTraversalCost(nc, nr, ignore_dynamic);
-      const float tent_g = g_cur + step_len[k] * cell_cost;
+      // Prevent 8-connected diagonal corner-cutting across 1-cell thin static walls / forbidden zones
+      float corner_pen = 0.0f;
+      if (k >= 4 && costmap.isCellStaticBaseOccupied(nc, cr) && costmap.isCellStaticBaseOccupied(cc, nr)) {
+        corner_pen = 5000.0f;
+      }
+      const float tent_g = g_cur + step_len[k] * cell_cost + corner_pen;
       if (tent_g < getG(nidx)) {
         setGAndParent(nidx, tent_g, cur.idx);
         open.push({tent_g + heur(nc, nr) * 1.15f, nidx});
@@ -687,9 +716,9 @@ PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
 
   int gc = 0, gr = 0;
   const bool goal_in_grid = costmap.worldToCell(res.effective_goal.x(), res.effective_goal.y(), gc, gr);
-  const float goal_sd = costmap.signedDistance(res.effective_goal.x(), res.effective_goal.y());
+  const float goal_sd = costmap.planningSignedDistance(res.effective_goal.x(), res.effective_goal.y(), false);
   const float r_circ = 0.5f * std::sqrt(2.0f) * costmap.chassisWidth();
-  if (goal_in_grid && (costmap.isCellOccupied(gc, gr, false) || goal_sd < r_circ)) {
+  if (goal_in_grid && (costmap.isCellStaticBaseOccupied(gc, gr) || costmap.isCellOccupied(gc, gr, false) || goal_sd < r_circ)) {
     res.goal_in_obstacle = true;
   }
 

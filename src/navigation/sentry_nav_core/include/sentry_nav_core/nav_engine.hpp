@@ -52,6 +52,7 @@ struct NavStepInput {
   Eigen::Vector2f goal_xy{0.f, 0.f};
   bool emergency_locked = false;    // WebUI manual control lock ONLY!
   std::vector<Eigen::Vector3f> cloud_in_gimbal;
+  Eigen::Vector3f sensor_origin_in_gimbal{0.f, 0.f, 0.f};  // LiDAR optical center in gimbal_nav for exact 3D ray origin
   bool has_new_cloud = true;        // False when 50Hz tick has no fresh LiDAR frame (avoids turret-sweep ghosting!)
   Eigen::Isometry3d T_odom_gimbal_cloud = Eigen::Isometry3d::Identity();
   bool has_cloud_pose = false;      // True when T_odom_gimbal_cloud holds capture-time TF of cloud_in_gimbal

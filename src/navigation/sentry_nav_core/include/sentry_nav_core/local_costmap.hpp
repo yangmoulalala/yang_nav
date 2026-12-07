@@ -65,7 +65,8 @@ public:
               bool use_prior,
               bool ducked,
               bool ingest_new_cloud = true,
-              const Eigen::Isometry3d* T_odom_gimbal_cloud = nullptr);
+              const Eigen::Isometry3d* T_odom_gimbal_cloud = nullptr,
+              const Eigen::Vector3f& sensor_origin_in_gimbal = Eigen::Vector3f::Zero());
 
   int width() const { return width_; }
   int height() const { return height_; }
@@ -79,6 +80,10 @@ public:
 
   /// True Signed ESDF query (bilinearly interpolated): >0 outside, <0 inside obstacles!
   float signedDistance(float x, float y) const;
+  /// Immutable prior-static Signed ESDF (NEVER altered by near-field LiDAR ray-clearing).
+  float staticSignedDistance(float x, float y) const;
+  /// Conservative Signed ESDF for global planning: fuses immutable static prior with live dynamic ESDF.
+  float planningSignedDistance(float x, float y, bool ignore_dynamic = false) const;
   /// Smooth outward gradient of Signed ESDF (valid even deep inside obstacles!).
   Eigen::Vector2f signedGradient(float x, float y) const;
 
@@ -87,11 +92,15 @@ public:
   /// - Aligned: 3x3 uniform disk cover (9 disks, radius 0.140m) -> mathematically zero thin-pillar miss!
   float sweptSquareClearance(float x, float y, float yaw_base, float spin_sweep_rad) const;
 
-  /// Cell traversal cost for Always-Plan A* (fused static + dynamic + soft NO_GO + optimistic unknown).
+  /// Cell traversal cost for Always-Plan A* (immutable static prior + dynamic + soft NO_GO + optimistic unknown).
   float cellTraversalCost(int col, int row, bool ignore_dynamic = false) const;
   bool isCellOccupied(int col, int row, bool ignore_dynamic = false) const;
+  /// Immutable prior static obstacle / forbidden-zone occupancy (NEVER erased by near-field rays).
+  bool isCellStaticBaseOccupied(int col, int row) const;
   bool isCellDynamicOccupied(int col, int row) const;
   bool isCellTunnel(int col, int row) const;
+  /// True iff cell belongs to the actual TERRAIN_TUNNEL interior (not the 1.0m trigger ring).
+  bool isCellTunnelBody(int col, int row) const;
   bool isCellSoftNoGo(int col, int row) const;
   bool lastEdtSkipped() const { return last_edt_skipped_; }
 
@@ -167,6 +176,7 @@ private:
   std::vector<uint8_t> soft_nogo_;
   std::vector<uint8_t> unknown_mask_;
   std::vector<uint8_t> tunnel_mask_;
+  std::vector<uint8_t> tunnel_body_mask_;
   std::vector<float> signed_esdf_;
   std::vector<float> static_signed_esdf_;
   std::vector<uint8_t> prev_fused_occ_;

@@ -100,6 +100,7 @@ void LocalCostmap::resizeMapGrid(float xmin, float xmax, float ymin, float ymax)
   soft_nogo_.assign(n, 0);
   unknown_mask_.assign(n, 0);
   tunnel_mask_.assign(n, 0);
+  tunnel_body_mask_.assign(n, 0);
   signed_esdf_.assign(n, 10.0f);
   static_signed_esdf_.assign(n, 10.0f);
   prev_fused_occ_.clear();
@@ -222,10 +223,15 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
         TerrainLabel lab = prior_terrain->labelAt(wx, wy);
         if (lab != TERRAIN_OBSTACLE && prior_terrain->resolution() < res_ * 0.8f) {
           const float q = 0.25f * res_;
-          if (prior_terrain->labelAt(wx - q, wy - q) == TERRAIN_OBSTACLE ||
-              prior_terrain->labelAt(wx + q, wy - q) == TERRAIN_OBSTACLE ||
-              prior_terrain->labelAt(wx - q, wy + q) == TERRAIN_OBSTACLE ||
-              prior_terrain->labelAt(wx + q, wy + q) == TERRAIN_OBSTACLE) {
+          int obs_subs = 0;
+          if (prior_terrain->labelAt(wx - q, wy - q) == TERRAIN_OBSTACLE) ++obs_subs;
+          if (prior_terrain->labelAt(wx + q, wy - q) == TERRAIN_OBSTACLE) ++obs_subs;
+          if (prior_terrain->labelAt(wx - q, wy + q) == TERRAIN_OBSTACLE) ++obs_subs;
+          if (prior_terrain->labelAt(wx + q, wy + q) == TERRAIN_OBSTACLE) ++obs_subs;
+          // Inside tunnel trigger zones, require >=2 of 4 sub-cells (a true wall face, not a 1-subpixel
+          // tilted-edge graze) so 0.80m tunnels/ramps aren't artificially shrunk by 5-10cm!
+          const int min_subs = prior_terrain->inTunnelTrigger(wx, wy) ? 2 : 1;
+          if (obs_subs >= min_subs) {
             lab = TERRAIN_OBSTACLE;
           }
         }
@@ -240,14 +246,24 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
       soft_nogo_[idx] = nogo;
       unknown_mask_[idx] = unk;
       tunnel_mask_[idx] = (active && prior_terrain->inTunnelTrigger(wx, wy)) ? 1 : 0;
+      tunnel_body_mask_[idx] = (active && prior_terrain->labelAt(wx, wy) == TERRAIN_TUNNEL) ? 1 : 0;
     }
   }
   if (active) {
-    // Precompute which static OBS cells are flat tunnel-jamb walls eligible for near-field drift override.
-    // General forbidden/no-go OBS regions and vertical elevation cliffs (>=0.14m step over +-0.15m) are NEVER erasable!
+    // Precompute which static OBS cells inside tunnel_mask_ are eligible for near-field MPPI drift override:
+    // (a) Flat tunnel-jamb walls within 0.55m of TERRAIN_TUNNEL (no passable-floor elevation cliff), OR
+    // (b) Physical raised side walls (up to 0.25m deep) bounding a narrow tunnel/slope corridor (0.50~1.25m wide)
+    //     inside tunnel_mask_ (NEVER bare elevation cliffs without a raised wall, NEVER non-corridor shelves!).
+    // Note: Global AlwaysPlanAStar ALWAYS uses immutable static_base_occ_ and never sees any ray-erased walls.
     constexpr float kJambOverrideRadius = 0.55f;
     const int jamb_rad = std::max(1, static_cast<int>(std::ceil(kJambOverrideRadius / res_)));
     const float jamb_r2 = kJambOverrideRadius * kJambOverrideRadius;
+    const int max_wall_depth_cells = std::max(1, static_cast<int>(std::round(0.25f / res_)));
+    const int min_corridor_cells = std::max(2, static_cast<int>(std::floor(0.50f / res_)));
+    const int max_corridor_cells = std::max(min_corridor_cells + 1, static_cast<int>(std::ceil(1.25f / res_)));
+    static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    static constexpr float kCliffOffs[5] = {-0.20f, -0.10f, 0.0f, 0.10f, 0.20f};
+
     for (int r = 0; r < height_; ++r) {
       const float wy = origin_y_ + (r + 0.5f) * res_;
       for (int c = 0; c < width_; ++c) {
@@ -255,12 +271,90 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
         if (!static_base_occ_[idx] || !tunnel_mask_[idx]) continue;
         const float wx = origin_x_ + (c + 0.5f) * res_;
 
-        // 1. Must sit within 0.55m of an actual TERRAIN_TUNNEL cell (not a distant wall in the 1.0m trigger ring)
+        // Inspect local elevation profile: distinguish flat walls, raised physical walls, and bare drop-off cliffs.
+        float z_pass_min = 1e9f;
+        float z_pass_max = -1e9f;
+        float z_obs_max = -1e9f;
+        for (float oy_c : kCliffOffs) {
+          for (float ox_c : kCliffOffs) {
+            const TerrainLabel clab = prior_terrain->labelAt(wx + ox_c, wy + oy_c);
+            const float zc = prior_terrain->groundZAt(wx + ox_c, wy + oy_c, std::numeric_limits<float>::quiet_NaN());
+            if (!std::isfinite(zc)) continue;
+            if (clab != TERRAIN_OBSTACLE && clab != TERRAIN_UNKNOWN) {
+              z_pass_min = std::min(z_pass_min, zc);
+              z_pass_max = std::max(z_pass_max, zc);
+            }
+          }
+        }
+        static constexpr float kWallCrestOffs[5] = {-0.10f, -0.05f, 0.0f, 0.05f, 0.10f};
+        for (float oy_c : kWallCrestOffs) {
+          for (float ox_c : kWallCrestOffs) {
+            if (prior_terrain->labelAt(wx + ox_c, wy + oy_c) != TERRAIN_OBSTACLE) continue;
+            const float zc = prior_terrain->groundZAt(wx + ox_c, wy + oy_c, std::numeric_limits<float>::quiet_NaN());
+            if (std::isfinite(zc)) z_obs_max = std::max(z_obs_max, zc);
+          }
+        }
+        const bool has_elev_cliff = (z_pass_max >= z_pass_min) && ((z_pass_max - z_pass_min) >= 0.14f);
+        const bool is_raised_physical_wall = (z_pass_max >= z_pass_min) && (z_obs_max >= z_pass_max + 0.08f);
+        // Bare elevation cliff / drop-off (no physical wall rising above upper floor): NEVER erasable!
+        if (has_elev_cliff && !is_raised_physical_wall) continue;
+
+        // Case (b): Side wall bounding a narrow tunnel/slope corridor (0.50~1.25m passable span to opposite wall)
+        bool bounds_narrow_corridor = false;
+        for (const auto& dir : kDirs) {
+          int entry_step = -1;
+          for (int s = 1; s <= max_wall_depth_cells; ++s) {
+            const int nc = c + dir[0] * s;
+            const int nr = r + dir[1] * s;
+            if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) break;
+            if (!static_base_occ_[static_cast<size_t>(nr) * width_ + nc]) {
+              entry_step = s;
+              break;
+            }
+          }
+          if (entry_step < 0) continue;
+          int span = 0;
+          bool hit_opposite_wall = false;
+          bool span_has_tunnel_or_slope = false;
+          for (int s = entry_step; s <= entry_step + max_corridor_cells; ++s) {
+            const int nc = c + dir[0] * s;
+            const int nr = r + dir[1] * s;
+            if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) break;
+            if (static_base_occ_[static_cast<size_t>(nr) * width_ + nc]) {
+              hit_opposite_wall = (span >= min_corridor_cells && span <= max_corridor_cells);
+              break;
+            }
+            const float sx = origin_x_ + (nc + 0.5f) * res_;
+            const float sy = origin_y_ + (nr + 0.5f) * res_;
+            const TerrainLabel slab = prior_terrain->labelAt(sx, sy);
+            if (slab == TERRAIN_TUNNEL || slab == TERRAIN_SLOPE) {
+              span_has_tunnel_or_slope = true;
+            }
+            ++span;
+          }
+          if (hit_opposite_wall && span_has_tunnel_or_slope) {
+            bounds_narrow_corridor = true;
+            break;
+          }
+        }
+        if (bounds_narrow_corridor) {
+          tunnel_override_allowed_[idx] = 1;
+          continue;
+        }
+
+        // Case (a): Tunnel-jamb wall near actual TERRAIN_TUNNEL:
+        // - Flat tunnel jambs (no elevation cliff): within 0.55m of TERRAIN_TUNNEL
+        // - Raised physical tunnel jambs (wall crest >= upper floor + 0.08m): within 0.35m of TERRAIN_TUNNEL
+        //   (handles 20-35cm localization drift at elevated-tunnel entrance corners like RMUC tunnel_4!)
+        // Bare elevation cliffs were already rejected above.
+        const float eff_jamb_r = has_elev_cliff ? 0.35f : kJambOverrideRadius;
+        const float eff_jamb_r2 = eff_jamb_r * eff_jamb_r;
+        const int eff_jamb_rad = std::max(1, static_cast<int>(std::ceil(eff_jamb_r / res_)));
         bool near_tunnel_body = false;
-        for (int dr = -jamb_rad; dr <= jamb_rad && !near_tunnel_body; ++dr) {
+        for (int dr = -eff_jamb_rad; dr <= eff_jamb_rad && !near_tunnel_body; ++dr) {
           const float ty = wy + dr * res_;
-          for (int dc = -jamb_rad; dc <= jamb_rad; ++dc) {
-            if ((dr * dr + dc * dc) * res_ * res_ > jamb_r2) continue;
+          for (int dc = -eff_jamb_rad; dc <= eff_jamb_rad; ++dc) {
+            if ((dr * dr + dc * dc) * res_ * res_ > eff_jamb_r2) continue;
             if (prior_terrain->labelAt(wx + dc * res_, ty) == TERRAIN_TUNNEL) {
               near_tunnel_body = true;
               break;
@@ -268,21 +362,6 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
           }
         }
         if (!near_tunnel_body) continue;
-
-        // 2. Reject vertical cliffs / step edges (e.g. RMUC 20cm/40cm platform drop-offs flanking tunnels)
-        float z_min = 1e9f;
-        float z_max = -1e9f;
-        const float kCliffOffs[5] = {-0.15f, -0.075f, 0.0f, 0.075f, 0.15f};
-        for (float oy_c : kCliffOffs) {
-          for (float ox_c : kCliffOffs) {
-            const float zc = prior_terrain->groundZAt(wx + ox_c, wy + oy_c, std::numeric_limits<float>::quiet_NaN());
-            if (std::isfinite(zc)) {
-              z_min = std::min(z_min, zc);
-              z_max = std::max(z_max, zc);
-            }
-          }
-        }
-        if (z_max - z_min >= 0.14f) continue;
 
         tunnel_override_allowed_[idx] = 1;
       }
@@ -404,7 +483,8 @@ void LocalCostmap::update(double now_s,
                           bool use_prior,
                           bool ducked,
                           bool ingest_new_cloud,
-                          const Eigen::Isometry3d* T_odom_gimbal_cloud) {
+                          const Eigen::Isometry3d* T_odom_gimbal_cloud,
+                          const Eigen::Vector3f& sensor_origin_in_gimbal) {
   if (width_ <= 0 || height_ <= 0) return;
 
   last_use_prior_ = (use_prior && prior_terrain && !prior_terrain->empty());
@@ -416,6 +496,12 @@ void LocalCostmap::update(double now_s,
   const Eigen::Vector3f sensor_map = T_map_gimbal.translation().cast<float>();
   const Eigen::Matrix3f R_odom_g = T_og_use.linear().cast<float>();
   const Eigen::Matrix3f R_map_g = T_map_gimbal.linear().cast<float>();
+  const Eigen::Vector3f safe_origin_g = sensor_origin_in_gimbal.allFinite()
+                                            ? sensor_origin_in_gimbal
+                                            : Eigen::Vector3f::Zero();
+  // Exact 3D LiDAR optical center in odom & map frames (avoids 13.7cm Z / 16.4cm XY ray error from gimbal_nav!)
+  const Eigen::Vector3f ray_origin_odom = R_odom_g * safe_origin_g + sensor_odom;
+  const Eigen::Vector3f ray_origin_map = R_map_g * safe_origin_g + sensor_map;
 
   const Eigen::Isometry3d T_map_robot = T_map_odom * T_odom_gimbal;
   const Eigen::Vector2f robot_map_xy = T_map_robot.translation().head<2>().cast<float>();
@@ -503,25 +589,53 @@ void LocalCostmap::update(double now_s,
         ++high_open_hits;
       }
 
-      // 1c. 3D ray height-checked clearing (Fix #19: only clears cells if ray 3D height passes through obstacle band!)
+      // 1c. 3D ray height-checked clearing from TRUE LiDAR optical center (Fix #19 + 2.5D slope compensation:
+      // only clears cells if ray 3D height above local terrain floor passes through obstacle band!)
       const float dist_xy = std::sqrt(r2_xy);
-      if (dist_xy > 0.40f && dist_xy < cfg_.near_override_radius_m + 1.5f) {
-        const float step = res_ * 1.2f;
-        const float max_d = std::min(dist_xy - res_ * 1.5f, cfg_.near_override_radius_m);
-        const float inv_d = 1.0f / dist_xy;
-        const float ux = (po.x() - sensor_odom.x()) * inv_d;
-        const float uy = (po.y() - sensor_odom.y()) * inv_d;
-        const float uz = (po.z() - sensor_odom.z()) * inv_d;
-        for (float d = half_self + 0.05f; d < max_d; d += step) {
-          const float qx = sensor_odom.x() + ux * d;
-          const float qy = sensor_odom.y() + uy * d;
-          const float qz = sensor_odom.z() + uz * d;
-          const float qz_rel = qz - (sensor_odom.z() - cfg_.gimbal_height_m);
-          if (qz_rel < cfg_.obs_z_min_m || qz_rel > z_obs_max) continue;
+      const float rdx_m = pm.x() - ray_origin_map.x();
+      const float rdy_m = pm.y() - ray_origin_map.y();
+      const float ray_dist_xy = std::hypot(rdx_m, rdy_m);
+      if (ray_dist_xy > 0.30f && ray_dist_xy < cfg_.near_override_radius_m + 1.5f) {
+        const float step = res_ * 0.65f;
+        const float max_d_dyn = std::min(ray_dist_xy - res_ * 1.5f, cfg_.near_override_radius_m);
+        // Allow prior-wall ray clearing up to 0.75*res (3.75cm) before the real hit so 8-12cm drifted
+        // prior tunnel walls are cleanly erased (real wall cells remain protected by && !d_occ!).
+        const float max_d_clear = std::min(ray_dist_xy - res_ * 0.75f, cfg_.near_override_radius_m);
+        const float inv_d = 1.0f / ray_dist_xy;
+        const float ux = (po.x() - ray_origin_odom.x()) * inv_d;
+        const float uy = (po.y() - ray_origin_odom.y()) * inv_d;
+        const float uz = (po.z() - ray_origin_odom.z()) * inv_d;
+        const float mux = rdx_m * inv_d;
+        const float muy = rdy_m * inv_d;
+        const float muz = (pm.z() - ray_origin_map.z()) * inv_d;
+        float last_passable_z_cad = z_cad_robot;
+        for (float d = 0.10f; d < max_d_clear; d += step) {
+          const float qx = ray_origin_odom.x() + ux * d;
+          const float qy = ray_origin_odom.y() + uy * d;
+          float qz_rel = (ray_origin_odom.z() + uz * d) - (sensor_odom.z() - cfg_.gimbal_height_m);
+          TerrainLabel qlab = TERRAIN_UNKNOWN;
+          if (last_use_prior_) {
+            const float qmx = ray_origin_map.x() + mux * d;
+            const float qmy = ray_origin_map.y() + muy * d;
+            const float qmz = ray_origin_map.z() + muz * d;
+            qlab = prior_terrain->labelAt(qmx, qmy);
+            if (qlab == TERRAIN_FLAT || qlab == TERRAIN_SLOPE || qlab == TERRAIN_TUNNEL ||
+                qlab == TERRAIN_STEP_L1 || qlab == TERRAIN_STEP_L2 ||
+                qlab == TERRAIN_UNDULATION || qlab == TERRAIN_FLY_SLOPE) {
+              last_passable_z_cad = prior_terrain->groundZAt(qmx, qmy, last_passable_z_cad);
+            }
+            const float q_zg = local_floor_z + (last_passable_z_cad - z_cad_robot);
+            qz_rel = qmz - q_zg;
+          }
+          const float ray_z_min = (last_use_prior_ && qlab == TERRAIN_OBSTACLE)
+                                      ? std::max(0.02f, cfg_.obs_z_min_m - 0.04f)
+                                      : cfg_.obs_z_min_m;
+          if (qz_rel < ray_z_min || qz_rel > z_obs_max) continue;
           int oc = 0, orow = 0;
           if (odomToCell(qx, qy, oc, orow)) {
             const size_t oidx = static_cast<size_t>(orow) * odom_w_ + oc;
-            if (odom_dyn_[oidx].last_hit_s > now_s - cfg_.obstacle_ttl_s &&
+            if (d < max_d_dyn &&
+                odom_dyn_[oidx].last_hit_s > now_s - cfg_.obstacle_ttl_s &&
                 qz_rel <= odom_dyn_[oidx].z_top + 0.03f) {
               odom_dyn_[oidx].last_hit_s = -1e9;
               odom_dyn_[oidx].z_top = 0.0f;
@@ -728,6 +842,33 @@ float LocalCostmap::signedDistance(float x, float y) const {
   return (1.f - ty) * ((1.f - tx) * d00 + tx * d10) + ty * ((1.f - tx) * d01 + tx * d11);
 }
 
+float LocalCostmap::staticSignedDistance(float x, float y) const {
+  if (width_ <= 1 || height_ <= 1 || !std::isfinite(x) || !std::isfinite(y) ||
+      static_signed_esdf_.size() != static_cast<size_t>(width_) * height_) {
+    return 10.0f;
+  }
+  const float fx = std::clamp((x - origin_x_) / res_ - 0.5f, 0.0f, static_cast<float>(width_ - 1) - 1e-4f);
+  const float fy = std::clamp((y - origin_y_) / res_ - 0.5f, 0.0f, static_cast<float>(height_ - 1) - 1e-4f);
+  const int x0 = static_cast<int>(fx);
+  const int y0 = static_cast<int>(fy);
+  const int x1 = std::min(x0 + 1, width_ - 1);
+  const int y1 = std::min(y0 + 1, height_ - 1);
+  const float tx = fx - x0;
+  const float ty = fy - y0;
+
+  const float d00 = static_signed_esdf_[static_cast<size_t>(y0) * width_ + x0];
+  const float d10 = static_signed_esdf_[static_cast<size_t>(y0) * width_ + x1];
+  const float d01 = static_signed_esdf_[static_cast<size_t>(y1) * width_ + x0];
+  const float d11 = static_signed_esdf_[static_cast<size_t>(y1) * width_ + x1];
+  return (1.f - ty) * ((1.f - tx) * d00 + tx * d10) + ty * ((1.f - tx) * d01 + tx * d11);
+}
+
+float LocalCostmap::planningSignedDistance(float x, float y, bool ignore_dynamic) const {
+  const float sd_static = staticSignedDistance(x, y);
+  if (ignore_dynamic) return sd_static;
+  return std::min(sd_static, signedDistance(x, y));
+}
+
 Eigen::Vector2f LocalCostmap::signedGradient(float x, float y) const {
   const float eps = res_;
   const float gx = (signedDistance(x + eps, y) - signedDistance(x - eps, y)) / (2.0f * eps);
@@ -788,6 +929,11 @@ bool LocalCostmap::isCellOccupied(int col, int row, bool ignore_dynamic) const {
   return ignore_dynamic ? (static_occ_[idx] != 0) : (fused_occ_[idx] != 0);
 }
 
+bool LocalCostmap::isCellStaticBaseOccupied(int col, int row) const {
+  if (col < 0 || col >= width_ || row < 0 || row >= height_) return false;
+  return static_base_occ_[static_cast<size_t>(row) * width_ + col] != 0;
+}
+
 bool LocalCostmap::isCellDynamicOccupied(int col, int row) const {
   if (col < 0 || col >= width_ || row < 0 || row >= height_) return false;
   return dyn_occ_[static_cast<size_t>(row) * width_ + col] != 0;
@@ -796,6 +942,11 @@ bool LocalCostmap::isCellDynamicOccupied(int col, int row) const {
 bool LocalCostmap::isCellTunnel(int col, int row) const {
   if (col < 0 || col >= width_ || row < 0 || row >= height_) return false;
   return tunnel_mask_[static_cast<size_t>(row) * width_ + col] != 0;
+}
+
+bool LocalCostmap::isCellTunnelBody(int col, int row) const {
+  if (col < 0 || col >= width_ || row < 0 || row >= height_) return false;
+  return tunnel_body_mask_[static_cast<size_t>(row) * width_ + col] != 0;
 }
 
 bool LocalCostmap::isCellSoftNoGo(int col, int row) const {
@@ -829,10 +980,16 @@ float LocalCostmap::cellTraversalCost(int col, int row, bool ignore_dynamic) con
   if (soft_nogo_[idx]) cost += cfg_.no_go_soft_cost;
   cost += tactical_mask_.cellSoftCost(col, row);
 
-  const float d = ignore_dynamic ? static_signed_esdf_[idx] : signed_esdf_[idx];
+  // Global planning ALWAYS respects immutable static_base_occ_ & static_signed_esdf_:
+  // near-field LiDAR ray-clearing (for local MPPI drift tolerance) must NEVER punch a hole in prior walls/forbidden zones!
+  // Inside actual TERRAIN_TUNNEL cells, skip dynamic obstacle avoidance so narrow tunnels never reroute/stall on jitter.
+  const bool in_tunnel_body = (tunnel_body_mask_[idx] != 0);
+  const float d = (ignore_dynamic || in_tunnel_body)
+                      ? static_signed_esdf_[idx]
+                      : std::min(static_signed_esdf_[idx], signed_esdf_[idx]);
   const float half_w = 0.5f * cfg_.chassis_width_m;
   const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.chassis_width_m;  // 0.420m spinning circle in FREE_CRUISE
-  if (!ignore_dynamic && dyn_occ_[idx]) {
+  if (!ignore_dynamic && !in_tunnel_body && dyn_occ_[idx]) {
     // In no-prior emergency mode, LiDAR front-surface cells ARE solid walls (1-2 cells thin):
     // give wall-grade soft penalty (>= 650) so A* always routes around long walls instead of punching through!
     const float dyn_pen = last_use_prior_
@@ -840,9 +997,10 @@ float LocalCostmap::cellTraversalCost(int col, int row, bool ignore_dynamic) con
                               : std::max(cfg_.dynamic_block_cost, 650.0f);
     cost += dyn_pen + std::max(0.0f, -d) * 300.0f;
   }
-  if (static_occ_[idx]) {
-    // High soft cost (not infinity!) so A* never punches through thin walls/rims, yet NEVER aborts if start is inside!
-    cost += 5000.0f + std::max(0.0f, -d) * 4000.0f;
+  if (static_base_occ_[idx]) {
+    // High soft cost (not infinity!) so A* never punches through static walls/cliffs/forbidden zones,
+    // yet NEVER aborts if start itself is inside!
+    cost += 5000.0f + std::max(0.0f, -static_signed_esdf_[idx]) * 4000.0f;
   } else if (d < half_w + 0.04f) {
     // Tighter than aligned chassis half-width (e.g. near wall or narrow slot): heavy penalty unless needed
     cost += (tunnel_mask_[idx] ? 35.0f : 120.0f) * (half_w + 0.04f - d) / std::max(0.05f, half_w);

@@ -84,6 +84,7 @@ private:
   Eigen::Vector2f goal_xy_{0.f, 0.f};
   bool emergency_locked_ = false;
   std::vector<Eigen::Vector3f> latest_cloud_;
+  Eigen::Vector3f latest_cloud_sensor_origin_gimbal_{0.f, 0.f, 0.f};
   Eigen::Isometry3d latest_cloud_T_odom_gimbal_ = Eigen::Isometry3d::Identity();
   bool latest_cloud_has_pose_ = false;
   uint64_t cloud_seq_ = 0;

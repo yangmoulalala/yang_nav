@@ -236,7 +236,8 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   // Only ingests cloud when has_new_cloud==true using its exact capture-time pose (zero turret-sweep ghosting!)
   costmap_.update(in.now_s, in.T_map_odom, in.T_odom_gimbal, yaw_base,
                   in.cloud_in_gimbal, &terrain_, cfg_.use_prior_terrain_map, duck,
-                  in.has_new_cloud, in.has_cloud_pose ? &in.T_odom_gimbal_cloud : nullptr);
+                  in.has_new_cloud, in.has_cloud_pose ? &in.T_odom_gimbal_cloud : nullptr,
+                  in.sensor_origin_in_gimbal);
 
   // 3. Continuous state-stream servoing: ALWAYS track latest finite goal_xy (including (0,0)!)
   if (!in.has_goal || !in.goal_xy.allFinite()) {

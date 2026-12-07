@@ -281,6 +281,7 @@ void NavNode::onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
 
   std::lock_guard<std::mutex> lk(mtx_);
   latest_cloud_ = std::move(pts);
+  latest_cloud_sensor_origin_gimbal_ = t.allFinite() ? t : Eigen::Vector3f::Zero();
   latest_cloud_T_odom_gimbal_ = has_cloud_tf ? T_og_cloud : T_odom_gimbal_;
   latest_cloud_has_pose_ = true;
   ++cloud_seq_;
@@ -361,6 +362,7 @@ void NavNode::onTimer50Hz() {
     in.emergency_locked = emergency_locked_;
     if (cloud_seq_ != last_ingested_cloud_seq_) {
       in.cloud_in_gimbal = latest_cloud_;
+      in.sensor_origin_in_gimbal = latest_cloud_sensor_origin_gimbal_;
       in.T_odom_gimbal_cloud = latest_cloud_T_odom_gimbal_;
       in.has_cloud_pose = latest_cloud_has_pose_;
       in.has_new_cloud = true;
