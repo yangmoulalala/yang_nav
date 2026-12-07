@@ -176,14 +176,22 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
   const bool active = (use_prior && prior_terrain && !prior_terrain->empty());
   const int tw = active ? prior_terrain->width() : 0;
   const int th = active ? prior_terrain->height() : 0;
+  const float tox = active ? prior_terrain->originX() : 0.0f;
+  const float toy = active ? prior_terrain->originY() : 0.0f;
+  const float tres = active ? prior_terrain->resolution() : 0.0f;
   if (static_cache_valid_ && cached_use_prior_ == active &&
-      cached_terrain_ptr_ == prior_terrain && cached_terrain_w_ == tw && cached_terrain_h_ == th) {
+      cached_terrain_ptr_ == prior_terrain && cached_terrain_w_ == tw && cached_terrain_h_ == th &&
+      std::abs(cached_terrain_ox_ - tox) < 1e-4f && std::abs(cached_terrain_oy_ - toy) < 1e-4f &&
+      std::abs(cached_terrain_res_ - tres) < 1e-5f) {
     return;
   }
   cached_use_prior_ = active;
   cached_terrain_ptr_ = prior_terrain;
   cached_terrain_w_ = tw;
   cached_terrain_h_ = th;
+  cached_terrain_ox_ = tox;
+  cached_terrain_oy_ = toy;
+  cached_terrain_res_ = tres;
   static_cache_valid_ = true;
 
   // Align costmap grid origin & span with prior_terrain so centered/offset-origin maps (e.g. RMUC [-14,14]x[-8,8])
@@ -221,7 +229,7 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
           }
         }
         if (lab == TERRAIN_OBSTACLE) s_occ = 1;
-        else if (lab == TERRAIN_STEP_L1 || lab == TERRAIN_STEP_L2 || lab == TERRAIN_STEP_HIGH) nogo = 1;
+        else if (lab == TERRAIN_STEP_HIGH) nogo = 1;
         else if (lab == TERRAIN_UNKNOWN) unk = 1;
       } else if (outside_arena) {
         unk = 1;
@@ -365,6 +373,21 @@ void LocalCostmap::update(double now_s,
 
   const Eigen::Isometry3d T_map_robot = T_map_odom * T_odom_gimbal;
   const Eigen::Vector2f robot_map_xy = T_map_robot.translation().head<2>().cast<float>();
+
+  // In no-prior / pure-mapping mode, slide the map grid across all 4 quadrants if robot nears/leaves current bounds!
+  if (!last_use_prior_ && robot_map_xy.allFinite()) {
+    constexpr float kSlideMargin = 0.5f;
+    if (robot_map_xy.x() < arena_xmin_ + kSlideMargin || robot_map_xy.x() > arena_xmax_ - kSlideMargin ||
+        robot_map_xy.y() < arena_ymin_ + kSlideMargin || robot_map_xy.y() > arena_ymax_ - kSlideMargin) {
+      const float half_x = std::max(6.0f, 0.5f * cfg_.arena_length_m);
+      const float half_y = std::max(6.0f, 0.5f * cfg_.arena_width_m);
+      const float cx = std::round(robot_map_xy.x() * 0.5f) * 2.0f;
+      const float cy = std::round(robot_map_xy.y() * 0.5f) * 2.0f;
+      resizeMapGrid(cx - half_x, cx + half_x, cy - half_y, cy + half_y);
+      static_cache_valid_ = false;
+      rebuildStaticCacheIfNeeded(prior_terrain, use_prior);
+    }
+  }
 
   const float z_obs_max = ducked ? cfg_.duck_obs_z_max_m : cfg_.normal_obs_z_max_m;
   const float half_self = 0.5f * cfg_.chassis_width_m + cfg_.self_filter_margin_m;
@@ -769,8 +792,8 @@ float LocalCostmap::cellTraversalCost(int col, int row, bool ignore_dynamic) con
     cost += dyn_pen + std::max(0.0f, -d) * 300.0f;
   }
   if (static_occ_[idx]) {
-    // High soft cost (not infinity!) so A* avoids walls normally, yet NEVER aborts if start is inside!
-    cost += 500.0f + std::max(0.0f, -d) * 400.0f;
+    // High soft cost (not infinity!) so A* never punches through thin walls/rims, yet NEVER aborts if start is inside!
+    cost += 5000.0f + std::max(0.0f, -d) * 4000.0f;
   } else if (d < half_w + 0.04f) {
     // Tighter than aligned chassis half-width (e.g. near wall or narrow slot): heavy penalty unless needed
     cost += (tunnel_mask_[idx] ? 35.0f : 120.0f) * (half_w + 0.04f - d) / std::max(0.05f, half_w);

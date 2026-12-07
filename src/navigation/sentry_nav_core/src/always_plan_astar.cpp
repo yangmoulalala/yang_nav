@@ -192,7 +192,9 @@ Eigen::Vector2f AlwaysPlanAStar::projectGoalToFree(const Eigen::Vector2f& start_
   projected = false;
   if (!goal_xy.allFinite()) {
     projected = true;
-    return start_xy.allFinite() ? start_xy : Eigen::Vector2f(1.25f, 6.75f);
+    const float cx = costmap.originX() + 0.5f * costmap.width() * costmap.resolution();
+    const float cy = costmap.originY() + 0.5f * costmap.height() * costmap.resolution();
+    return start_xy.allFinite() ? start_xy : Eigen::Vector2f(cx, cy);
   }
   int gc = 0, gr = 0;
   if (!costmap.worldToCell(goal_xy.x(), goal_xy.y(), gc, gr)) {
@@ -675,7 +677,9 @@ PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
 
   // 2. Never project occupied goals away: always plan directly into the raw goal_xy!
   if (!goal_xy.allFinite()) {
-    res.effective_goal = start_xy.allFinite() ? start_xy : Eigen::Vector2f(1.25f, 6.75f);
+    const float cx = costmap.originX() + 0.5f * costmap.width() * costmap.resolution();
+    const float cy = costmap.originY() + 0.5f * costmap.height() * costmap.resolution();
+    res.effective_goal = start_xy.allFinite() ? start_xy : Eigen::Vector2f(cx, cy);
   } else {
     res.effective_goal = goal_xy;
   }

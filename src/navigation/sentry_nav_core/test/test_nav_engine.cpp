@@ -499,4 +499,48 @@ TEST(NavEngineTest, CenteredOriginTerrainCoversAllFourQuadrants) {
   ASSERT_TRUE(eng.costmap().worldToCell(4.0f, 2.0f, c2, r2));
   EXPECT_TRUE(eng.costmap().isCellOccupied(c1, r1, false)) << "Negative-quadrant static obstacle must be loaded!";
   EXPECT_TRUE(eng.costmap().isCellOccupied(c2, r2, false)) << "Positive-quadrant static obstacle must be loaded!";
+
+  // In-place terrain origin shift with identical dimensions must invalidate static cache!
+  eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(1.5f, 1.5f, 2.5f, 2.5f, TERRAIN_OBSTACLE);
+  in.now_s = 1.05;
+  in.T_odom_gimbal = pose2d(4.0, 4.0, 0.0);
+  eng.step(in);
+  int cs = 0, rs = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(2.0f, 2.0f, cs, rs));
+  EXPECT_TRUE(eng.costmap().isCellOccupied(cs, rs, false)) << "Shifted-origin terrain must rebuild static cache!";
+}
+
+// No-prior / pure-mapping mode must also slide LocalCostmap into negative quadrants!
+TEST(NavEngineTest, NoPriorModeSlidesIntoNegativeQuadrants) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.use_prior_terrain_map = false;
+  cfg.arena_length_m = 8.0f;
+  cfg.arena_width_m = 12.0f;
+  cfg.costmap.arena_length_m = 8.0f;
+  cfg.costmap.arena_width_m = 12.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+
+  // Robot at (-8.0, -4.0), live dynamic obstacle 2m ahead at (-6.0, -4.0)
+  std::vector<Eigen::Vector3f> cloud;
+  for (int i = 0; i < 8; ++i) {
+    cloud.emplace_back(2.0f, -0.05f + 0.015f * i, 0.12f);
+  }
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(-8.0, -4.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(-4.0f, -4.0f);
+  in.cloud_in_gimbal = cloud;
+  in.has_new_cloud = true;
+  const NavStepOutput out = eng.step(in);
+  EXPECT_EQ(out.nav_state, "NAVIGATING");
+
+  int rc = 0, rr = 0, oc = 0, orow = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(-8.0f, -4.0f, rc, rr));
+  ASSERT_TRUE(eng.costmap().worldToCell(-6.0f, -4.0f, oc, orow));
+  EXPECT_TRUE(eng.costmap().isCellDynamicOccupied(oc, orow))
+      << "No-prior LocalCostmap must track dynamic obstacles in negative quadrants!";
 }

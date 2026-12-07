@@ -22,8 +22,8 @@ enum YawMode : uint8_t {
 
 struct NavEngineConfig {
   bool use_prior_terrain_map = true;
-  float arena_length_m = 12.0f;
-  float arena_width_m = 8.0f;
+  float arena_length_m = 8.0f;
+  float arena_width_m = 12.0f;
   float tunnel_trigger_margin_m = 1.0f;
   float tunnel_exit_hysteresis_m = 0.35f;
   float slope_exit_hysteresis_m = 0.30f;

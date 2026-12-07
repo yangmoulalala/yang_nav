@@ -154,8 +154,13 @@ NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", o
   }
   if (!terrain_path.empty() && std::filesystem::exists(terrain_path)) {
     if (engine_.loadTerrainBin(terrain_path, &err)) {
-      RCLCPP_INFO(get_logger(), "Loaded 2.5D terrain.bin: %s (%dx%d)",
-                  terrain_path.c_str(), engine_.terrain().width(), engine_.terrain().height());
+      const auto& tg = engine_.terrain();
+      RCLCPP_INFO(get_logger(),
+                  "Loaded 2.5D terrain.bin: %s (%dx%d @ %.3fm, origin=[%.3f, %.3f], span=[%.2f, %.2f])",
+                  terrain_path.c_str(), tg.width(), tg.height(), tg.resolution(),
+                  tg.originX(), tg.originY(),
+                  tg.originX() + tg.width() * tg.resolution(),
+                  tg.originY() + tg.height() * tg.resolution());
     } else {
       RCLCPP_WARN(get_logger(), "Failed loading terrain.bin %s: %s", terrain_path.c_str(), err.c_str());
     }

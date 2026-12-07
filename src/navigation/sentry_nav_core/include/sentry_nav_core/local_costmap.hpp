@@ -11,8 +11,8 @@
 namespace sentry_nav_core {
 
 struct CostmapConfig {
-  float arena_length_m = 12.0f;
-  float arena_width_m = 8.0f;
+  float arena_length_m = 8.0f;
+  float arena_width_m = 12.0f;
   float grid_resolution_m = 0.05f;
   float grid_padding_m = 0.50f;
   float chassis_width_m = 0.594f;
@@ -146,10 +146,13 @@ private:
   std::vector<OdomDynCell> odom_dyn_;
   std::vector<double> odom_cleared_s_;
 
-  // Static cache (rebuilt ONLY when prior_terrain or use_prior changes -> 3-5x faster on RMUC!)
+  // Static cache (rebuilt ONLY when prior_terrain geometry/origin or use_prior changes -> 3-5x faster on RMUC!)
   const TerrainGrid* cached_terrain_ptr_ = nullptr;
   int cached_terrain_w_ = -1;
   int cached_terrain_h_ = -1;
+  float cached_terrain_ox_ = 0.0f;
+  float cached_terrain_oy_ = 0.0f;
+  float cached_terrain_res_ = 0.0f;
   bool cached_use_prior_ = false;
   bool static_cache_valid_ = false;
   std::vector<uint8_t> static_base_occ_;

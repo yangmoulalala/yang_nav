@@ -25,8 +25,8 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
     c.use_prior_terrain_map = sw["use_prior_terrain_map"].as<bool>(c.use_prior_terrain_map);
   }
   if (const auto ar = root["arena"]) {
-    c.arena_length_m = ar["length_m"].as<float>(12.0f);
-    c.arena_width_m = ar["width_m"].as<float>(8.0f);
+    c.arena_length_m = ar["length_m"].as<float>(8.0f);
+    c.arena_width_m = ar["width_m"].as<float>(12.0f);
     c.costmap.arena_length_m = c.arena_length_m;
     c.costmap.arena_width_m = c.arena_width_m;
     c.costmap.gimbal_height_m = ar["gimbal_height_m"].as<float>(0.05f);
