@@ -74,8 +74,8 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
     c.mppi.noise_std_vy = ct["noise_std_vy"].as<float>(0.45f);
     c.mppi.noise_std_wr = ct["noise_std_wr"].as<float>(0.80f);
     c.mppi.max_vel_xy_mps = ct["max_vel_xy_mps"].as<float>(2.2f);
-    c.mppi.tunnel_max_vel_mps = ct["tunnel_max_vel_mps"].as<float>(0.85f);
-    c.mppi.slope_max_vel_mps = ct["slope_max_vel_mps"].as<float>(1.4f);
+    c.mppi.tunnel_max_vel_mps = ct["tunnel_max_vel_mps"].as<float>(1.5f);
+    c.mppi.slope_max_vel_mps = ct["slope_max_vel_mps"].as<float>(1.8f);
     c.mppi.max_acc_xy_mps2 = ct["max_acc_xy_mps2"].as<float>(4.0f);
     c.mppi.max_wr_radps = ct["max_wr_radps"].as<float>(2.8f);
     c.mppi.max_acc_wr_radps2 = ct["max_acc_wr_radps2"].as<float>(8.0f);
@@ -108,6 +108,7 @@ bool NavEngine::loadTerrainBin(const std::string& bin_path, std::string* error) 
 PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float speed_mps, double now_s) {
   if (!cfg_.use_prior_terrain_map || terrain_.empty()) {
     // Pure no-prior mode: never blindly duck, treat 250mm tunnel lintel as solid wall and go around!
+    on_slope_context_ = false;
     return PassageMode::FREE_CRUISE;
   }
 
@@ -118,6 +119,8 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
   const float slope_lead = std::max(0.85f, speed_mps * 0.55f);
   bool entering_tunnel = terrain_.inTunnelTrigger(pos_xy.x(), pos_xy.y());
   bool entering_slope = terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), 0.25f);
+  bool tunnel_has_climb = false;
+  const float z_here = terrain_.groundZAt(pos_xy.x(), pos_xy.y(), 0.0f);
   if (entering_tunnel) {
     tunnel_anchor_xy_ = pos_xy;
     has_tunnel_anchor_ = true;
@@ -126,7 +129,7 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
     slope_anchor_xy_ = pos_xy;
     has_slope_anchor_ = true;
   }
-  if (last_plan_.path.size() >= 2 && (!entering_tunnel || !entering_slope)) {
+  if (last_plan_.path.size() >= 2 && (!entering_tunnel || !entering_slope || !tunnel_has_climb)) {
     size_t start_i = 0;
     float best_d2 = 1e9f;
     for (size_t i = 0; i < last_plan_.path.size(); ++i) {
@@ -148,9 +151,19 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
         slope_anchor_xy_ = pt;
         has_slope_anchor_ = true;
       }
-      if (entering_tunnel && entering_slope) break;
+      if (!tunnel_has_climb && acc <= tunnel_lead) {
+        const TerrainLabel pt_lab = terrain_.labelAt(pt.x(), pt.y());
+        if (pt_lab == TERRAIN_SLOPE ||
+            (pt_lab == TERRAIN_TUNNEL && std::abs(terrain_.groundZAt(pt.x(), pt.y(), z_here) - z_here) >= 0.05f)) {
+          tunnel_has_climb = true;
+        }
+      }
+      if (entering_tunnel && entering_slope && tunnel_has_climb) break;
     }
   }
+
+  on_slope_context_ = entering_slope || tunnel_has_climb ||
+                      terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), cfg_.slope_exit_hysteresis_m);
 
   if (passage_mode_ == PassageMode::TUNNEL_DUCK) {
     // Optimistic exit policy (confirmed on real robot where chassis parts partially occlude MID-360):
@@ -370,6 +383,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     mi.yaw_base_map = yaw_base;
     mi.spin_rate_radps = in.spin_rate_radps;
     mi.mode = passage_mode_;
+    mi.on_slope = on_slope_context_;
     mi.allow_goal_ram = last_plan_.goal_in_obstacle;
     mi.goal_ram_radius_m = goal_ram_radius;
     if (passage_mode_ != PassageMode::FREE_CRUISE && cfg_.use_prior_terrain_map && !terrain_.empty()) {

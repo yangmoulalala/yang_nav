@@ -126,8 +126,12 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
   const bool opt_yaw = (in.mode != PassageMode::FREE_CRUISE);
 
   float vmax = cfg_.max_vel_xy_mps;
-  if (in.mode == PassageMode::TUNNEL_DUCK) vmax = cfg_.tunnel_max_vel_mps;
-  else if (in.mode == PassageMode::SLOPE_ALIGN) vmax = cfg_.slope_max_vel_mps;
+  if (in.mode == PassageMode::TUNNEL_DUCK) {
+    vmax = in.on_slope ? std::max(cfg_.tunnel_max_vel_mps, cfg_.slope_max_vel_mps)
+                       : cfg_.tunnel_max_vel_mps;
+  } else if (in.mode == PassageMode::SLOPE_ALIGN) {
+    vmax = cfg_.slope_max_vel_mps;
+  }
 
   // Compute spin sweep angle for swept-square ESDF envelope:
   // - FREE_CRUISE (uncontrolled spin): full pi/2 circumscribed circle.
@@ -174,8 +178,21 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     Eigen::Vector2f sp = in.pos_map;
     Eigen::Vector2f sv = in.vel_map;
     float syaw = in.yaw_base_map;
+    size_t seed_idx = closest_i;
+    const size_t path_last = path.size() - 1;
+    const float seed_la_dist = std::max(0.55f, vmax * 0.45f);
     for (int t = 0; t < H; ++t) {
-      const Eigen::Vector2f la = findLookahead(sp, closest_i, 0.55f);
+      float best_sd2 = (path[seed_idx] - sp).squaredNorm();
+      while (seed_idx < path_last) {
+        const float nd2 = (path[seed_idx + 1] - sp).squaredNorm();
+        if (nd2 <= best_sd2) {
+          best_sd2 = nd2;
+          ++seed_idx;
+        } else {
+          break;
+        }
+      }
+      const Eigen::Vector2f la = findLookahead(sp, seed_idx, seed_la_dist);
       Eigen::Vector2f to_la = la - sp;
       const float d_la = to_la.norm();
       const float d_goal = (goal_xy - sp).norm();
@@ -206,7 +223,7 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       float wr = 0.0f;
       if (opt_yaw && in.use_axis_prior) {
         const float err = symmetricYawError90(in.target_axis_rad, syaw);
-        wr = std::clamp(3.2f * err, -cfg_.max_wr_radps, cfg_.max_wr_radps);
+        wr = std::clamp(4.0f * err, -cfg_.max_wr_radps, cfg_.max_wr_radps);
       }
       seed_u[t] = Eigen::Vector3f(sv.x(), sv.y(), wr);
       sp += sv * dt;
@@ -262,7 +279,7 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       float wr = 0.0f;
       if (opt_yaw && in.use_axis_prior) {
         const float err = symmetricYawError90(in.target_axis_rad, syaw);
-        wr = std::clamp(3.2f * err, -cfg_.max_wr_radps, cfg_.max_wr_radps);
+        wr = std::clamp(4.0f * err, -cfg_.max_wr_radps, cfg_.max_wr_radps);
       }
       shot_seed_u[t] = Eigen::Vector3f(v.x(), v.y(), wr);
       prev_v = v;
@@ -294,6 +311,23 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
                                  ? std::min(cfg_.noise_std_wr, std::max(0.25f, 0.45f * eff_max_wr))
                                  : cfg_.noise_std_wr;
 
+  // Reference path target points & travel-aligned passage axis (snaps 90-deg symmetric prior axis to path tangent
+  // so PCA-axis flips never misalign longitudinal vs lateral decomposition!)
+  const size_t path_end = path.size() - 1;
+  const Eigen::Vector2f final_look = findLookahead(in.pos_map, closest_i, std::min(dist_to_goal, vmax * H * dt));
+  Eigen::Vector2f travel_dir = final_look - in.pos_map;
+  float travel_axis_rad = in.target_axis_rad;
+  if (travel_dir.norm() > 1e-3f) {
+    const float path_ang = std::atan2(travel_dir.y(), travel_dir.x());
+    travel_axis_rad = in.use_axis_prior
+                          ? (path_ang + symmetricYawError90(in.target_axis_rad, path_ang))
+                          : path_ang;
+  }
+  const float cos_axis = std::cos(travel_axis_rad);
+  const float sin_axis = std::sin(travel_axis_rad);
+  const bool aniso_tunnel_noise = (in.mode == PassageMode::TUNNEL_DUCK);
+  const float lat_noise_scale = aniso_tunnel_noise ? 0.55f : 1.0f;
+
   // Blend warm_u with deterministic seeds so replans & sharp corners respond immediately without lag
   for (int k = num_seeds; k < total_rollouts; ++k) {
     const int sample_i = k - num_seeds;
@@ -303,9 +337,16 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     float prev_w = init_w;
     for (int t = 0; t < H; ++t) {
       const Eigen::Vector3f base = around_seed ? seed_u[t] : (around_shot ? shot_seed_u[t] : warm_u_[t]);
-      Eigen::Vector2f v(
-          base.x() + cfg_.noise_std_vx * norm(rng_),
-          base.y() + cfg_.noise_std_vy * norm(rng_));
+      Eigen::Vector2f v;
+      if (aniso_tunnel_noise) {
+        const float n_long = cfg_.noise_std_vx * norm(rng_);
+        const float n_lat = (cfg_.noise_std_vy * lat_noise_scale) * norm(rng_);
+        v.x() = base.x() + cos_axis * n_long - sin_axis * n_lat;
+        v.y() = base.y() + sin_axis * n_long + cos_axis * n_lat;
+      } else {
+        v.x() = base.x() + cfg_.noise_std_vx * norm(rng_);
+        v.y() = base.y() + cfg_.noise_std_vy * norm(rng_);
+      }
       // Fixed-world acceleration clamp
       Eigen::Vector2f dv = v - prev_v;
       const float max_dv = (t == 0) ? step0_max_dv : base_max_dv;
@@ -326,20 +367,15 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     }
   }
 
-  // Reference path target points for each rollout step
-  const size_t path_end = path.size() - 1;
-  const Eigen::Vector2f final_look = findLookahead(in.pos_map, closest_i, std::min(dist_to_goal, vmax * H * dt));
-
   std::vector<float> costs(total_rollouts, 0.0f);
 
   const auto& moving_obs = costmap.movingObstacles();
   const float r_pred_robot = (in.mode == PassageMode::FREE_CRUISE) ? 0.42f : 0.31f;
   // In TUNNEL_DUCK, relax prior path lateral pull so real physical ESDF tunnel walls self-center the robot
-  // cleanly even under 25-35cm tunnel construction error!
+  // cleanly even under 25-35cm tunnel construction error, and keep safe_margin inside the 0.80m tunnel's
+  // physical centerline clearance (~0.08-0.10m) so the centerline stays penalty-free!
   const float w_path_eff = (in.mode == PassageMode::TUNNEL_DUCK) ? (0.25f * cfg_.weight_path) : cfg_.weight_path;
-  const float safe_margin = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.095f : 0.14f;
-  const float cos_axis = std::cos(in.target_axis_rad);
-  const float sin_axis = std::sin(in.target_axis_rad);
+  const float safe_margin = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.055f : 0.14f;
 
   #pragma omp parallel for schedule(static) num_threads(4)
   for (int k = 0; k < total_rollouts; ++k) {
@@ -382,11 +418,16 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
         } else if (cl < safe_margin) {
           const float pen = (safe_margin - cl) / safe_margin;
           J += cfg_.weight_obstacle * (pen * pen) * dt;
-          // Smooth deceleration near close obstacles (anti-ramming)
-          const float spd = u.head<2>().norm();
-          const float allowed_v = vmax * std::clamp(cl / safe_margin, 0.25f, 1.0f);
-          if (spd > allowed_v) {
-            J += 12.0f * (spd - allowed_v) * (spd - allowed_v) * dt;
+          // Directional anti-ramming: only brake closing velocity INTO the obstacle along -grad(ESDF),
+          // NEVER brake longitudinal speed parallel to narrow tunnel/slope walls!
+          const Eigen::Vector2f grad = costmap.signedGradient(p.x(), p.y());
+          const float gn = grad.norm();
+          if (gn > 0.05f) {
+            const float v_into = std::max(0.0f, -u.head<2>().dot(grad / gn));
+            const float allowed_v_into = vmax * std::clamp(cl / safe_margin, 0.15f, 1.0f);
+            if (v_into > allowed_v_into) {
+              J += 12.0f * (v_into - allowed_v_into) * (v_into - allowed_v_into) * dt;
+            }
           }
         }
 

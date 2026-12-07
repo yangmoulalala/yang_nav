@@ -33,8 +33,8 @@ struct MppiConfig {
   float noise_std_vy = 0.45f;
   float noise_std_wr = 0.80f;
   float max_vel_xy_mps = 2.2f;
-  float tunnel_max_vel_mps = 0.85f;
-  float slope_max_vel_mps = 1.4f;
+  float tunnel_max_vel_mps = 1.5f;
+  float slope_max_vel_mps = 1.8f;
   float max_acc_xy_mps2 = 4.0f;
   float max_wr_radps = 2.8f;
   float max_acc_wr_radps2 = 8.0f;
@@ -55,6 +55,7 @@ struct MppiInput {
   float yaw_base_map = 0.f;
   float spin_rate_radps = 0.f;
   PassageMode mode = PassageMode::FREE_CRUISE;
+  bool on_slope = false;           // True when on/approaching a slope (including composite slope+tunnel terrain)
   float target_axis_rad = 0.f;
   bool use_axis_prior = false;
   bool allow_goal_ram = false;

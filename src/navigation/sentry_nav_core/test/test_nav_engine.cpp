@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <filesystem>
 #include <vector>
 
 #include "sentry_nav_core/nav_engine.hpp"
@@ -674,4 +675,136 @@ TEST(NavEngineTest, StepL1TunnelExitNotObstacleAndStaticObsCliffsNeverRayErased)
   }
   EXPECT_EQ(obs_crossings, 0) << "Global path must NEVER cut across static OBS cliffs!";
   EXPECT_GT(tunnel_crossings, 0) << "Global path must route cleanly through the open tunnel!";
+}
+
+// Regression test: composite slope + 0.80m narrow tunnel must punch through decisively at speed
+// (never bog down at the tunnel entrance due to side-wall braking or short seed lookahead!)
+TEST(NavEngineTest, CompositeSlopeTunnelMaintainsDecisiveSpeed) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  tg.setRect(0.0f, 0.0f, 12.0f, 8.0f, TERRAIN_FLAT, 0.18f, 1e6f, 0.0f);
+  // Ramp approaching tunnel (y in [2.3, 2.7]) + 0.80m narrow tunnel (x in [5.1, 5.9], y in [1.9, 2.3])
+  tg.setRect(4.5f, 2.3f, 6.5f, 2.7f, TERRAIN_SLOPE, 0.24f, 1e6f, static_cast<float>(M_PI));
+  tg.setRect(0.0f, 1.9f, 5.1f, 2.3f, TERRAIN_OBSTACLE, 0.18f, 1e6f, 0.0f);
+  tg.setRect(5.9f, 1.9f, 12.0f, 2.3f, TERRAIN_OBSTACLE, 0.57f, 1e6f, 0.0f);
+  tg.setRect(5.1f, 1.9f, 5.9f, 2.3f, TERRAIN_TUNNEL, 0.32f, 0.28f, static_cast<float>(M_PI));
+  tg.setRect(0.0f, 0.0f, 12.0f, 1.9f, TERRAIN_STEP_L1, 0.35f, 1e6f, 0.0f);
+  tg.rebuildTunnelTrigger(1.0f);
+
+  Eigen::Vector2f pos(5.5f, 4.4f);
+  Eigen::Vector2f vel(0.0f, 0.0f);
+  float yaw_base = static_cast<float>(M_PI);
+  const Eigen::Vector2f goal(5.5f, 0.8f);
+  const float dt = 0.02f;
+
+  bool ever_ducked = false;
+  bool ever_stuck = false;
+  float min_passage_spd = 1e9f;
+  float max_passage_spd = 0.0f;
+  int passage_ticks = 0;
+
+  for (int i = 0; i < 400; ++i) {
+    NavStepInput in;
+    in.now_s = 1.0 + i * dt;
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), yaw_base, 0.23);
+    in.vel_map = vel;
+    in.yaw_enc_rad = 0.0f;
+    in.has_goal = true;
+    in.goal_xy = goal;
+    in.has_new_cloud = false;
+    const NavStepOutput out = eng.step(in);
+    if (out.passage_mode == PassageMode::TUNNEL_DUCK) ever_ducked = true;
+    if (out.nav_state == "ESCAPE_STUCK") ever_stuck = true;
+
+    const float cg = std::cos(yaw_base), sg = std::sin(yaw_base);
+    const Eigen::Vector2f cmd_w(cg * out.vx_gimbal - sg * out.vy_gimbal,
+                                sg * out.vx_gimbal + cg * out.vy_gimbal);
+    const float alpha = dt / (0.06f + dt);
+    vel = (1.0f - alpha) * vel + alpha * cmd_w;
+    yaw_base = std::atan2(std::sin(yaw_base + out.wr_radps * dt), std::cos(yaw_base + out.wr_radps * dt));
+    pos += vel * dt;
+
+    if (pos.y() <= 2.75f && pos.y() >= 1.85f) {
+      const float spd = vel.norm();
+      min_passage_spd = std::min(min_passage_spd, spd);
+      max_passage_spd = std::max(max_passage_spd, spd);
+      ++passage_ticks;
+    }
+    if ((pos - goal).norm() < 0.20f) break;
+  }
+
+  EXPECT_TRUE(ever_ducked);
+  EXPECT_FALSE(ever_stuck) << "Composite slope+tunnel should never stall into ESCAPE_STUCK!";
+  EXPECT_LT((pos - goal).norm(), 0.25f) << "Robot must cleanly traverse composite slope+tunnel to goal!";
+  EXPECT_GT(passage_ticks, 5);
+  EXPECT_GT(min_passage_spd, 1.10f) << "Robot must maintain decisive speed (>=1.1 m/s) across slope+tunnel!";
+  EXPECT_GT(max_passage_spd, 1.45f) << "Composite slope+tunnel should reach decisive climbing speed (>1.45 m/s)!";
+}
+
+// Real RMUC2027 regression: reproduces logs/20261207_212201 (8.84, 4.40) -> (11.91, 1.57) across (9.3, 2.7->1.9)
+TEST(NavEngineTest, RmucCompositeSlopeTunnelPassesDecisivelyWithoutStalling) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << terrain_bin;
+  }
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 28.1f;
+  cfg.arena_width_m = 16.1f;
+  cfg.costmap.arena_length_m = 28.1f;
+  cfg.costmap.arena_width_m = 16.1f;
+  eng.configure(cfg);
+  std::string err;
+  ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+  Eigen::Vector2f pos(8.84f, 4.40f);
+  Eigen::Vector2f vel(0.0f, 0.0f);
+  float yaw_base = static_cast<float>(M_PI);
+  const Eigen::Vector2f goal(11.91f, 1.57f);
+  const float dt = 0.02f;
+
+  bool ever_stuck = false;
+  float sum_passage_spd = 0.0f;
+  int passage_ticks = 0;
+
+  for (int i = 0; i < 450; ++i) {
+    NavStepInput in;
+    in.now_s = 1.0 + i * dt;
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), yaw_base, 0.23);
+    in.vel_map = vel;
+    in.yaw_enc_rad = 0.0f;
+    in.has_goal = true;
+    in.goal_xy = goal;
+    in.has_new_cloud = false;
+    const NavStepOutput out = eng.step(in);
+    if (out.nav_state == "ESCAPE_STUCK") ever_stuck = true;
+
+    const float cg = std::cos(yaw_base), sg = std::sin(yaw_base);
+    const Eigen::Vector2f cmd_w(cg * out.vx_gimbal - sg * out.vy_gimbal,
+                                sg * out.vx_gimbal + cg * out.vy_gimbal);
+    const float alpha = dt / (0.06f + dt);
+    vel = (1.0f - alpha) * vel + alpha * cmd_w;
+    yaw_base = std::atan2(std::sin(yaw_base + out.wr_radps * dt), std::cos(yaw_base + out.wr_radps * dt));
+    pos += vel * dt;
+
+    if (pos.y() <= 2.75f && pos.y() >= 1.85f) {
+      sum_passage_spd += vel.norm();
+      ++passage_ticks;
+    }
+    if ((pos - goal).norm() < 0.20f) break;
+  }
+
+  EXPECT_FALSE(ever_stuck) << "RMUC composite slope+tunnel must never stall into ESCAPE_STUCK!";
+  EXPECT_LT((pos - goal).norm(), 0.25f) << "Robot must cleanly cross RMUC slope+tunnel to (11.91, 1.57)!";
+  ASSERT_GT(passage_ticks, 5);
+  EXPECT_GT(sum_passage_spd / static_cast<float>(passage_ticks), 1.05f)
+      << "Average speed across RMUC slope+tunnel must stay decisive (>1.05 m/s)!";
 }

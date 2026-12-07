@@ -115,6 +115,7 @@ private:
 
   // Single top-level explicit hysteretic state
   PassageMode passage_mode_ = PassageMode::FREE_CRUISE;
+  bool on_slope_context_ = false;   // True when current/upcoming passage involves a slope (incl. slope+tunnel)
   bool holding_goal_ = false;
   bool has_last_raw_goal_ = false;
   Eigen::Vector2f last_raw_goal_xy_{0.f, 0.f};
