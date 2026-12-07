@@ -14,8 +14,8 @@ struct MatcherConfig {
   float voxel_size_m = 0.08f;
   float match_z_min_m = 0.08f;
   float match_z_max_m = 1.00f;
-  float arena_length_m = 12.0f;
-  float arena_width_m = 8.0f;
+  float arena_length_m = 8.0f;
+  float arena_width_m = 12.0f;
   float roi_margin_m = 0.50f;
   float search_radius_m = 2.5f;
   float yaw_search_step_deg = 10.0f;
@@ -68,6 +68,7 @@ public:
   bool loadPriorFile(const std::string& pcd_path, std::string* error = nullptr);
   bool hasPrior() const;
   size_t priorPointCount() const;
+  bool priorBoundsXY(float& xmin, float& xmax, float& ymin, float& ymax) const;
   std::vector<Eigen::Vector2f> priorPreview2D(size_t max_points = 3000) const;
 
   /// Filter source cloud (in leveled sensor/body frame with sensor height z_sensor) to field low band ONLY for matching.

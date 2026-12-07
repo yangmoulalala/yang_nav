@@ -17,9 +17,15 @@ struct AutoMapperConfig {
   float voxel_size_m = 0.05f;
   float z_min_m = 0.08f;
   float z_max_m = 1.00f;
-  float arena_length_m = 12.0f;
-  float arena_width_m = 8.0f;
+  float arena_length_m = 8.0f;
+  float arena_width_m = 12.0f;
   float roi_margin_m = 0.40f;
+  bool use_explicit_roi = false;
+  float roi_xmin_m = -32.0f;
+  float roi_xmax_m = 32.0f;
+  float roi_ymin_m = -32.0f;
+  float roi_ymax_m = 32.0f;
+  float max_sensor_range_m = 18.0f;
   double save_period_s = 10.0;
   size_t max_voxels = 120000;
   std::string output_pcd_path;

@@ -197,6 +197,51 @@ TEST(AutoMapperTest, RayClearingRemovesGhostAndAtomicPcdPersists) {
   std::filesystem::remove(tmp_pcd);
 }
 
+TEST(AutoMapperTest, NegativeQuadrantPointsAccumulateInAllModes) {
+  AutoMapper mapper;
+  AutoMapperConfig cfg;
+  cfg.use_explicit_roi = false;
+  mapper.configure(cfg);
+
+  PointList f;
+  for (int i = 0; i < 4; ++i) {
+    f.emplace_back(-9.5f, -4.2f, 0.40f);
+    f.emplace_back(-11.0f, 3.5f, 0.40f);
+  }
+  mapper.integrate(f, Eigen::Vector3f(-8.0f, -2.0f, 0.30f));
+  const PointList snap = mapper.snapshot(2);
+  EXPECT_GE(snap.size(), 2u);
+
+  // Also test explicit centered ROI derived from LowBandMatcher
+  LowBandMatcher matcher;
+  PointList prior = makeSyntheticArenaWalls();
+  for (auto& p : prior) { p.x() -= 6.0f; p.y() -= 4.0f; }
+  ASSERT_TRUE(matcher.loadPriorCloud(prior));
+  float xmin = 0, xmax = 0, ymin = 0, ymax = 0;
+  ASSERT_TRUE(matcher.priorBoundsXY(xmin, xmax, ymin, ymax));
+  EXPECT_LT(xmin, -5.5f);
+  EXPECT_LT(ymin, -3.5f);
+
+  AutoMapper mapper_roi;
+  AutoMapperConfig cfg2;
+  cfg2.use_explicit_roi = true;
+  cfg2.roi_xmin_m = xmin;
+  cfg2.roi_xmax_m = xmax;
+  cfg2.roi_ymin_m = ymin;
+  cfg2.roi_ymax_m = ymax;
+  mapper_roi.configure(cfg2);
+  PointList f2;
+  for (int i = 0; i < 4; ++i) {
+    f2.emplace_back(-5.0f, -3.0f, 0.40f);   // inside centered ROI
+    f2.emplace_back(-20.0f, -20.0f, 0.40f); // outside ROI
+  }
+  mapper_roi.integrate(f2, Eigen::Vector3f(-4.0f, -2.0f, 0.30f));
+  const PointList snap2 = mapper_roi.snapshot(2);
+  ASSERT_EQ(snap2.size(), 1u);
+  EXPECT_NEAR(snap2[0].x(), -5.0f, 0.1f);
+  EXPECT_NEAR(snap2[0].y(), -3.0f, 0.1f);
+}
+
 TEST(PcdIoTest, CorruptHeadersRejectCleanlyWithoutCrash) {
   const auto dir = std::filesystem::temp_directory_path();
   const auto p_neg = dir / "pnav_test_neg_count.pcd";

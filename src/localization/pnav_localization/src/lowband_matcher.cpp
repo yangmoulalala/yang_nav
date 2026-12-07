@@ -59,6 +59,15 @@ size_t LowBandMatcher::priorPointCount() const {
   return impl_ ? impl_->prior_pts.size() : 0;
 }
 
+bool LowBandMatcher::priorBoundsXY(float& xmin, float& xmax, float& ymin, float& ymax) const {
+  if (!hasPrior()) return false;
+  xmin = impl_->roi_xmin;
+  xmax = impl_->roi_xmax;
+  ymin = impl_->roi_ymin;
+  ymax = impl_->roi_ymax;
+  return true;
+}
+
 std::vector<Eigen::Vector2f> LowBandMatcher::priorPreview2D(size_t max_points) const {
   std::vector<Eigen::Vector2f> out;
   if (!hasPrior()) return out;

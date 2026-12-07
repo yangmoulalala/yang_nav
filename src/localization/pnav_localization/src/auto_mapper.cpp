@@ -33,10 +33,12 @@ void AutoMapper::integrate(const PointList& points_in_map, const Eigen::Vector3f
   std::lock_guard<std::mutex> lk(mtx_);
 
   const float inv = 1.0f / std::max(0.02f, cfg_.voxel_size_m);
-  const float xmin = -cfg_.roi_margin_m;
-  const float xmax = cfg_.arena_length_m + cfg_.roi_margin_m;
-  const float ymin = -cfg_.roi_margin_m;
-  const float ymax = cfg_.arena_width_m + cfg_.roi_margin_m;
+  const float max_r2 = cfg_.max_sensor_range_m * cfg_.max_sensor_range_m;
+  const bool use_roi = cfg_.use_explicit_roi;
+  const float xmin = cfg_.roi_xmin_m;
+  const float xmax = cfg_.roi_xmax_m;
+  const float ymin = cfg_.roi_ymin_m;
+  const float ymax = cfg_.roi_ymax_m;
 
   auto toKey = [inv](const Eigen::Vector3f& p) -> VoxelKey {
     return {static_cast<int32_t>(std::floor(p.x() * inv)),
@@ -73,9 +75,12 @@ void AutoMapper::integrate(const PointList& points_in_map, const Eigen::Vector3f
       }
     }
 
-    // 2. Accumulate strictly field-internal low-band hits
+    // 2. Accumulate strictly field-internal low-band hits (supports all 4 quadrants & arbitrary origin)
     if (p.z() < cfg_.z_min_m || p.z() > cfg_.z_max_m) continue;
-    if (p.x() < xmin || p.x() > xmax || p.y() < ymin || p.y() > ymax) continue;
+    const float dx_s = p.x() - sensor_in_map.x();
+    const float dy_s = p.y() - sensor_in_map.y();
+    if (dx_s * dx_s + dy_s * dy_s > max_r2) continue;
+    if (use_roi && (p.x() < xmin || p.x() > xmax || p.y() < ymin || p.y() > ymax)) continue;
     if (cells_.size() >= cfg_.max_voxels) continue;
 
     auto& cell = cells_[toKey(p)];

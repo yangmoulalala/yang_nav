@@ -143,13 +143,15 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& options)
   T_map_odom_.translation() = Eigen::Vector3d(spawn_x_, spawn_y_, 0.0);
   last_T_map_body_ = T_map_odom_;
 
-  // Configure background power-safe auto-mapper (always saves clean low-band static map!)
+  // Configure background power-safe auto-mapper (always saves clean low-band static map across all quadrants!)
   AutoMapperConfig am_cfg;
   am_cfg.voxel_size_m = 0.05f;
   am_cfg.z_min_m = matcher_.config().match_z_min_m;
   am_cfg.z_max_m = matcher_.config().match_z_max_m;
   am_cfg.arena_length_m = matcher_.config().arena_length_m;
   am_cfg.arena_width_m = matcher_.config().arena_width_m;
+  am_cfg.use_explicit_roi = matcher_.priorBoundsXY(
+      am_cfg.roi_xmin_m, am_cfg.roi_xmax_m, am_cfg.roi_ymin_m, am_cfg.roi_ymax_m);
   am_cfg.save_period_s = 10.0;
   am_cfg.output_pcd_path = (std::filesystem::path(session_dir) / "auto_map" / "prior_low.pcd").string();
   auto_mapper_.configure(am_cfg);
@@ -216,8 +218,8 @@ void LocalizerNode::loadNavigationConfig(const std::string& path) {
 
   MatcherConfig mc;
   if (const auto ar = root["arena"]) {
-    mc.arena_length_m = ar["length_m"].as<float>(12.0f);
-    mc.arena_width_m = ar["width_m"].as<float>(8.0f);
+    mc.arena_length_m = ar["length_m"].as<float>(8.0f);
+    mc.arena_width_m = ar["width_m"].as<float>(12.0f);
     if (const auto sp = ar["spawn_pose_self"]; sp && sp.size() == 3) {
       spawn_x_ = sp[0].as<double>();
       spawn_y_ = sp[1].as<double>();
