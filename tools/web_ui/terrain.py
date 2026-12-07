@@ -142,7 +142,10 @@ def load_surface(source, body):
             raise ValueError('STEP 解析器不可用。请配置 ~/.venvs/nav-terrain 或 YANG_NAV_WEB_PYTHON 后重启 WebUI。') from exc
         if rmul:
             mesh = np.stack([mesh[..., 2], -mesh[..., 0], -mesh[..., 1]], axis=-1)
-        return Project.from_mesh(mesh, params, str(source))
+        st = {'tx': 0.0, 'ty': 0.0, 'yaw_deg': 0.0}
+        if suffix in STEP_SUFFIXES:
+            st['step_offset_mm'] = [float(v) for v in offset]
+        return Project.from_mesh(mesh, params, str(source), source_transform=st)
     raise ValueError(f'不支持的地形文件：{source.name}。支持 STEP、STP、STL、NPZ、PCD 和 .surf.npz。')
 
 

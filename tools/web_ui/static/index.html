@@ -97,8 +97,8 @@
             <div class="k">规划与控制耗时</div><div class="v" id="ov-perf">-</div>
           </div>
           <div class="btn-row">
-            <button onclick="sendGoal(6.75, 10.75)">测试目标：敌方对角</button>
-            <button onclick="sendGoal(7.45, 10.0)">测试目标：过洞口上方</button>
+            <button onclick="sendGoalPreset('opposite')">测试目标：敌方对角</button>
+            <button onclick="sendGoalPreset('tunnel_or_center')">测试目标：场中 / 洞口</button>
             <button onclick="sendGoalSpawn()">返回己方出发点</button>
             <button onclick="clearGoal()">清除目标</button>
           </div>
@@ -447,8 +447,8 @@
               </div>
               <form id="terrain-origin-form">
                 <div class="pair">
-                  <label>新原点 X · 米<input name="x" type="number" step="0.01" value="0" required></label>
-                  <label>新原点 Y · 米<input name="y" type="number" step="0.01" value="0" required></label>
+                  <label>新原点 X · 米<input name="x" type="number" step="any" value="0" required></label>
+                  <label>新原点 Y · 米<input name="y" type="number" step="any" value="0" required></label>
                   <label>+X 方向 · °<input name="yaw_deg" type="number" step="0.5" min="-360" max="360" value="0" required></label>
                 </div>
                 <div class="btn-row">

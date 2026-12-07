@@ -271,12 +271,19 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                     raise ValueError(f'输入点云不存在: {in_pcd}')
                 if not _is_under_workspace(out_path):
                     raise ValueError('输出路径必须位于工作区内')
-                length = str(float(body.get('length', 12.0)))
-                width = str(float(body.get('width', 8.0)))
+                length = str(float(body.get('length', 8.0)))
+                width = str(float(body.get('width', 12.0)))
+                cmd = [
+                    'python3', str(WORKSPACE / 'tools' / 'cad_map' / 'stitch_half_field.py'),
+                    '--in-pcd', str(in_path), '--out-pcd', str(out_path), '--length', length, '--width', width,
+                ]
+                ov = load_terrain_overlay()
+                if 'origin_x' in ov and 'origin_y' in ov and 'span_x' in ov and 'span_y' in ov:
+                    cx = float(ov['origin_x']) + 0.5 * float(ov['span_x'])
+                    cy = float(ov['origin_y']) + 0.5 * float(ov['span_y'])
+                    cmd.extend(['--center-x', f'{cx:.4f}', '--center-y', f'{cy:.4f}'])
                 out = subprocess.check_output(
-                    ['python3', str(WORKSPACE / 'tools' / 'cad_map' / 'stitch_half_field.py'),
-                     '--in-pcd', str(in_path), '--out-pcd', str(out_path), '--length', length, '--width', width],
-                    cwd=str(WORKSPACE), text=True, stderr=subprocess.STDOUT,
+                    cmd, cwd=str(WORKSPACE), text=True, stderr=subprocess.STDOUT,
                 )
                 return self.send_json(200, {'ok': True, 'output': out.strip(), 'out_pcd': out_pcd})
             return self.send_json(404, {'error': f'未知接口: {route}'})

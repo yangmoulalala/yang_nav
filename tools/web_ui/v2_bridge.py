@@ -141,7 +141,7 @@ def _ensure_prior_pcd(map_dir_path: Path) -> None:
             pass
 
 
-def _validate_terrain_bin(tpath: Path) -> tuple[int, int, float]:
+def _validate_terrain_bin(tpath: Path) -> tuple[int, int, float, float, float]:
     """Validate PNAVTRN2 header, payload byte length, and finite header floats."""
     if not _is_under_workspace(tpath) or not tpath.is_file():
         raise ValueError(f'地形文件不存在或越界: {tpath}')
@@ -156,7 +156,60 @@ def _validate_terrain_bin(tpath: Path) -> tuple[int, int, float]:
     expected_bytes = 36 + w * h * 14
     if len(raw) < expected_bytes:
         raise ValueError(f'地形文件截断: {len(raw)} < {expected_bytes}')
-    return int(w), int(h), float(res)
+    return int(w), int(h), float(res), float(ox), float(oy)
+
+
+_PCD_BOUNDS_CACHE: dict[str, tuple[tuple[int, int], tuple[float, float, float, float]]] = {}
+
+
+def _get_pcd_bounds_xy(pcd_path: Path) -> tuple[float, float, float, float] | None:
+    if not pcd_path.is_file():
+        return None
+    st = pcd_path.stat()
+    key = str(pcd_path.resolve())
+    sig = (int(st.st_mtime_ns), int(st.st_size))
+    cached = _PCD_BOUNDS_CACHE.get(key)
+    if cached and cached[0] == sig:
+        return cached[1]
+    try:
+        nav_terrain_src = str(WORKSPACE / 'src' / 'navigation' / 'nav_terrain')
+        if nav_terrain_src not in sys.path:
+            sys.path.insert(0, nav_terrain_src)
+        from nav_terrain.point_cloud import read_pcd
+        pts = read_pcd(pcd_path)
+        if len(pts) == 0:
+            return None
+        bounds = (float(pts[:, 0].min()), float(pts[:, 0].max()),
+                  float(pts[:, 1].min()), float(pts[:, 1].max()))
+        _PCD_BOUNDS_CACHE[key] = (sig, bounds)
+        return bounds
+    except Exception:
+        return None
+
+
+def check_map_frame_alignment(arena: dict, t_ox: float, t_oy: float, t_span_x: float, t_span_y: float) -> dict:
+    """Detect coordinate frame mismatch between prior_low.pcd (localization) and terrain.bin (navigation)."""
+    mdir = WORKSPACE / arena['prior_map_dir']
+    p = mdir / 'prior_low.pcd'
+    if not p.is_file():
+        p = mdir / 'map.pcd'
+    pb = _get_pcd_bounds_xy(p)
+    if pb is None:
+        return {'frame_mismatch': False, 'frame_mismatch_msg': ''}
+    px0, px1, py0, py1 = pb
+    pcx, pcy = 0.5 * (px0 + px1), 0.5 * (py0 + py1)
+    psx, psy = px1 - px0, py1 - py0
+    tcx, tcy = t_ox + 0.5 * t_span_x, t_oy + 0.5 * t_span_y
+    dc = math.hypot(pcx - tcx, pcy - tcy)
+    ds = max(abs(psx - t_span_x), abs(psy - t_span_y))
+    if dc > 1.0 or ds > 2.0:
+        msg = (
+            f'坐标系未同步：定位点云 {p.name} 范围 X[{px0:.1f},{px1:.1f}] Y[{py0:.1f},{py1:.1f}] '
+            f'与障碍地形 terrain.bin 范围 X[{t_ox:.1f},{t_ox + t_span_x:.1f}] Y[{t_oy:.1f},{t_oy + t_span_y:.1f}] '
+            f'中心偏差 {dc:.2f} 米！请在「地形标注」页重新导出该地图。'
+        )
+        return {'frame_mismatch': True, 'frame_mismatch_msg': msg}
+    return {'frame_mismatch': False, 'frame_mismatch_msg': ''}
 
 
 def select_active_map(map_dir: str, terrain_file: str = '') -> dict:
@@ -183,30 +236,45 @@ def select_active_map(map_dir: str, terrain_file: str = '') -> dict:
 
     if not terrain_file:
         raise ValueError(f'所选地图目录中未找到有效的 terrain.bin: {map_dir}')
-    w, h, res = _validate_terrain_bin((WORKSPACE / terrain_file).resolve())
+    w, h, res, ox, oy = _validate_terrain_bin((WORKSPACE / terrain_file).resolve())
     span_x = w * res
     span_y = h * res
 
     is_rmuc = ('rmuc' in map_dir.lower()) or (max(span_x, span_y) > 20.0)
     if is_rmuc:
-        length_m = 28.0 if span_x >= span_y else 15.0
-        width_m = 15.0 if span_x >= span_y else 28.0
+        length_m = round(span_x, 1)
+        width_m = round(span_y, 1)
         arena_name = 'rmuc_2027'
-        spawn_str = None
+        # Derive initial spawn hint inside the actual terrain.bin coordinate frame (supports centered & corner origins)
+        if span_x >= span_y:
+            sx = round(ox + 4.5, 2)
+            sy = round(oy + 0.5 * span_y, 2)
+            syaw = 0.0
+        else:
+            sx = round(ox + 0.5 * span_x, 2)
+            sy = round(oy + 4.5, 2)
+            syaw = 1.5708
+        spawn_str = f'[{sx:.2f}, {sy:.2f}, {syaw:.4f}]'
     elif span_x < 10.5 and span_y > 10.5:
-        # 3v3 RMUL 新坐标系：己方视角左下角原点，X∈[0,8], Y∈[0,12]
+        # 3v3 RMUL 8x12m（支持任意原点偏移，默认左下角原点时为 [1.25, 1.25, 1.5708]）
         length_m, width_m = 8.0, 12.0
         arena_name = 'rmul_2027'
-        spawn_str = '[1.25, 1.25, 1.5708]'
+        if abs(ox) <= 1.0 and abs(oy) <= 1.0:
+            spawn_str = '[1.25, 1.25, 1.5708]'
+        else:
+            spawn_str = f'[{ox + 1.55:.2f}, {oy + 1.55:.2f}, 1.5708]'
     elif span_x > 10.5 and span_y < 10.5:
         length_m, width_m = 12.0, 8.0
         arena_name = 'rmul_2027'
-        spawn_str = '[1.25, 6.75, 0.0]'
+        if abs(ox) <= 1.0 and abs(oy) <= 1.0:
+            spawn_str = '[1.25, 6.75, 0.0]'
+        else:
+            spawn_str = f'[{ox + 1.55:.2f}, {oy + span_y - 1.55:.2f}, 0.0]'
     else:
         length_m = round(max(2.0, span_x - 0.6), 1)
         width_m = round(max(2.0, span_y - 0.6), 1)
         arena_name = 'rmul_2027'
-        spawn_str = None
+        spawn_str = f'[{ox + 0.5 * span_x:.2f}, {oy + 0.5 * span_y:.2f}, 0.0]'
 
     p = CONFIG_DIR / 'navigation.yaml'
     raw_txt = p.read_text(encoding='utf-8')
@@ -259,6 +327,7 @@ def load_terrain_overlay() -> dict:
     out['origin_y'] = round(float(oy), 4)
     out['span_x'] = round(float(w * res), 4)
     out['span_y'] = round(float(h * res), 4)
+    out.update(check_map_frame_alignment(arena, float(ox), float(oy), float(w * res), float(h * res)))
     n = w * h
     if len(raw) < 36 + 2 * n:
         return out

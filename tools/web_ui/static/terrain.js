@@ -486,6 +486,7 @@
       else await load(recenter || operation === 'adopt', result.selected ?? (recenter ? [] : [...selection]));
       if (result.message) message(result.message);
       if (result.output || operation === 'save') await loadConfig();
+      if (result.output) document.dispatchEvent(new CustomEvent('terrain-exported', {detail: result.output}));
     } catch (error) {
       message(error.message, true);
     } finally {

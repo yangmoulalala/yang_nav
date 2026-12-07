@@ -433,11 +433,11 @@ function drawOverviewMap(state) {
   const nav = state.navigation || {};
   const loc = state.localization || {};
   const navPos = nav.pos || {};
-  const locPose = loc.pose || { x: 1, y: 1, yaw: 0 };
-  const rx = navPos.x !== undefined ? navPos.x : (locPose.x || 1);
-  const ry = navPos.y !== undefined ? navPos.y : (locPose.y || 1);
-  const yawG = navPos.yaw_gimbal !== undefined ? navPos.yaw_gimbal : (locPose.yaw || 0);
-  const yawB = navPos.yaw_base !== undefined ? navPos.yaw_base : yawG;
+  const locPose = loc.pose || {};
+  const rx = Number.isFinite(Number(navPos.x)) ? Number(navPos.x) : (Number.isFinite(Number(locPose.x)) ? Number(locPose.x) : 0);
+  const ry = Number.isFinite(Number(navPos.y)) ? Number(navPos.y) : (Number.isFinite(Number(locPose.y)) ? Number(locPose.y) : 0);
+  const yawG = Number.isFinite(Number(navPos.yaw_gimbal)) ? Number(navPos.yaw_gimbal) : (Number.isFinite(Number(locPose.yaw)) ? Number(locPose.yaw) : 0);
+  const yawB = Number.isFinite(Number(navPos.yaw_base)) ? Number(navPos.yaw_base) : yawG;
 
   // 1. 矮洞提前缩头触发框（淡紫色半透明）
   ctx.fillStyle = '#a855f733';
@@ -588,7 +588,10 @@ function updateBlocker(state) {
   const loc = state.localization || {};
   const ch = state.chassis || {};
 
-  if (!state.stack_running) {
+  if (terrainOverlay && terrainOverlay.frame_mismatch) {
+    bar.className = 'blocker-bar bad';
+    bar.textContent = `当前阻断诊断：${terrainOverlay.frame_mismatch_msg}`;
+  } else if (!state.stack_running) {
     bar.className = 'blocker-bar warn';
     bar.textContent = '当前阻断诊断：导航系统未运行。请点击右上角「启动 Gazebo 仿真」或「启动真车系统」。';
   } else if (state.control_locked || nav.emergency_locked) {
@@ -859,6 +862,22 @@ async function sendGoalSpawn() {
     ? lastState.arena.spawn_pose_self
     : [1.25, 1.25];
   await sendGoal(Number(sp[0]), Number(sp[1]));
+}
+
+async function sendGoalPreset(kind) {
+  const [ax0, ax1, ay0, ay1] = arenaBox();
+  const spanX = ax1 - ax0;
+  const spanY = ay1 - ay0;
+  const isRmul8x12 = (Math.abs(ax0) <= 0.6 && Math.abs(ay0) <= 0.6 && spanX < 10.5 && spanY > 10.5);
+  if (kind === 'opposite') {
+    if (isRmul8x12) return sendGoal(6.75, 10.75);
+    const margin = Math.min(2.5, Math.min(spanX, spanY) * 0.15);
+    return sendGoal(ax1 - margin, ay1 - margin);
+  }
+  if (kind === 'tunnel_or_center') {
+    if (isRmul8x12) return sendGoal(7.45, 10.0);
+    return sendGoal(0.5 * (ax0 + ax1), 0.5 * (ay0 + ay1));
+  }
 }
 
 async function applyQuickObsHeight(val) {
@@ -1230,6 +1249,11 @@ function bindPoseDragCanvas(canvas, alwaysPosePick) {
 
 bindPoseDragCanvas(element('map-canvas'), false);
 bindPoseDragCanvas(element('match-canvas'), true);
+
+document.addEventListener('terrain-exported', () => {
+  loadMapVisuals();
+  loadSelectableMaps();
+});
 
 (async function init() {
   await Promise.all([loadMapVisuals(), loadSelectableMaps(), loadTerrainCatalog(), refreshMapSessions()]);
