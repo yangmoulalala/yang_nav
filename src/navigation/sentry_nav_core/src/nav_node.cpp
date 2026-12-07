@@ -288,16 +288,7 @@ void NavNode::onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
 
 void NavNode::onYawEnc(const std_msgs::msg::Float32::SharedPtr msg) {
   if (!std::isfinite(msg->data)) return;
-  const double t = now().seconds();
   std::lock_guard<std::mutex> lk(mtx_);
-  if (last_yaw_enc_s_ > 0.0 && t > last_yaw_enc_s_ + 1e-4) {
-    const float dy = std::atan2(std::sin(msg->data - last_yaw_enc_rad_),
-                                std::cos(msg->data - last_yaw_enc_rad_));
-    const float raw_rate = dy / static_cast<float>(t - last_yaw_enc_s_);
-    spin_rate_radps_ = 0.7f * spin_rate_radps_ + 0.3f * raw_rate;
-  }
-  last_yaw_enc_rad_ = msg->data;
-  last_yaw_enc_s_ = t;
   yaw_enc_rad_ = msg->data;
 }
 
@@ -346,6 +337,24 @@ void NavNode::onTimer50Hz() {
     in.T_odom_gimbal = T_odom_gimbal_;
     in.vel_map = vel_map_;
     in.yaw_enc_rad = yaw_enc_rad_;
+
+    // Estimate TRUE world-frame chassis angular velocity d(yaw_gimbal - yaw_enc)/dt.
+    // Differentiating raw yaw_enc alone conflates fast auto-aim turret motion with chassis spin!
+    const Eigen::Isometry3d T_mg_now = T_map_odom_ * T_odom_gimbal_;
+    const float yaw_g_now = static_cast<float>(std::atan2(T_mg_now.linear()(1, 0), T_mg_now.linear()(0, 0)));
+    const float yaw_b_now = yaw_g_now - yaw_enc_rad_;
+    if (has_last_yaw_base_) {
+      const double dt = in.now_s - last_yaw_base_s_;
+      if (dt > 1e-3 && dt < 0.25) {
+        const float dy = std::atan2(std::sin(yaw_b_now - last_yaw_base_rad_),
+                                    std::cos(yaw_b_now - last_yaw_base_rad_));
+        const float raw_rate = dy / static_cast<float>(dt);
+        spin_rate_radps_ = 0.65f * spin_rate_radps_ + 0.35f * raw_rate;
+      }
+    }
+    last_yaw_base_rad_ = yaw_b_now;
+    last_yaw_base_s_ = in.now_s;
+    has_last_yaw_base_ = true;
     in.spin_rate_radps = spin_rate_radps_;
     in.has_goal = has_goal_;
     in.goal_xy = goal_xy_;

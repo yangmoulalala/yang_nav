@@ -58,7 +58,9 @@ struct NavStepInput {
 };
 
 struct NavStepOutput {
-  // Final gimbal_nav command sent to STM32H723
+  // Final downlink command sent to STM32H723:
+  // - vx_gimbal, vy_gimbal: translational velocity in gimbal_nav frame (m/s)
+  // - wr_radps: CHASSIS (base_link) rotation angular velocity (rad/s, CCW positive); nav NEVER controls gimbal yaw!
   float vx_gimbal = 0.f;
   float vy_gimbal = 0.f;
   float wr_radps = 0.f;
@@ -118,6 +120,8 @@ private:
   Eigen::Vector2f last_raw_goal_xy_{0.f, 0.f};
   bool has_tunnel_anchor_ = false;
   Eigen::Vector2f tunnel_anchor_xy_{0.f, 0.f};
+  bool has_slope_anchor_ = false;
+  Eigen::Vector2f slope_anchor_xy_{0.f, 0.f};
   double last_replan_s_ = -1e9;
   PlanResult last_plan_;
 

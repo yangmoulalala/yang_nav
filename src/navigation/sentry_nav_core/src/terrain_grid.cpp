@@ -110,9 +110,12 @@ void TerrainGrid::rebuildTunnelTrigger(float margin_m) {
   const int rad = std::max(0, static_cast<int>(std::ceil(margin_m / resolution_)));
   const float r2_max = margin_m * margin_m;
   tunnel_trigger_.assign(label_.size(), 0);
+  std::vector<float> best_d2(label_.size(), std::numeric_limits<float>::infinity());
   for (int r = 0; r < height_; ++r) {
     for (int c = 0; c < width_; ++c) {
-      if (label_[static_cast<size_t>(r) * width_ + c] != TERRAIN_TUNNEL) continue;
+      const size_t src_idx = static_cast<size_t>(r) * width_ + c;
+      if (label_[src_idx] != TERRAIN_TUNNEL) continue;
+      const float src_dir = dir_rad_[src_idx];
       for (int dr = -rad; dr <= rad; ++dr) {
         const int nr = r + dr;
         if (nr < 0 || nr >= height_) continue;
@@ -121,7 +124,12 @@ void TerrainGrid::rebuildTunnelTrigger(float margin_m) {
           if (nc < 0 || nc >= width_) continue;
           const float d2 = (dr * dr + dc * dc) * resolution_ * resolution_;
           if (d2 <= r2_max) {
-            tunnel_trigger_[static_cast<size_t>(nr) * width_ + nc] = 1;
+            const size_t dst_idx = static_cast<size_t>(nr) * width_ + nc;
+            tunnel_trigger_[dst_idx] = 1;
+            if (label_[dst_idx] != TERRAIN_TUNNEL && d2 < best_d2[dst_idx]) {
+              best_d2[dst_idx] = d2;
+              dir_rad_[dst_idx] = src_dir;
+            }
           }
         }
       }
@@ -161,6 +169,7 @@ float TerrainGrid::conservativeGroundZ(float x, float y, float local_floor_z) co
   // trust CAD-calibrated z_ground directly so elevated highlands are never misclassified as dynamic obstacles!
   const uint8_t lab = label_[idx];
   if (lab == TERRAIN_FLAT || lab == TERRAIN_SLOPE || lab == TERRAIN_TUNNEL ||
+      lab == TERRAIN_STEP_L1 || lab == TERRAIN_STEP_L2 ||
       lab == TERRAIN_UNDULATION || lab == TERRAIN_FLY_SLOPE) {
     return z;
   }
@@ -200,11 +209,45 @@ bool TerrainGrid::bodyCompletelyOutsideTunnel(float x, float y, float extra_marg
 bool TerrainGrid::inSlopeRegion(float x, float y, float margin_m) const {
   if (labelAt(x, y) == TERRAIN_SLOPE) return true;
   if (margin_m <= 0.0f) return false;
-  const float offs[4][2] = {{margin_m, 0}, {-margin_m, 0}, {0, margin_m}, {0, -margin_m}};
+  const float d = margin_m * 0.70710678f;
+  const float offs[8][2] = {{margin_m, 0}, {-margin_m, 0}, {0, margin_m}, {0, -margin_m},
+                            {d, d}, {d, -d}, {-d, d}, {-d, -d}};
   for (const auto& o : offs) {
     if (labelAt(x + o[0], y + o[1]) == TERRAIN_SLOPE) return true;
   }
   return false;
+}
+
+bool TerrainGrid::nearestSlopeAxis(float x, float y, float margin_m, float& axis_out) const {
+  int c0 = 0, r0 = 0;
+  if (!worldToCell(x, y, c0, r0)) return false;
+  const size_t idx0 = static_cast<size_t>(r0) * width_ + c0;
+  if (label_[idx0] == TERRAIN_SLOPE) {
+    axis_out = dir_rad_[idx0];
+    return true;
+  }
+  if (margin_m <= 0.0f) return false;
+  const int rad = std::max(1, static_cast<int>(std::ceil(margin_m / resolution_)));
+  const float r2_max = margin_m * margin_m;
+  float best_d2 = std::numeric_limits<float>::infinity();
+  bool found = false;
+  for (int dr = -rad; dr <= rad; ++dr) {
+    const int nr = r0 + dr;
+    if (nr < 0 || nr >= height_) continue;
+    for (int dc = -rad; dc <= rad; ++dc) {
+      const int nc = c0 + dc;
+      if (nc < 0 || nc >= width_) continue;
+      const size_t idx = static_cast<size_t>(nr) * width_ + nc;
+      if (label_[idx] != TERRAIN_SLOPE) continue;
+      const float d2 = (dr * dr + dc * dc) * resolution_ * resolution_;
+      if (d2 <= r2_max && d2 < best_d2) {
+        best_d2 = d2;
+        axis_out = dir_rad_[idx];
+        found = true;
+      }
+    }
+  }
+  return found;
 }
 
 }  // namespace sentry_nav_core

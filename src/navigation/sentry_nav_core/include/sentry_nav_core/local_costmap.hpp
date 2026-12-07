@@ -156,6 +156,9 @@ private:
   bool cached_use_prior_ = false;
   bool static_cache_valid_ = false;
   std::vector<uint8_t> static_base_occ_;
+  // Only flat tunnel-jamb OBS cells within ~0.55m of TERRAIN_TUNNEL (never vertical cliffs or general forbidden zones)
+  // are eligible for near-field ray-clearing drift override when ducked.
+  std::vector<uint8_t> tunnel_override_allowed_;
 
   // Map-frame fused layers rebuilt each tick
   std::vector<uint8_t> static_occ_;

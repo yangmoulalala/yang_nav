@@ -92,7 +92,8 @@ public:
 
 private:
   MppiConfig cfg_;
-  std::vector<Eigen::Vector3f> warm_u_;  // (vx_world, vy_world, wr) per step
+  std::vector<Eigen::Vector3f> warm_u_;  // (vx_world, vy_world, wr_chassis) per step
+  float last_wr_cmd_ = 0.0f;             // Previous commanded chassis angular velocity (rad/s)
   std::mt19937 rng_;
 };
 

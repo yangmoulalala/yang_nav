@@ -76,8 +76,9 @@ private:
   Eigen::Isometry3d T_odom_gimbal_ = Eigen::Isometry3d::Identity();
   Eigen::Vector2f vel_map_{0.f, 0.f};
   float yaw_enc_rad_ = 0.f;
-  float last_yaw_enc_rad_ = 0.f;
-  double last_yaw_enc_s_ = -1.0;
+  bool has_last_yaw_base_ = false;
+  float last_yaw_base_rad_ = 0.f;
+  double last_yaw_base_s_ = -1.0;
   float spin_rate_radps_ = 0.f;
   bool has_goal_ = false;
   Eigen::Vector2f goal_xy_{0.f, 0.f};

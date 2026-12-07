@@ -111,29 +111,44 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
     return PassageMode::FREE_CRUISE;
   }
 
-  // Path-aware lookahead entry check: always look >= 1.0m ahead along current global path from closest point
-  // so MPPI's 1.0s rollout never collides with a narrow 0.78m tunnel chute while still in FREE_CRUISE!
-  const float path_lead = std::max(1.05f, speed_mps * 0.65f);
+  // Path-aware lookahead entry check:
+  // - TUNNEL_DUCK: look >= 1.05m ahead along global path (1.0m trigger box guarantees ducking & align-on-the-fly)
+  // - SLOPE_ALIGN: look >= 0.85m ahead along global path for TERRAIN_SLOPE only (steps/fly_slope/undulation excluded)
+  const float tunnel_lead = std::max(1.05f, speed_mps * 0.65f);
+  const float slope_lead = std::max(0.85f, speed_mps * 0.55f);
   bool entering_tunnel = terrain_.inTunnelTrigger(pos_xy.x(), pos_xy.y());
+  bool entering_slope = terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), 0.25f);
   if (entering_tunnel) {
     tunnel_anchor_xy_ = pos_xy;
     has_tunnel_anchor_ = true;
-  } else if (last_plan_.path.size() >= 2) {
+  }
+  if (entering_slope) {
+    slope_anchor_xy_ = pos_xy;
+    has_slope_anchor_ = true;
+  }
+  if (last_plan_.path.size() >= 2 && (!entering_tunnel || !entering_slope)) {
     size_t start_i = 0;
     float best_d2 = 1e9f;
     for (size_t i = 0; i < last_plan_.path.size(); ++i) {
       const float d2 = (last_plan_.path[i] - pos_xy).squaredNorm();
       if (d2 < best_d2) { best_d2 = d2; start_i = i; }
     }
+    const float max_lead = std::max(tunnel_lead, slope_lead);
     float acc = 0.0f;
-    for (size_t i = start_i; i + 1 < last_plan_.path.size() && acc < path_lead; ++i) {
+    for (size_t i = start_i; i + 1 < last_plan_.path.size() && acc < max_lead; ++i) {
       acc += (last_plan_.path[i + 1] - last_plan_.path[i]).norm();
-      if (terrain_.inTunnelTrigger(last_plan_.path[i + 1].x(), last_plan_.path[i + 1].y())) {
+      const Eigen::Vector2f& pt = last_plan_.path[i + 1];
+      if (!entering_tunnel && acc <= tunnel_lead && terrain_.inTunnelTrigger(pt.x(), pt.y())) {
         entering_tunnel = true;
-        tunnel_anchor_xy_ = last_plan_.path[i + 1];
+        tunnel_anchor_xy_ = pt;
         has_tunnel_anchor_ = true;
-        break;
       }
+      if (!entering_slope && acc <= slope_lead && terrain_.labelAt(pt.x(), pt.y()) == TERRAIN_SLOPE) {
+        entering_slope = true;
+        slope_anchor_xy_ = pt;
+        has_slope_anchor_ = true;
+      }
+      if (entering_tunnel && entering_slope) break;
     }
   }
 
@@ -148,7 +163,7 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
       if (now_s - overhead_clear_since_s_ >= exit_confirm_s) {
         overhead_clear_since_s_ = -1.0;
         has_tunnel_anchor_ = false;
-        return terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y()) ? PassageMode::SLOPE_ALIGN : PassageMode::FREE_CRUISE;
+        return entering_slope ? PassageMode::SLOPE_ALIGN : PassageMode::FREE_CRUISE;
       }
     } else {
       overhead_clear_since_s_ = -1.0;
@@ -162,13 +177,16 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
   }
   has_tunnel_anchor_ = false;
   if (passage_mode_ == PassageMode::SLOPE_ALIGN) {
-    return terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), cfg_.slope_exit_hysteresis_m)
-               ? PassageMode::SLOPE_ALIGN
-               : PassageMode::FREE_CRUISE;
+    if (entering_slope || terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), cfg_.slope_exit_hysteresis_m)) {
+      return PassageMode::SLOPE_ALIGN;
+    }
+    has_slope_anchor_ = false;
+    return PassageMode::FREE_CRUISE;
   }
-  if (terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), 0.25f)) {
+  if (entering_slope) {
     return PassageMode::SLOPE_ALIGN;
   }
+  has_slope_anchor_ = false;
   return PassageMode::FREE_CRUISE;
 }
 
@@ -231,11 +249,24 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   }
 
   // 4. Periodic 5-10Hz Always-Plan A* global planning.
-  if (last_plan_.path.empty() || goal_changed ||
-      (!holding_goal_ && (in.now_s - last_replan_s_) >= cfg_.replan_period_s)) {
+  const bool need_plan = last_plan_.path.empty() || goal_changed ||
+                         (!holding_goal_ && (in.now_s - last_replan_s_) >= cfg_.replan_period_s);
+  if (need_plan) {
     const TerrainGrid* tptr = (cfg_.use_prior_terrain_map && !terrain_.empty()) ? &terrain_ : nullptr;
     last_plan_ = planner_.plan(pos_xy, in.goal_xy, costmap_, in.now_s, tptr);
     last_replan_s_ = in.now_s;
+    // Immediately reflect path-lookahead entry on a fresh plan so first-tick alignment has zero 20ms lag
+    if (passage_mode_ == PassageMode::FREE_CRUISE) {
+      const PassageMode updated = updatePassageMode(pos_xy, in.vel_map.norm(), in.now_s);
+      if (updated != passage_mode_) {
+        passage_mode_ = updated;
+        const bool duck_now = (passage_mode_ == PassageMode::TUNNEL_DUCK);
+        out.passage_mode = passage_mode_;
+        out.pause_match_update = duck_now;
+        out.is_through_hole = duck_now ? 1 : 0;
+        out.yaw_mode = duck_now ? YAW_TUNNEL_DUCK : YAW_NAV_WR;
+      }
+    }
   }
   out.plan = last_plan_;
 
@@ -342,13 +373,26 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     mi.allow_goal_ram = last_plan_.goal_in_obstacle;
     mi.goal_ram_radius_m = goal_ram_radius;
     if (passage_mode_ != PassageMode::FREE_CRUISE && cfg_.use_prior_terrain_map && !terrain_.empty()) {
-      const Eigen::Vector2f axis_q =
-          (passage_mode_ == PassageMode::TUNNEL_DUCK && !terrain_.inTunnelTrigger(pos_xy.x(), pos_xy.y()) &&
-           has_tunnel_anchor_)
-              ? tunnel_anchor_xy_
-              : pos_xy;
-      mi.target_axis_rad = terrain_.axisAt(axis_q.x(), axis_q.y());
-      mi.use_axis_prior = true;
+      if (passage_mode_ == PassageMode::TUNNEL_DUCK) {
+        const Eigen::Vector2f axis_q =
+            (!terrain_.inTunnelTrigger(pos_xy.x(), pos_xy.y()) && has_tunnel_anchor_) ? tunnel_anchor_xy_ : pos_xy;
+        mi.target_axis_rad = terrain_.axisAt(axis_q.x(), axis_q.y());
+        mi.use_axis_prior = true;
+      } else if (passage_mode_ == PassageMode::SLOPE_ALIGN) {
+        float slope_axis = 0.0f;
+        if (terrain_.labelAt(pos_xy.x(), pos_xy.y()) == TERRAIN_SLOPE) {
+          mi.target_axis_rad = terrain_.axisAt(pos_xy.x(), pos_xy.y());
+          mi.use_axis_prior = true;
+        } else if (has_slope_anchor_ &&
+                   terrain_.labelAt(slope_anchor_xy_.x(), slope_anchor_xy_.y()) == TERRAIN_SLOPE) {
+          mi.target_axis_rad = terrain_.axisAt(slope_anchor_xy_.x(), slope_anchor_xy_.y());
+          mi.use_axis_prior = true;
+        } else if (terrain_.nearestSlopeAxis(pos_xy.x(), pos_xy.y(),
+                                             std::max(0.35f, cfg_.slope_exit_hysteresis_m), slope_axis)) {
+          mi.target_axis_rad = slope_axis;
+          mi.use_axis_prior = true;
+        }
+      }
     }
     out.mppi = mppi_.solve(mi, last_plan_.path, costmap_);
     vel_world = out.mppi.vel_world;

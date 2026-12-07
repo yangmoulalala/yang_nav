@@ -104,6 +104,7 @@ def main(args=None):
                 self.declare_parameter('big_yaw_timeout', 0.1).value)
             self.yaw_mode = 0
             self.pause_tx = False
+            self.free_spin_radps = float(self.declare_parameter('free_spin_radps', 0.0).value)
             self.last_wz = 0.0
             self.last_wz_stamp = None
             self.tx_frames = 0
@@ -200,8 +201,11 @@ def main(args=None):
                 self.last_wz_stamp is not None
                 and 0.0 <= now - self.last_wz_stamp <= self.state.commands.vel_timeout
             )
-            if self.state.online(now) and wz_fresh and self.yaw_mode in (1, 2):
-                cmd.angular.z = max(-3.0, min(3.0, self.last_wz))
+            if self.state.online(now) and wz_fresh:
+                if self.yaw_mode in (1, 2):
+                    cmd.angular.z = max(-3.0, min(3.0, self.last_wz))
+                elif self.yaw_mode == 0 and abs(self.free_spin_radps) > 1e-3:
+                    cmd.angular.z = self.free_spin_radps
             self.drive.publish(cmd)
 
     rclpy.init(args=args)

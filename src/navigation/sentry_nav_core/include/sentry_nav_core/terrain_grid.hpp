@@ -50,7 +50,10 @@ public:
   bool inTunnelTrigger(float x, float y) const;
   /// Check if full chassis footprint envelope (half_extent) is completely outside tunnel trigger + extra hysteresis.
   bool bodyCompletelyOutsideTunnel(float x, float y, float extra_margin_m) const;
+  /// Strictly TERRAIN_SLOPE only (steps/fly_slope/undulation do not require chassis yaw alignment).
   bool inSlopeRegion(float x, float y, float margin_m = 0.0f) const;
+  /// Fetch dir_rad of the nearest TERRAIN_SLOPE cell within margin_m (returns false if none found).
+  bool nearestSlopeAxis(float x, float y, float margin_m, float& axis_out) const;
 
 private:
   int width_ = 0;

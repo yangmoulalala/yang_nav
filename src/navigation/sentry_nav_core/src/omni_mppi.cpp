@@ -109,6 +109,7 @@ void OmniMppiController::configure(const MppiConfig& cfg) {
 
 void OmniMppiController::resetWarmStart() {
   std::fill(warm_u_.begin(), warm_u_.end(), Eigen::Vector3f::Zero());
+  last_wr_cmd_ = 0.0f;
 }
 
 MppiOutput OmniMppiController::solve(const MppiInput& in,
@@ -128,10 +129,14 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
   if (in.mode == PassageMode::TUNNEL_DUCK) vmax = cfg_.tunnel_max_vel_mps;
   else if (in.mode == PassageMode::SLOPE_ALIGN) vmax = cfg_.slope_max_vel_mps;
 
-  // Compute spin sweep angle for swept-square ESDF envelope
+  // Compute spin sweep angle for swept-square ESDF envelope:
+  // - FREE_CRUISE (uncontrolled spin): full pi/2 circumscribed circle.
+  // - 3-DOF controlled modes (TUNNEL_DUCK / SLOPE_ALIGN): yaw(t) is explicitly integrated across the rollout,
+  //   so only add residual sweep while braking down from high-speed uncontrolled spin (> max_wr_radps).
+  const float excess_spin = std::max(0.0f, std::abs(in.spin_rate_radps) - cfg_.max_wr_radps);
   const float spin_sweep = (in.mode == PassageMode::FREE_CRUISE)
                                ? 1.5707963f
-                               : std::min(1.5707963f, std::abs(in.spin_rate_radps) * cfg_.brake_window_s);
+                               : std::min(1.5707963f, excess_spin * cfg_.brake_window_s);
 
   // Find closest path index & build lookahead goal for deterministic Pure-Pursuit seed
   size_t closest_i = 0;
@@ -277,13 +282,25 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     for (int t = 0; t < H; ++t) all_u[static_cast<size_t>(H) + t] = shot_seed_u[t];
   }
 
+  const float cur_yerr =
+      (opt_yaw && in.use_axis_prior) ? std::abs(symmetricYawError90(in.target_axis_rad, in.yaw_base_map)) : 0.785f;
+  // Full max_wr when misaligned (>20 deg), smoothly bounded to prevent violent corner-whipping in 0.80m tunnels
+  // once already near-aligned (still leaves >=0.55 rad/s authority for ESDF micro-alignment under 8 deg SLAM drift).
+  const float eff_max_wr = (in.mode == PassageMode::TUNNEL_DUCK)
+                               ? std::clamp(0.55f + 3.0f * cur_yerr, 0.55f, cfg_.max_wr_radps)
+                               : cfg_.max_wr_radps;
+  const float init_w = opt_yaw ? std::clamp(last_wr_cmd_, -eff_max_wr, eff_max_wr) : 0.0f;
+  const float eff_noise_wr = (in.mode == PassageMode::TUNNEL_DUCK)
+                                 ? std::min(cfg_.noise_std_wr, std::max(0.25f, 0.45f * eff_max_wr))
+                                 : cfg_.noise_std_wr;
+
   // Blend warm_u with deterministic seeds so replans & sharp corners respond immediately without lag
   for (int k = num_seeds; k < total_rollouts; ++k) {
     const int sample_i = k - num_seeds;
     const bool around_seed = (sample_i < K / 4);
     const bool around_shot = use_shot_seed && !around_seed && (sample_i < (3 * K) / 8);
     Eigen::Vector2f prev_v = in.vel_map;
-    float prev_w = 0.0f;
+    float prev_w = init_w;
     for (int t = 0; t < H; ++t) {
       const Eigen::Vector3f base = around_seed ? seed_u[t] : (around_shot ? shot_seed_u[t] : warm_u_[t]);
       Eigen::Vector2f v(
@@ -298,10 +315,10 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
 
       float w = 0.0f;
       if (opt_yaw) {
-        w = base.z() + cfg_.noise_std_wr * norm(rng_);
+        w = base.z() + eff_noise_wr * norm(rng_);
         const float max_dw = cfg_.max_acc_wr_radps2 * dt;
         w = std::clamp(w, prev_w - max_dw, prev_w + max_dw);
-        w = std::clamp(w, -cfg_.max_wr_radps, cfg_.max_wr_radps);
+        w = std::clamp(w, -eff_max_wr, eff_max_wr);
       }
       all_u[static_cast<size_t>(k) * H + t] = Eigen::Vector3f(v.x(), v.y(), w);
       prev_v = v;
@@ -329,7 +346,7 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     Eigen::Vector2f p = in.pos_map;
     float yaw = in.yaw_base_map;
     Eigen::Vector2f prev_v = in.vel_map;
-    float prev_w = 0.0f;
+    float prev_w = init_w;
     float J = 0.0f;
     size_t local_idx = closest_i;
 
@@ -391,7 +408,8 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       }
 
       // 3. Smoothness cost
-      J += cfg_.weight_smooth * ((u.head<2>() - prev_v).squaredNorm() + 0.2f * (u.z() - prev_w) * (u.z() - prev_w)) * dt;
+      J += cfg_.weight_smooth * ((u.head<2>() - prev_v).squaredNorm() +
+                                 0.2f * (u.z() - prev_w) * (u.z() - prev_w)) * dt;
 
       // 4. 3-DOF mode: 90-degree symmetric yaw alignment + gentle slope-axis lateral velocity alignment
       // (never damp lateral velocity in TUNNEL_DUCK so ESDF canyon self-centering works under 40cm SLAM drift!)
@@ -445,6 +463,7 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
   // Extract output command & rollout preview trajectory
   out.vel_world = warm_u_[0].head<2>();
   out.wr_radps = opt_yaw ? warm_u_[0].z() : 0.0f;
+  last_wr_cmd_ = out.wr_radps;
 
   out.best_trajectory.clear();
   out.best_trajectory.reserve(H + 1);

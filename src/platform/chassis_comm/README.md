@@ -1,62 +1,58 @@
-# chassis_comm
+# chassis_comm (v2)
 
-真车导航通信使用 `/dev/nav`，默认 115200 波特、8N1、100 Hz 下行。见 [MiniPC 导航协议](docs/minipc_protocol.md)：单字节帧头、小端 float32、CRC16/MODBUS（初值 `0xFFFF`，多项式 `0xA001`，覆盖帧头和载荷，CRC 低字节先发）。节点只发送 A3、接收 A4；已退役的帧仅按长度和 CRC 跳过，不解释载荷，也不能生成。
+C++20 ROS 2 零拷贝组件（`chassis_comm::ChassisCommNode`），负责上位机导航引擎与下位机 STM32H723（CherryUSB 双路 CDC，推荐 udev 别名 `/dev/pnav_mcu`）或仿真底盘之间的二进制帧通信。
 
-## 导航下行 A3（24 字节）
+> 真实硬件字节帧对齐清单见 [docs/mcu_protocol_todo.md](../../../docs/mcu_protocol_todo.md)；只需修改 `src/protocol_v2.cpp` 一处即可切换实车字节定义。
 
-```
-A3 | is_through_hole:u8 | vx:f32 | vy:f32 | yaw:f32 | x:f32 | y:f32 | crc:u16
- 0          1              2        6        10       14      18      22
-```
+## 统一控制边界（硬约定）
 
-- `/cmd_vel.linear.x/y` 是雷达（大 yaw）坐标系的前/左速度，m/s，默认参考系为 `gimbal_nav`。上位机直接透传，由下位机转换为底盘运动。
-- `yaw` 是**从雷达当前 +X 到期望朝向的有向转角**，rad，俯视逆时针为正。0 保持当前朝向，+π/2 逆时针转 90°，−π/2 顺时针转 90°。显式输入为 `/chassis/yaw_target`（Float32），不是绝对地图航向，也不是底盘相对角；不从定位 TF 或上行编码器角复制，不把 `angular.z`（rad/s）直接作为角度。
-- 普通平移不依赖转角输入：启动、未收到输入、输入非法或超过 `yaw_timeout`（默认 0.3 s）时发送 yaw=0。需要转向时，上层应根据剩余角度持续更新相对转角；保持非零输入代表每帧都相对当时朝向请求该转角，不是只转一次的增量命令。
-- `x/y` 是定位当前坐标，m，来自最新 `world_frame → base_frame` TF，默认 `map → gimbal_nav`。定位航向不参与 A3.yaw。TF 新鲜度检查使用采样时间，重复查询旧变换不会刷新看门狗。
-- `/chassis/pass_hole`（Bool）为持续状态：true 时每帧标志为 1，底盘停止小陀螺并随头；false 时标志为 0，下位机执行小陀螺。启动默认 false，保持最后一次收到的值。
-- 速度或定位缺失/超过各自默认 0.3 s 时，暂停 A3，让板侧在最后一个有效导航帧后 100 ms 离线停车；上行接收继续。零速度、标志 0 仍请求小陀螺，不能作为整车停车指令。输入恢复后按当前模式继续发送。
-- 节点退出、读写失败或部分写入时关闭端口，由板侧 100 ms 看门狗停车。启动时打不开端口或运行中断线时，节点每秒尝试重新打开设备，直到恢复；不会重放旧速度、转角或半帧，恢复 A3 要收到新速度且定位 TF 仍然新鲜。速度超时后的总停车延迟约为 `command_timeout + 0.1 s`，另加调度延迟。
-- `/chassis/tx_velocity`（`geometry_msgs/msg/TwistStamped`，best effort、volatile）仅在完整 A3 成功写入串口后发布，`linear.x/y` 为该帧速度（m/s），`header.frame_id` 为 `base_frame`。这是主机下发监测，不代表下位机确认或实测速度。
+- **平移速度 `(vx, vy)`**：**`gimbal_nav`（云台水平正前系）** 期望前/左平移速度（m/s），由下位机在本地 1kHz 中断内结合编码器 `yaw_enc` 实时投影至四轮。
+- **旋转角速度 `wr`**：**仅控制底盘（`base_link`）自转角速度**（rad/s，俯视 CCW 为正）。
+- **导航永远不控制云台旋转**：无论常态巡航、过矮洞还是上斜坡，导航均不发送云台目标角，大云台 yaw 完全归电控/自瞄控制；过洞与上坡均仅通过 `wr` 将四向 90° 对称正方形底盘对齐到地形轴向。
 
-## 导航上行 A4（15 字节）
+## 导航下行 A3（24 字节，小端 + CRC16/MODBUS）
 
-```
-A4 | yaw:f32 | x:f32 | y:f32 | crc:u16
- 0      1        5       9       13
+```text
+A3 | yaw_mode:u8 | vx:f32 | vy:f32 | wr:f32 | self_x:f32 | self_y:f32 | crc:u16
+ 0        1           2        6       10         14           18         22
 ```
 
-上行 yaw 是**从底盘 +X 到雷达 +X 的编码器实测角**，rad、逆时针为正，两轴同向为 0。x/y 现在是地点选择值，不是地图坐标：两者均为零表示回家，任一非零表示选择标注目标点。帧长和 CRC 不变；旧版坐标语义和 11 字节 A4 均不兼容。
+- `yaw_mode`（来自 `/chassis/yaw_mode`，`std_msgs/msg/UInt8`）：
+  - `0 = WIRE_FREE_SPIN`：常规高度，下位机自由小陀螺（忽略 `wr`）；
+  - `1 = WIRE_NAV_WR`：常规高度，下位机停自由小陀螺，底盘严格按 `wr` 旋转（即使 `wr == 0` 也锁住当前底盘朝向，用于 `TERRAIN_SLOPE` 上坡 90° 四向对称对齐）；
+  - `2 = WIRE_TUNNEL_DUCK`：下位机停自由小陀螺 + 机械压低至 240mm，底盘旋转严格听从 `wr`（用于过 250mm 矮洞，提前 1.0 m 触发框保证压低时间与边走边对齐，不控制云台）。
+- `vx, vy`（来自 `/cmd_vel.linear.x/y`）：`gimbal_nav` 云台系平移速度（m/s）。
+- `wr`（来自 `/cmd_vel.angular.z`）：**底盘（`base_link`）旋转角速度**（rad/s，CCW 为正）。
+- `self_x, self_y`（来自 `/localization/odometry`）：己方视角场地系自身坐标（m）。
+- 纯透传机制：收到新鲜 `/cmd_vel` 时发送一帧；仅当 WebUI 急停操控锁激活（`/chassis/pause_tx == true`）或节点退出/断线时暂停下行，由下位机 100ms 离线看门狗整车停转。
 
-| 默认话题 | ROS 类型 | 含义 |
-| --- | --- | --- |
-| `/chassis/big_yaw` | `std_msgs/msg/Float32` | 每个有效 A4 发布一次编码器角，rad |
-| `/chassis/big_yaw_online` | `std_msgs/msg/Bool` | 启动 false，有效 A4 后 true；超过 `feedback_timeout`（默认 0.1 s）无有效 A4 后 false；仅变化时发布，reliable + transient_local |
-| `/chassis/nav_intent` | `std_msgs/msg/String` | 每个有效 A4 发布一次 `home` 或 `target`；真车定位导航的意图桥按同名地图标点发送 Nav2 目标 |
+## 导航上行 A4（16 字节，小端 + CRC16/MODBUS，200Hz 非阻塞轮询）
 
-角度和目标话题为 reliable + volatile、depth=20；失联不重复旧值、不补零。协议没有采样时间戳，未规定 A4 频率；接收端以 200 Hz 非阻塞轮询，支持半帧、粘包、噪声和坏帧后逐字节重新同步。跨静默超时的半帧丢弃，CRC 正确但含 NaN/Inf 的 A4 也会丢弃。其他类型的帧不刷新 A4 在线状态。
+```text
+A4 | goal_valid:u8 | yaw_enc:f32 | goal_x:f32 | goal_y:f32 | crc:u16
+ 0         1              2            6           10          14
+```
 
-新版串口节点不再发布 `/chassis/nav_target`。WebUI 的「串口意图导航」开关控制意图桥；连续重复意图不重复下发。没有对应标点时不回退到原始 x/y 或地图原点。编码器角不会自动写入关节状态或 TF。
+- `yaw_enc`：从底盘 `+X` 到云台 `gimbal_nav +X` 的编码器实测角（rad，CCW 为正），发布至 `/chassis/big_yaw`（`std_msgs/msg/Float32`）。
+- `goal_valid` + `(goal_x, goal_y)`：当 `goal_valid != 0` 时，将己方视角场地坐标无条件发布至 `/nav/goal_xy`（`geometry_msgs/msg/PointStamped`，含 `(0, 0)` 无特殊值特判）。
 
-## 启动和联调
+## ROS 话题汇总
+
+| 话题 | 方向 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| `/cmd_vel` | 订阅 | `geometry_msgs/msg/Twist` | `linear.x/y` 为云台系速度，`angular.z` 为**底盘** `wr` |
+| `/chassis/yaw_mode` | 订阅 | `std_msgs/msg/UInt8` | `0=FREE_SPIN / 1=NAV_WR / 2=TUNNEL_DUCK` |
+| `/chassis/pause_tx` | 订阅 | `std_msgs/msg/Bool` | WebUI 操控锁急停（`true` 暂停下行触发看门狗） |
+| `/localization/odometry` | 订阅 | `nav_msgs/msg/Odometry` | 自身坐标 `(self_x, self_y)` |
+| `/chassis/big_yaw` | 发布 | `std_msgs/msg/Float32` | 实测编码器角 `yaw_enc`（rad） |
+| `/nav/goal_xy` | 发布 | `geometry_msgs/msg/PointStamped` | 下位机下发的场地目标坐标 |
+| `/chassis/status_json` | 发布 | `std_msgs/msg/String` | 10Hz 链路状态与收发统计 JSON |
+
+## 构建与测试
 
 ```bash
 cd /home/yang/yang_nav
 source /opt/ros/jazzy/setup.bash
-colcon build --packages-select chassis_comm bringup --symlink-install
-source install/setup.bash
-ros2 launch bringup real.launch.py
-# 独立导航串口节点也默认 /dev/nav、115200；只能一个节点打开该端口：
-# ros2 launch chassis_comm chassis.launch.py
-ros2 topic echo /chassis/big_yaw
-ros2 topic echo /chassis/nav_intent
-ros2 topic echo /chassis/big_yaw_online --qos-durability transient_local
-```
-
-独立 launch 可用 `--show-args` 查看参数；整车参数统一加 `chassis_` 前缀，如 `chassis_yaw_topic:=/chassis/yaw_target`、`chassis_feedback_timeout:=0.1`。端口可覆盖以支持 PTY 联调。`yaw_mode`、`yaw_horizon` 不属于当前导航节点。
-
-`tools/record_bag.py` 录制相对转角输入、过洞模式、A4 地点意图、编码器角和在线状态。测试使用固定参考帧逐字节验证，ROS + Linux PTY 验证转角语义、输入超时、A4 接收、帧过滤、并发收发和串口错误，不访问硬件：
-
-```bash
+colcon build --packages-select chassis_comm --symlink-install
 colcon test --packages-select chassis_comm --event-handlers console_direct+
-colcon test-result --test-result-base build/chassis_comm --verbose
 ```

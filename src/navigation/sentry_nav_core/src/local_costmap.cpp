@@ -93,6 +93,7 @@ void LocalCostmap::resizeMapGrid(float xmin, float xmax, float ymin, float ymax)
   const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
 
   static_base_occ_.assign(n, 0);
+  tunnel_override_allowed_.assign(n, 0);
   static_occ_.assign(n, 0);
   dyn_occ_.assign(n, 0);
   fused_occ_.assign(n, 0);
@@ -235,12 +236,57 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
         unk = 1;
       }
       static_base_occ_[idx] = s_occ;
+      tunnel_override_allowed_[idx] = 0;
       soft_nogo_[idx] = nogo;
       unknown_mask_[idx] = unk;
       tunnel_mask_[idx] = (active && prior_terrain->inTunnelTrigger(wx, wy)) ? 1 : 0;
     }
   }
   if (active) {
+    // Precompute which static OBS cells are flat tunnel-jamb walls eligible for near-field drift override.
+    // General forbidden/no-go OBS regions and vertical elevation cliffs (>=0.14m step over +-0.15m) are NEVER erasable!
+    constexpr float kJambOverrideRadius = 0.55f;
+    const int jamb_rad = std::max(1, static_cast<int>(std::ceil(kJambOverrideRadius / res_)));
+    const float jamb_r2 = kJambOverrideRadius * kJambOverrideRadius;
+    for (int r = 0; r < height_; ++r) {
+      const float wy = origin_y_ + (r + 0.5f) * res_;
+      for (int c = 0; c < width_; ++c) {
+        const size_t idx = static_cast<size_t>(r) * width_ + c;
+        if (!static_base_occ_[idx] || !tunnel_mask_[idx]) continue;
+        const float wx = origin_x_ + (c + 0.5f) * res_;
+
+        // 1. Must sit within 0.55m of an actual TERRAIN_TUNNEL cell (not a distant wall in the 1.0m trigger ring)
+        bool near_tunnel_body = false;
+        for (int dr = -jamb_rad; dr <= jamb_rad && !near_tunnel_body; ++dr) {
+          const float ty = wy + dr * res_;
+          for (int dc = -jamb_rad; dc <= jamb_rad; ++dc) {
+            if ((dr * dr + dc * dc) * res_ * res_ > jamb_r2) continue;
+            if (prior_terrain->labelAt(wx + dc * res_, ty) == TERRAIN_TUNNEL) {
+              near_tunnel_body = true;
+              break;
+            }
+          }
+        }
+        if (!near_tunnel_body) continue;
+
+        // 2. Reject vertical cliffs / step edges (e.g. RMUC 20cm/40cm platform drop-offs flanking tunnels)
+        float z_min = 1e9f;
+        float z_max = -1e9f;
+        const float kCliffOffs[5] = {-0.15f, -0.075f, 0.0f, 0.075f, 0.15f};
+        for (float oy_c : kCliffOffs) {
+          for (float ox_c : kCliffOffs) {
+            const float zc = prior_terrain->groundZAt(wx + ox_c, wy + oy_c, std::numeric_limits<float>::quiet_NaN());
+            if (std::isfinite(zc)) {
+              z_min = std::min(z_min, zc);
+              z_max = std::max(z_max, zc);
+            }
+          }
+        }
+        if (z_max - z_min >= 0.14f) continue;
+
+        tunnel_override_allowed_[idx] = 1;
+      }
+    }
     computeDualSignedEdt(static_base_occ_, static_signed_esdf_);
   } else {
     static_signed_esdf_.assign(static_base_occ_.size(), 10.0f);
@@ -441,6 +487,7 @@ void LocalCostmap::update(double now_s,
       if (last_use_prior_) {
         pt_lab = prior_terrain->labelAt(pm.x(), pm.y());
         if (pt_lab == TERRAIN_FLAT || pt_lab == TERRAIN_SLOPE || pt_lab == TERRAIN_TUNNEL ||
+            pt_lab == TERRAIN_STEP_L1 || pt_lab == TERRAIN_STEP_L2 ||
             pt_lab == TERRAIN_UNDULATION || pt_lab == TERRAIN_FLY_SLOPE) {
           const float z_cad_pt = prior_terrain->groundZAt(pm.x(), pm.y(), z_cad_robot);
           zg = local_floor_z + (z_cad_pt - z_cad_robot);
@@ -589,8 +636,10 @@ void LocalCostmap::update(double now_s,
         }
       }
 
-      // Near-field 3.0m live override: erase ghost shifted prior wall when 3D rays cleanly pass through!
-      if (s_occ && !y_out && wx >= arena_xmin_ && wx <= arena_xmax_ && ray_cleared && !d_occ) {
+      // Near-field 3.0m live override: ONLY erase shifted prior tunnel jamb walls when ducked & rays cleanly pass through!
+      // NEVER erase general annotated static OBS / forbidden zones / vertical elevation cliffs!
+      if (s_occ && ducked && tunnel_override_allowed_[idx] &&
+          !y_out && wx >= arena_xmin_ && wx <= arena_xmax_ && ray_cleared && !d_occ) {
         const float dx = wx - robot_map_xy.x();
         const float dy = wy - robot_map_xy.y();
         if (dx * dx + dy * dy <= near_r2) {

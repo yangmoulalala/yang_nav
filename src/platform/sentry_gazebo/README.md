@@ -1,6 +1,6 @@
 # sentry_gazebo
 
-Gazebo Harmonic 的 RMUL / RMUC 场地与车辆数据源。真车和仿真共用机器人 URDF、`gimbal_nav` 定位参考和 Nav2 纯平移控制，平台之间仅保留传感器数据格式、采样和场地参数差异。
+Gazebo Harmonic 的 RMUL / RMUC 场地与车辆数据源。真车和仿真共用机器人 URDF、`gimbal_nav` 定位参考以及统一控制契约（云台系 XY 平移 + 底盘专属旋转角速度 `wr`，导航不控制云台 yaw），平台之间仅保留传感器数据格式、采样和场地参数差异。
 
 ## 启动
 
@@ -24,9 +24,12 @@ ros2 run sentry_gazebo teleop                        # 终端 3
 | `chassis` | `true` | MCU 速度接口；仅传感器专项回归用 `false` 并直接控制物理底盘 |
 | `generated_dir` | `$SENTRY_GAZEBO_GEN` 或 `/tmp/sentry_gazebo_generated` | 自动生成的 world 和资源环境 |
 
-## 速度与云台
+## 速度、底盘旋转与云台
 
-`/cmd_vel` 与真车普通接口一致：`linear.x/y` 以云台前/左方向为参考，`angular.z` 被忽略。`chassis_sim` 复用 `chassis_comm.CommandState` 的输入检查和 0.3 s 指令看门狗，以 100 Hz 把 XY 转到物理底盘方向，再通过私有 `/sim/chassis_cmd_vel` 驱动 Gazebo 内置 `MecanumDrive`。关节反馈超过 0.1 s 未更新也停车。
+`/cmd_vel` 与真车 `chassis_comm` v2 接口语义一致：
+- `linear.x/y` 为 **`gimbal_nav` 云台系**前/左平移速度（m/s），由 `chassis_sim` 以 100 Hz 结合实测 `yaw_joint` 编码器角实时投影到物理底盘方向；
+- `angular.z` 为 **底盘（`base_link`）旋转角速度 `wr`**（rad/s，CCW 为正），仅在 `/chassis/yaw_mode` 为 `1 (NAV_WR)` 或 `2 (TUNNEL_DUCK)` 时驱动底盘旋转（`yaw_mode == 0` 时若配置了 `free_spin_radps` 参数则模拟底盘自由小陀螺，否则为 `0`）；
+- **导航永远不控制云台旋转**：`chassis_sim` 通过私有 `/sim/chassis_cmd_vel` 驱动 Gazebo 内置 `MecanumDrive`，含 0.3 s 指令看门狗、0.1 s 关节反馈超时保护以及 `/chassis/pause_tx` 急停制动。
 
 云台使用 Gazebo 内置 `JointPositionController` 独立驱动。仅供仿真的控制入口：
 

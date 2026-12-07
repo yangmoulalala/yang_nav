@@ -544,3 +544,134 @@ TEST(NavEngineTest, NoPriorModeSlidesIntoNegativeQuadrants) {
   EXPECT_TRUE(eng.costmap().isCellDynamicOccupied(oc, orow))
       << "No-prior LocalCostmap must track dynamic obstacles in negative quadrants!";
 }
+
+// Path-aware lookahead triggers SLOPE_ALIGN early on TERRAIN_SLOPE only (NOT steps/fly_slope/undulation),
+// and chassis wr ramps smoothly past 1.0 rad/s (never choked at 0.4 rad/s by prev_w=0).
+TEST(NavEngineTest, SlopeLookaheadAlignsOnlySlopeAndUnchokedChassisWr) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  // Real slope at x in [5.0, 7.0], y in [2.5, 5.5] with axis 0 rad
+  eng.terrain().setRect(5.0f, 2.5f, 7.0f, 5.5f, TERRAIN_SLOPE, 0.15f, 1e6f, 0.0f);
+  // Steps / fly_slope / undulation placed elsewhere must stay FREE_CRUISE
+  eng.terrain().setRect(1.0f, 0.5f, 2.5f, 1.8f, TERRAIN_STEP_L1, 0.08f, 1e6f, 0.0f);
+  eng.terrain().setRect(3.0f, 0.5f, 4.5f, 1.8f, TERRAIN_FLY_SLOPE, 0.12f, 1e6f, 0.0f);
+  eng.terrain().setRect(5.0f, 0.5f, 6.5f, 1.8f, TERRAIN_UNDULATION, 0.05f, 1e6f, 0.0f);
+
+  // 1. Standing on STEP_L1 / FLY_SLOPE / UNDULATION -> must remain FREE_CRUISE (yaw_mode=0)
+  for (float x : {1.75f, 3.75f, 5.75f}) {
+    NavStepInput in;
+    in.now_s = 0.5;
+    in.T_odom_gimbal = pose2d(x, 1.15, 0.0);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(x + 0.5f, 1.15f);
+    const NavStepOutput out = eng.step(in);
+    EXPECT_EQ(out.passage_mode, PassageMode::FREE_CRUISE);
+    EXPECT_EQ(out.yaw_mode, YAW_FREE_SPIN);
+  }
+
+  // 2. Approaching TERRAIN_SLOPE from 0.70m before slope foot (x=4.3, slope starts at x=5.0)
+  //    with chassis misaligned by -38 deg (-0.663 rad), while turret sits at arbitrary +1.2 rad!
+  float yaw_base = -0.663f;
+  const float yaw_gimbal = 1.2f;
+  float max_abs_wr = 0.0f;
+  NavStepOutput last_out;
+  for (int i = 0; i < 30; ++i) {
+    NavStepInput in;
+    in.now_s = 2.0 + i * 0.02;
+    in.T_odom_gimbal = pose2d(4.3, 4.0, yaw_gimbal);
+    in.yaw_enc_rad = yaw_gimbal - yaw_base;
+    in.vel_map = Eigen::Vector2f(0.5f, 0.0f);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(8.5f, 4.0f);
+    last_out = eng.step(in);
+    EXPECT_EQ(last_out.passage_mode, PassageMode::SLOPE_ALIGN);
+    EXPECT_EQ(last_out.yaw_mode, YAW_NAV_WR);
+    max_abs_wr = std::max(max_abs_wr, std::abs(last_out.wr_radps));
+    yaw_base += last_out.wr_radps * 0.02f;
+  }
+  EXPECT_GT(max_abs_wr, 1.0f) << "MPPI chassis wr must ramp freely past 0.4 rad/s (prev_w choke fixed)!";
+  EXPECT_LT(std::abs(symmetricYawError90(0.0f, yaw_base)), 0.08f)
+      << "Chassis should converge within ~4.5 deg of 90-deg slope symmetry in 0.6s!";
+}
+
+// Regression for RMUC log 20261207_210439:
+// 1) Elevated TERRAIN_STEP_L1 at tunnel exit must receive 2.5D height compensation (never block tunnel as dyn_occ)
+// 2) Flanking static OBS cliffs and forbidden zones must NEVER be erased by passing 3D LiDAR rays!
+TEST(NavEngineTest, StepL1TunnelExitNotObstacleAndStaticObsCliffsNeverRayErased) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  // Lower flat floor at z=0.18m (y >= 2.2)
+  tg.setRect(0.0f, 2.2f, 12.0f, 8.0f, TERRAIN_FLAT, 0.18f, 1e6f, 0.0f);
+  // Elevated STEP_L1 highland at z=0.357m (y <= 1.9)
+  tg.setRect(0.0f, 0.0f, 12.0f, 1.9f, TERRAIN_STEP_L1, 0.357f, 1e6f, 0.0f);
+  // Flanking vertical OBS cliffs separating lower floor from STEP_L1 highland
+  tg.setRect(0.0f, 1.9f, 5.1f, 2.2f, TERRAIN_OBSTACLE, 0.18f, 1e6f, 0.0f);
+  tg.setRect(5.9f, 1.9f, 12.0f, 2.2f, TERRAIN_OBSTACLE, 0.57f, 1e6f, 0.0f);
+  // 0.80m ramp tunnel connecting lower floor to STEP_L1 highland
+  tg.setRect(5.1f, 1.9f, 5.9f, 2.2f, TERRAIN_TUNNEL, 0.31f, 0.28f, static_cast<float>(M_PI));
+  tg.rebuildTunnelTrigger(1.0f);
+
+  // Robot stands on lower FLAT floor at (5.5, 2.9, z=0.23 -> local_floor_z=0.18),
+  // scanning STEP_L1 ground at y=1.75 (z=0.357) AND firing rays over the flanking OBS cliffs at x=4.6 and x=6.4!
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(5.5, 2.9, 0.0, 0.23);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(7.5f, 0.8f);
+  for (float dx = -0.35f; dx <= 0.35f; dx += 0.05f) {
+    // Tunnel exit STEP_L1 floor points (world y=1.75, world z=0.357 -> pg.z = 0.127)
+    in.cloud_in_gimbal.emplace_back(dx, -1.15f, 0.127f);
+    in.cloud_in_gimbal.emplace_back(dx, -1.10f, 0.127f);
+  }
+  // Rays flying beyond left & right OBS cliffs at y=2.05 (hitting far wall at y=0.5, z=0.357 -> pg.z=0.127)
+  for (float dx = -1.4f; dx <= -0.6f; dx += 0.05f) {
+    in.cloud_in_gimbal.emplace_back(dx, -2.4f, 0.127f);
+  }
+  for (float dx = 0.6f; dx <= 1.4f; dx += 0.05f) {
+    in.cloud_in_gimbal.emplace_back(dx, -2.4f, 0.127f);
+  }
+
+  // Run 2 ticks so dynamic confirmation & passage mode settle
+  eng.step(in);
+  in.now_s = 1.04;
+  const NavStepOutput out = eng.step(in);
+
+  EXPECT_EQ(out.passage_mode, PassageMode::TUNNEL_DUCK);
+  int c_exit = 0, r_exit = 0, c_left = 0, r_left = 0, c_right = 0, r_right = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(5.5f, 1.75f, c_exit, r_exit));
+  ASSERT_TRUE(eng.costmap().worldToCell(4.6f, 2.05f, c_left, r_left));
+  ASSERT_TRUE(eng.costmap().worldToCell(6.4f, 2.05f, c_right, r_right));
+  EXPECT_FALSE(eng.costmap().isCellDynamicOccupied(c_exit, r_exit))
+      << "Elevated STEP_L1 tunnel exit floor must NOT be marked as dynamic obstacle!";
+  EXPECT_TRUE(eng.costmap().isCellOccupied(c_left, r_left, false))
+      << "Left vertical OBS cliff must NEVER be erased by passing LiDAR rays!";
+  EXPECT_TRUE(eng.costmap().isCellOccupied(c_right, r_right, false))
+      << "Right vertical OBS cliff must NEVER be erased by passing LiDAR rays!";
+
+  // Planned global path must pass through the tunnel (x in [5.1, 5.9] when crossing y=2.05) and NEVER cross OBS!
+  ASSERT_GE(out.plan.path.size(), 2u);
+  int obs_crossings = 0;
+  int tunnel_crossings = 0;
+  for (const auto& pt : out.plan.path) {
+    const TerrainLabel lab = tg.labelAt(pt.x(), pt.y());
+    if (lab == TERRAIN_OBSTACLE) ++obs_crossings;
+    if (lab == TERRAIN_TUNNEL) ++tunnel_crossings;
+  }
+  EXPECT_EQ(obs_crossings, 0) << "Global path must NEVER cut across static OBS cliffs!";
+  EXPECT_GT(tunnel_crossings, 0) << "Global path must route cleanly through the open tunnel!";
+}

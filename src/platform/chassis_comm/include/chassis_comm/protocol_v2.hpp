@@ -16,6 +16,10 @@ enum YawModeWire : uint8_t {
 };
 
 /// Downlink A3 (24 bytes): SOF(1) + yaw_mode(1) + vx,vy,wr,x,y(20) + CRC16(2)
+/// Control contract:
+/// - vx_gimbal, vy_gimbal: translational velocity in gimbal_nav frame (m/s).
+/// - wr_radps: CHASSIS (base_link) rotation angular velocity (rad/s, CCW positive).
+/// - Navigation NEVER controls gimbal yaw (even during tunnel/slope traversal).
 struct DownlinkCmd {
   uint8_t yaw_mode = WIRE_FREE_SPIN;
   float vx_gimbal = 0.0f;
