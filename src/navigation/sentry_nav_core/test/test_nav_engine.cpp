@@ -761,6 +761,7 @@ TEST(NavEngineTest, RmucCompositeSlopeTunnelPassesDecisivelyWithoutStalling) {
   cfg.arena_width_m = 16.1f;
   cfg.costmap.arena_length_m = 28.1f;
   cfg.costmap.arena_width_m = 16.1f;
+  cfg.costmap.gimbal_height_m = 0.05f;
   eng.configure(cfg);
   std::string err;
   ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
@@ -807,4 +808,280 @@ TEST(NavEngineTest, RmucCompositeSlopeTunnelPassesDecisivelyWithoutStalling) {
   ASSERT_GT(passage_ticks, 5);
   EXPECT_GT(sum_passage_spd / static_cast<float>(passage_ticks), 1.05f)
       << "Average speed across RMUC slope+tunnel must stay decisive (>1.05 m/s)!";
+}
+
+// Regression for logs/20261207_220659: RMUC y=13.2 narrow corridor (x=14.8->12.2) under 20cm Y-drift
+// must ray-erase the shifted prior south wall (y=12.85..12.90) on the descending ramp instead of double-wall pinching!
+TEST(NavEngineTest, RmucCorridorDrift20cmErasesShiftedPriorWallWithoutPinch) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << terrain_bin;
+  }
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 28.1f;
+  cfg.arena_width_m = 16.1f;
+  cfg.costmap.arena_length_m = 28.1f;
+  cfg.costmap.arena_width_m = 16.1f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+  std::string err;
+  ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+  // Simulate robot at (14.4, 13.15) on the descending ramp with +0.20m Y localization drift:
+  // Real walls are at map y=13.55 (north) and y=12.64 (south), while prior south wall sits at y=12.85..12.90.
+  NavStepInput in;
+  in.now_s = 1.0;
+  const float z_floor_here = eng.terrain().groundZAt(14.4f, 13.15f, 0.29f);
+  in.T_odom_gimbal = pose2d(14.4, 13.15, 0.0, z_floor_here + 0.05f);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(11.07f, 12.94f);
+  in.has_new_cloud = true;
+
+  // Cast dense rays hitting real shifted north wall (y=13.55) and real shifted south wall (y=12.64)
+  // at 12cm above the local descending ramp floor along x in [12.4, 14.8]
+  for (float wx = 12.4f; wx <= 14.8f; wx += 0.02f) {
+    const float z_f = eng.terrain().groundZAt(wx, 13.15f, z_floor_here);
+    const float dz = (z_f + 0.12f) - (z_floor_here + 0.05f);
+    in.cloud_in_gimbal.emplace_back(wx - 14.4f, 13.55f - 13.15f, dz);
+    in.cloud_in_gimbal.emplace_back(wx - 14.4f, 12.64f - 13.15f, dz);
+  }
+
+  // Run 2 ticks so passage_mode enters TUNNEL_DUCK and ray-clearing takes effect
+  eng.step(in);
+  in.now_s = 1.04;
+  const NavStepOutput out = eng.step(in);
+
+  EXPECT_EQ(out.passage_mode, PassageMode::TUNNEL_DUCK);
+  int c_sw = 0, r_sw = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(13.8f, 12.90f, c_sw, r_sw));
+  EXPECT_FALSE(eng.costmap().isCellOccupied(c_sw, r_sw, false))
+      << "Shifted prior south wall at (13.8, 12.90) must be erased by passing 3D rays to prevent double-wall pinch!";
+  // Center of real physical corridor (y=13.10) must have healthy clearance (> 0.08m), NOT pinched <= 0!
+  const float cl_real = eng.costmap().sweptSquareClearance(13.8f, 13.10f, 0.0f, 0.0f);
+  EXPECT_GT(cl_real, 0.08f)
+      << "Real corridor centerline under 20cm Y-drift must remain cleanly passable (not pinched)!";
+  // Even though local MPPI erased the shifted prior south wall at (13.8, 12.90),
+  // global A* MUST strictly preserve immutable static_base_occ_ and never route across TERRAIN_OBSTACLE!
+  ASSERT_GE(out.plan.path.size(), 2u);
+  int obs_crossings = 0;
+  for (const auto& pt : out.plan.path) {
+    if (eng.terrain().labelAt(pt.x(), pt.y()) == TERRAIN_OBSTACLE) ++obs_crossings;
+  }
+  EXPECT_EQ(obs_crossings, 0)
+      << "Global path must NEVER cross static TERRAIN_OBSTACLE even when near-field drift override is active!";
+
+  // Stronger decoupling check: even with goal directly across the ray-erased wall (y=12.40),
+  // AlwaysPlanAStar must route around and NEVER punch through the erased wall at (13.8, 12.90)!
+  in.now_s = 1.40;
+  in.goal_xy = Eigen::Vector2f(13.8f, 12.40f);
+  const NavStepOutput out_across = eng.step(in);
+  EXPECT_FALSE(eng.costmap().isCellOccupied(c_sw, r_sw, false));
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(c_sw, r_sw));
+  int obs_crossings_across = 0;
+  for (const auto& pt : out_across.plan.path) {
+    if (eng.terrain().labelAt(pt.x(), pt.y()) == TERRAIN_OBSTACLE) ++obs_crossings_across;
+  }
+  EXPECT_EQ(obs_crossings_across, 0)
+      << "Global A* must NEVER punch through a ray-erased corridor wall even when goal sits directly behind it!";
+}
+
+// Regression for logs/20261207_225510:
+// Approaching RMUC tunnel_5 from (11.50, 12.75) toward STEP_L2 goal (7.53, 12.17) enters TUNNEL_DUCK
+// while LiDAR rays pass over the 19cm bare cliff at x=12.25..12.50, y=13.70..13.90.
+// Neither local costmap nor global A* may erase or cut across that cliff/forbidden zone!
+TEST(NavEngineTest, Rmuc225510GlobalPathNeverCutsAcrossBareCliffInTunnelDuck) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << terrain_bin;
+  }
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 28.1f;
+  cfg.arena_width_m = 16.1f;
+  cfg.costmap.arena_length_m = 28.1f;
+  cfg.costmap.arena_width_m = 16.1f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+  std::string err;
+  ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  const float rx = 11.50f, ry = 12.75f;
+  const float z_floor_here = eng.terrain().groundZAt(rx, ry, 0.15f);
+  in.T_odom_gimbal = pose2d(rx, ry, 0.0, z_floor_here + 0.05f);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(7.53f, 12.17f);
+  in.has_new_cloud = true;
+
+  // Cast dense LiDAR rays flying over the 19cm cliff at (12.20..12.55, 13.70..13.90) toward far north wall (y=14.9)
+  for (float tx = 12.10f; tx <= 13.20f; tx += 0.03f) {
+    in.cloud_in_gimbal.emplace_back(tx - rx, 14.90f - ry, 0.16f);
+    in.cloud_in_gimbal.emplace_back(tx - rx, 14.80f - ry, 0.12f);
+  }
+
+  // Step across multiple replan intervals so TUNNEL_DUCK activates and A* replans with live rays
+  NavStepOutput out;
+  for (int i = 0; i < 6; ++i) {
+    in.now_s = 1.0 + i * 0.25;
+    out = eng.step(in);
+  }
+
+  EXPECT_EQ(out.passage_mode, PassageMode::TUNNEL_DUCK);
+  int c_cliff = 0, r_cliff = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(12.35f, 13.80f, c_cliff, r_cliff));
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(c_cliff, r_cliff));
+  EXPECT_TRUE(eng.costmap().isCellOccupied(c_cliff, r_cliff, false))
+      << "Bare 19cm vertical cliff at (12.35, 13.80) must NEVER be ray-erased even in TUNNEL_DUCK!";
+
+  ASSERT_GE(out.plan.path.size(), 10u);
+  int obs_crossings = 0;
+  float max_x = -1e9f;
+  for (const auto& pt : out.plan.path) {
+    if (eng.terrain().labelAt(pt.x(), pt.y()) == TERRAIN_OBSTACLE) ++obs_crossings;
+    max_x = std::max(max_x, pt.x());
+  }
+  EXPECT_EQ(obs_crossings, 0)
+      << "Global path must NEVER cut across RMUC forbidden/cliff zone at (12.3, 13.7..13.9)!";
+  EXPECT_GT(max_x, 14.5f)
+      << "Global path must take the legal east ramp/tunnel loop to reach elevated STEP_L2 goal!";
+}
+
+// Regression for logs/20261207_231729 (Ep5, tunnel_4 @ (18.64, 12.62)):
+// Real MID-360 optical center sits at (+0.056, -0.164, +0.137) in gimbal_nav (0.187m above floor).
+// With +20cm X drift at tunnel_4 (real walls x=18.45 / x=19.24 vs prior east wall x=19.05),
+// rays from true LiDAR origin hitting the downhill slope & real east wall must erase shifted x=19.05
+// so MPPI drives decisively southward into tunnel_4 instead of stalling for 10s!
+TEST(NavEngineTest, Rmuc231729Tunnel4TrueLidarOriginErasesShiftedEastWall) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << terrain_bin;
+  }
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 28.1f;
+  cfg.arena_width_m = 16.1f;
+  cfg.costmap.arena_length_m = 28.1f;
+  cfg.costmap.arena_width_m = 16.1f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+  std::string err;
+  ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+  const float rx = 18.83f, ry = 13.23f;
+  const float z_floor = eng.terrain().groundZAt(rx, ry, 0.346f);
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(rx, ry, 0.0, z_floor + 0.05f);
+  in.sensor_origin_in_gimbal = Eigen::Vector3f(0.056f, -0.164f, 0.137f);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(19.92f, 10.52f);
+  in.has_new_cloud = true;
+
+  // Real shifted tunnel_4 walls (x=18.45 west, x=19.24 east) + downhill slope floor beyond (19.05, 12.60)
+  for (float wy = 12.45f; wy <= 12.78f; wy += 0.02f) {
+    const float zf = eng.terrain().groundZAt(18.65f, wy, z_floor);
+    const float dz = (zf + 0.14f) - (z_floor + 0.05f);
+    in.cloud_in_gimbal.emplace_back(18.45f - rx, wy - ry, dz);
+    in.cloud_in_gimbal.emplace_back(19.24f - rx, wy - ry, dz);
+  }
+  // Downhill slope rays passing through shifted prior east wall x=19.05..19.12 at y=12.45..12.75
+  for (float wx = 19.08f; wx <= 19.32f; wx += 0.02f) {
+    for (float wy = 11.80f; wy <= 12.39f; wy += 0.05f) {
+      const float zf = eng.terrain().groundZAt(wx, wy, z_floor - 0.12f);
+      const float dz = zf - (z_floor + 0.05f);
+      in.cloud_in_gimbal.emplace_back(wx - rx, wy - ry, dz);
+    }
+  }
+
+  eng.step(in);
+  NavStepOutput out;
+  for (int i = 1; i <= 10; ++i) {
+    in.now_s = 1.0 + i * 0.04;
+    out = eng.step(in);
+    in.vel_map = Eigen::Vector2f(out.vx_gimbal, out.vy_gimbal);
+  }
+
+  EXPECT_EQ(out.passage_mode, PassageMode::TUNNEL_DUCK);
+  int ce = 0, re = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(19.06f, 12.60f, ce, re));
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(ce, re))
+      << "Global static prior must stay intact!";
+  EXPECT_FALSE(eng.costmap().isCellOccupied(ce, re, false))
+      << "Shifted prior east wall at (19.06, 12.60) must be erased by rays from true MID-360 origin!";
+  EXPECT_LT(out.vy_gimbal, -0.50f)
+      << "MPPI must drive decisively southward into tunnel_4 (vy < -0.50 m/s), not stall! cl="
+      << out.min_clearance_m << " vx=" << out.vx_gimbal
+      << " cl_center=" << eng.costmap().sweptSquareClearance(18.84f, 12.70f, 0.0f, 0.0f)
+      << " cl_entry=" << eng.costmap().sweptSquareClearance(18.84f, 12.85f, 0.0f, 0.0f);
+}
+
+// Regression for logs/20261207_231729 (Ep1/Ep2, tunnel_5 @ (13.44, 13.33)):
+// Under 10cm Y drift (real north wall y=13.60, real south wall y=12.82 vs prior south y=12.90)
+// and 1-cell quantization jitter, MPPI must keep driving decisively eastward instead of braking/reversing!
+TEST(NavEngineTest, Rmuc231729Tunnel5MaintainsDecisiveSpeedUnder10cmDriftAndJitter) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << terrain_bin;
+  }
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 28.1f;
+  cfg.arena_width_m = 16.1f;
+  cfg.costmap.arena_length_m = 28.1f;
+  cfg.costmap.arena_width_m = 16.1f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+  std::string err;
+  ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+  const float rx = 13.45f, ry = 13.28f;
+  const float z_floor = eng.terrain().groundZAt(rx, ry, 0.145f);
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(rx, ry, 0.0, z_floor + 0.05f);
+  in.sensor_origin_in_gimbal = Eigen::Vector3f(0.056f, -0.164f, 0.137f);
+  in.vel_map = Eigen::Vector2f(0.6f, 0.0f);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(16.50f, 13.10f);
+  in.has_new_cloud = true;
+
+  NavStepOutput out;
+  Eigen::Vector2f pos(rx, ry);
+  for (int i = 0; i < 15; ++i) {
+    in.now_s = 1.0 + i * 0.04;
+    const float zf_r = eng.terrain().groundZAt(pos.x(), pos.y(), z_floor);
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0, zf_r + 0.05f);
+    in.cloud_in_gimbal.clear();
+    // Real shifted walls (y=13.60 north, y=12.82 south -> 0.78m real gap, 8-10cm Y drift!)
+    // plus open-exit rays beyond x=14.8 hitting the east arena floor/wall (as in real Gazebo!)
+    for (float wx = 12.80f; wx <= 14.70f; wx += 0.02f) {
+      const float zf = eng.terrain().groundZAt(wx, 13.25f, zf_r);
+      const float dz = (zf + 0.13f) - (zf_r + 0.05f);
+      in.cloud_in_gimbal.emplace_back(wx - pos.x(), 13.60f - pos.y(), dz);
+      in.cloud_in_gimbal.emplace_back(wx - pos.x(), 12.82f - pos.y(), dz);
+    }
+    for (float wy = 12.82f; wy <= 13.58f; wy += 0.03f) {
+      const float zf_exit = eng.terrain().groundZAt(17.20f, wy, 0.34f);
+      const float dz = (zf_exit + 0.12f) - (zf_r + 0.05f);
+      in.cloud_in_gimbal.emplace_back(17.20f - pos.x(), wy - pos.y(), dz);
+    }
+    out = eng.step(in);
+    in.vel_map = Eigen::Vector2f(out.vx_gimbal, out.vy_gimbal);
+    pos += in.vel_map * 0.04f;
+  }
+
+  EXPECT_EQ(out.passage_mode, PassageMode::TUNNEL_DUCK);
+  int cs = 0, rs = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(13.80f, 12.90f, cs, rs));
+  EXPECT_FALSE(eng.costmap().isCellOccupied(cs, rs, false))
+      << "8-10cm drifted prior south wall at (13.80, 12.90) must be ray-erased!";
+  EXPECT_GT(out.vx_gimbal, 1.20f)
+      << "MPPI must drive decisively fast eastward through tunnel_5 (>1.20 m/s), never stall or crawl! vy="
+      << out.vy_gimbal << " cl=" << out.min_clearance_m
+      << " mppi_end=(" << out.mppi.best_trajectory.back().x() << "," << out.mppi.best_trajectory.back().y() << ")"
+      << " cl_138=" << eng.costmap().sweptSquareClearance(13.8f, 13.21f, 0.0f, 0.0f)
+      << " cl_142=" << eng.costmap().sweptSquareClearance(14.2f, 13.21f, 0.0f, 0.0f)
+      << " cl_144=" << eng.costmap().sweptSquareClearance(14.4f, 13.21f, 0.0f, 0.0f);
 }
