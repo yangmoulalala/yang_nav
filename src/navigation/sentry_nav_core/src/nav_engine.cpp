@@ -74,7 +74,7 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
     c.mppi.noise_std_vy = ct["noise_std_vy"].as<float>(0.45f);
     c.mppi.noise_std_wr = ct["noise_std_wr"].as<float>(0.80f);
     c.mppi.max_vel_xy_mps = ct["max_vel_xy_mps"].as<float>(2.2f);
-    c.mppi.tunnel_max_vel_mps = ct["tunnel_max_vel_mps"].as<float>(1.5f);
+    c.mppi.tunnel_max_vel_mps = ct["tunnel_max_vel_mps"].as<float>(1.8f);
     c.mppi.slope_max_vel_mps = ct["slope_max_vel_mps"].as<float>(1.8f);
     c.mppi.max_acc_xy_mps2 = ct["max_acc_xy_mps2"].as<float>(4.0f);
     c.mppi.max_wr_radps = ct["max_wr_radps"].as<float>(2.8f);

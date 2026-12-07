@@ -205,10 +205,21 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       const bool sp_in_ram_zone = ram_active && (d_goal <= ram_radius);
       if (!sp_in_ram_zone) {
         const float cur_cl = costmap.sweptSquareClearance(sp.x(), sp.y(), syaw, spin_sweep);
-        if (cur_cl < 0.0f) {
+        const float seed_thresh = (in.mode == PassageMode::TUNNEL_DUCK) ? -0.025f : 0.0f;
+        if (cur_cl < seed_thresh) {
           const Eigen::Vector2f grad = costmap.signedGradient(sp.x(), sp.y());
           if (grad.norm() > 0.05f) {
-            v_des = 0.4f * v_des + 0.6f * grad.normalized() * std::min(vmax, 0.55f);
+            const Eigen::Vector2f gdir = grad.normalized();
+            if (in.mode == PassageMode::TUNNEL_DUCK && cur_cl > -0.06f) {
+              // Grazing a tunnel side wall: strip any velocity component into the wall and add lateral centering
+              // push WITHOUT slashing axial tunnel exit speed!
+              const float vn = v_des.dot(gdir);
+              if (vn < 0.0f) v_des -= vn * gdir;
+              v_des += gdir * std::min(0.45f, 0.15f + 6.0f * (seed_thresh - cur_cl));
+              if (v_des.norm() > vmax) v_des = v_des.normalized() * vmax;
+            } else {
+              v_des = 0.4f * v_des + 0.6f * gdir * std::min(vmax, 0.55f);
+            }
           }
         }
       }
@@ -371,11 +382,15 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
 
   const auto& moving_obs = costmap.movingObstacles();
   const float r_pred_robot = (in.mode == PassageMode::FREE_CRUISE) ? 0.42f : 0.31f;
-  // In TUNNEL_DUCK, relax prior path lateral pull so real physical ESDF tunnel walls self-center the robot
-  // cleanly even under 25-35cm tunnel construction error, and keep safe_margin inside the 0.80m tunnel's
-  // physical centerline clearance (~0.08-0.10m) so the centerline stays penalty-free!
+  // In TUNNEL_DUCK:
+  // - Relax prior path lateral pull so narrow-chute ESDF self-centers cleanly even under localization drift.
+  // - Allow a 3cm soft terrain-graze tolerance (cl in [-0.030, +0.045]m) with gentle canyon-centering cost
+  //   and boosted forward progress (1.5x) so minor wall contact/grid jitter NEVER causes hesitation or crawling!
+  // - Disable moving dynamic obstacle avoidance inside tunnels (only the narrow terrain walls matter here).
   const float w_path_eff = (in.mode == PassageMode::TUNNEL_DUCK) ? (0.25f * cfg_.weight_path) : cfg_.weight_path;
-  const float safe_margin = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.055f : 0.14f;
+  const float w_prog_eff = (in.mode == PassageMode::TUNNEL_DUCK) ? (1.5f * cfg_.weight_progress) : cfg_.weight_progress;
+  const float safe_margin = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.045f : 0.14f;
+  const float graze_tol = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.030f : 0.0f;
 
   #pragma omp parallel for schedule(static) num_threads(4)
   for (int k = 0; k < total_rollouts; ++k) {
@@ -412,27 +427,35 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       const bool in_ram_zone = ram_active && ((p - goal_xy).norm() <= ram_radius);
       const float cl = costmap.sweptSquareClearance(p.x(), p.y(), yaw, spin_sweep);
       if (!in_ram_zone) {
-        if (cl < 0.0f) {
-          // Inside obstacle: strong continuous linear+quadratic penalty pushing smoothly outward along gradient!
-          J += cfg_.weight_obstacle * (20.0f + 160.0f * (-cl) + 400.0f * cl * cl) * dt;
+        const float margin_scale = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.16f : 1.0f;
+        const float hard_thresh = -graze_tol;
+        if (cl < hard_thresh) {
+          // Genuine wall collision beyond allowable light graze: continuous at cl = hard_thresh, steep ramp!
+          const float deep = hard_thresh - cl;
+          const float lin_k = (in.mode == PassageMode::TUNNEL_DUCK) ? 130.0f : 220.0f;
+          const float quad_k = (in.mode == PassageMode::TUNNEL_DUCK) ? 1800.0f : 2400.0f;
+          J += cfg_.weight_obstacle * (margin_scale + lin_k * deep + quad_k * deep * deep) * dt;
         } else if (cl < safe_margin) {
-          const float pen = (safe_margin - cl) / safe_margin;
-          J += cfg_.weight_obstacle * (pen * pen) * dt;
-          // Directional anti-ramming: only brake closing velocity INTO the obstacle along -grad(ESDF),
-          // NEVER brake longitudinal speed parallel to narrow tunnel/slope walls!
-          const Eigen::Vector2f grad = costmap.signedGradient(p.x(), p.y());
-          const float gn = grad.norm();
-          if (gn > 0.05f) {
-            const float v_into = std::max(0.0f, -u.head<2>().dot(grad / gn));
-            const float allowed_v_into = vmax * std::clamp(cl / safe_margin, 0.15f, 1.0f);
-            if (v_into > allowed_v_into) {
-              J += 12.0f * (v_into - allowed_v_into) * (v_into - allowed_v_into) * dt;
+          const float span = std::max(0.01f, safe_margin - hard_thresh);
+          const float pen = (safe_margin - cl) / span;
+          J += cfg_.weight_obstacle * margin_scale * (pen * pen) * dt;
+          // Directional anti-ramming only outside TUNNEL_DUCK (inside tunnels, the soft canyon gradient
+          // centers laterally cleanly without injecting axial/braking hesitation!)
+          if (in.mode != PassageMode::TUNNEL_DUCK) {
+            const Eigen::Vector2f grad = costmap.signedGradient(p.x(), p.y());
+            const float gn = grad.norm();
+            if (gn > 0.05f) {
+              const float v_into = std::max(0.0f, -u.head<2>().dot(grad / gn));
+              const float allowed_v_into = vmax * std::clamp(cl / safe_margin, 0.15f, 1.0f);
+              if (v_into > allowed_v_into) {
+                J += 12.0f * (v_into - allowed_v_into) * (v_into - allowed_v_into) * dt;
+              }
             }
           }
         }
 
-        // 2b. Time-indexed predictive avoidance of moving dynamic obstacles (oncoming enemy robots!)
-        if (!moving_obs.empty()) {
+        // 2b. Time-indexed predictive avoidance of moving dynamic obstacles (disabled inside TUNNEL_DUCK!)
+        if (!moving_obs.empty() && in.mode != PassageMode::TUNNEL_DUCK) {
           const float pred_t = static_cast<float>(t + 1) * dt;
           for (const auto& mo : moving_obs) {
             if (mo.vel.squaredNorm() < 0.04f) continue;
@@ -470,7 +493,7 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     // 5. Terminal progress toward lookahead / goal
     const float rem = (final_look - p).norm();
     const float rem_goal = (goal_xy - p).norm();
-    J += cfg_.weight_progress * (rem + 0.5f * rem_goal);
+    J += w_prog_eff * (rem + 0.5f * rem_goal);
     costs[k] = J;
   }
 

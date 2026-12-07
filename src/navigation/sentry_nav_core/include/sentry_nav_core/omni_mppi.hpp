@@ -33,7 +33,7 @@ struct MppiConfig {
   float noise_std_vy = 0.45f;
   float noise_std_wr = 0.80f;
   float max_vel_xy_mps = 2.2f;
-  float tunnel_max_vel_mps = 1.5f;
+  float tunnel_max_vel_mps = 1.8f;
   float slope_max_vel_mps = 1.8f;
   float max_acc_xy_mps2 = 4.0f;
   float max_wr_radps = 2.8f;

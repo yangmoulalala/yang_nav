@@ -96,7 +96,7 @@ controller:
   noise_std_vy: 0.45              # Y 方向速度采样标准差 (m/s)
   noise_std_wr: 0.80              # 3-DOF 模式角速度采样标准差 (rad/s)
   max_vel_xy_mps: 2.2             # 普通平地最大平移速度 (m/s)
-  tunnel_max_vel_mps: 1.5         # 过洞最大平移速度 (m/s)（决绝冲洞，坡洞复合时自动提至 slope_max_vel_mps）
+  tunnel_max_vel_mps: 1.8         # 过洞最大平移速度 (m/s)（决绝高速穿出窄洞，不降速拖沓）
   slope_max_vel_mps: 1.8          # 上坡最大平移速度 (m/s)
   max_acc_xy_mps2: 4.0            # 世界固定系最大平移加速度 (m/s^2)
   max_wr_radps: 2.8               # 底盘最大控制角速度 (rad/s)
