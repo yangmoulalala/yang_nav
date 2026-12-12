@@ -250,17 +250,20 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
     }
   }
   if (active) {
-    // Precompute which static OBS cells inside tunnel_mask_ are eligible for near-field MPPI drift override:
-    // (a) Flat tunnel-jamb walls within 0.55m of TERRAIN_TUNNEL (no passable-floor elevation cliff), OR
-    // (b) Physical raised side walls (up to 0.25m deep) bounding a narrow tunnel/slope corridor (0.50~1.25m wide)
-    //     inside tunnel_mask_ (NEVER bare elevation cliffs without a raised wall, NEVER non-corridor shelves!).
+    // Precompute which static OBS cells are eligible for near-field MPPI drift override:
+    // (a) Flat/raised tunnel-jamb walls near TERRAIN_TUNNEL inside tunnel_mask_, OR
+    // (b) Physical raised side walls bounding a narrow passable corridor (0.50~1.25m in tunnel_mask_ for
+    //     tunnel/slope or 0.50~1.05m tight entry chute; 0.50~0.95m tight corridor face outside tunnel_mask_)
+    //     so 8-20cm localization drift never double-wall-pinches a narrow corridor below chassis width.
+    // Bare elevation cliffs (without a raised physical wall) and non-corridor walls are NEVER erasable.
     // Note: Global AlwaysPlanAStar ALWAYS uses immutable static_base_occ_ and never sees any ray-erased walls.
     constexpr float kJambOverrideRadius = 0.55f;
-    const int jamb_rad = std::max(1, static_cast<int>(std::ceil(kJambOverrideRadius / res_)));
-    const float jamb_r2 = kJambOverrideRadius * kJambOverrideRadius;
     const int max_wall_depth_cells = std::max(1, static_cast<int>(std::round(0.25f / res_)));
+    const int tight_wall_depth_cells = std::max(1, static_cast<int>(std::round(0.15f / res_)));
     const int min_corridor_cells = std::max(2, static_cast<int>(std::floor(0.50f / res_)));
     const int max_corridor_cells = std::max(min_corridor_cells + 1, static_cast<int>(std::ceil(1.25f / res_)));
+    const int max_chute_cells = std::max(min_corridor_cells + 1, static_cast<int>(std::ceil(1.05f / res_)));
+    const int max_tight_corridor_cells = std::max(min_corridor_cells + 1, static_cast<int>(std::ceil(0.95f / res_)));
     static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
     static constexpr float kCliffOffs[5] = {-0.20f, -0.10f, 0.0f, 0.10f, 0.20f};
 
@@ -268,7 +271,29 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
       const float wy = origin_y_ + (r + 0.5f) * res_;
       for (int c = 0; c < width_; ++c) {
         const size_t idx = static_cast<size_t>(r) * width_ + c;
-        if (!static_base_occ_[idx] || !tunnel_mask_[idx]) continue;
+        if (!static_base_occ_[idx]) continue;
+        const bool in_tmask = (tunnel_mask_[idx] != 0);
+        const int depth_lim = in_tmask ? max_wall_depth_cells : tight_wall_depth_cells;
+
+        // Fast reject deep interior obstacle cells that don't face any free corridor within depth_lim
+        bool near_free = false;
+        if (in_tmask) {
+          near_free = true;
+        } else {
+          for (const auto& dir : kDirs) {
+            for (int s = 1; s <= depth_lim; ++s) {
+              const int nc = c + dir[0] * s;
+              const int nr = r + dir[1] * s;
+              if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) break;
+              if (!static_base_occ_[static_cast<size_t>(nr) * width_ + nc]) {
+                near_free = true;
+                break;
+              }
+            }
+            if (near_free) break;
+          }
+        }
+        if (!near_free) continue;
         const float wx = origin_x_ + (c + 0.5f) * res_;
 
         // Inspect local elevation profile: distinguish flat walls, raised physical walls, and bare drop-off cliffs.
@@ -299,11 +324,12 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
         // Bare elevation cliff / drop-off (no physical wall rising above upper floor): NEVER erasable!
         if (has_elev_cliff && !is_raised_physical_wall) continue;
 
-        // Case (b): Side wall bounding a narrow tunnel/slope corridor (0.50~1.25m passable span to opposite wall)
+        // Case (b): Side wall bounding a narrow corridor (passable span between two opposing walls)
         bool bounds_narrow_corridor = false;
+        const int span_cap = in_tmask ? max_corridor_cells : max_tight_corridor_cells;
         for (const auto& dir : kDirs) {
           int entry_step = -1;
-          for (int s = 1; s <= max_wall_depth_cells; ++s) {
+          for (int s = 1; s <= depth_lim; ++s) {
             const int nc = c + dir[0] * s;
             const int nr = r + dir[1] * s;
             if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) break;
@@ -316,31 +342,44 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
           int span = 0;
           bool hit_opposite_wall = false;
           bool span_has_tunnel_or_slope = false;
-          for (int s = entry_step; s <= entry_step + max_corridor_cells; ++s) {
+          bool span_has_unknown = false;
+          for (int s = entry_step; s <= entry_step + span_cap; ++s) {
             const int nc = c + dir[0] * s;
             const int nr = r + dir[1] * s;
             if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) break;
             if (static_base_occ_[static_cast<size_t>(nr) * width_ + nc]) {
-              hit_opposite_wall = (span >= min_corridor_cells && span <= max_corridor_cells);
+              hit_opposite_wall = (span >= min_corridor_cells && span <= span_cap);
               break;
             }
             const float sx = origin_x_ + (nc + 0.5f) * res_;
             const float sy = origin_y_ + (nr + 0.5f) * res_;
             const TerrainLabel slab = prior_terrain->labelAt(sx, sy);
+            if (slab == TERRAIN_UNKNOWN) {
+              span_has_unknown = true;
+              break;
+            }
             if (slab == TERRAIN_TUNNEL || slab == TERRAIN_SLOPE) {
               span_has_tunnel_or_slope = true;
             }
             ++span;
           }
-          if (hit_opposite_wall && span_has_tunnel_or_slope) {
-            bounds_narrow_corridor = true;
-            break;
+          if (hit_opposite_wall && !span_has_unknown) {
+            if (in_tmask) {
+              if (span_has_tunnel_or_slope || span <= max_chute_cells) {
+                bounds_narrow_corridor = true;
+                break;
+              }
+            } else if (span <= max_tight_corridor_cells) {
+              bounds_narrow_corridor = true;
+              break;
+            }
           }
         }
         if (bounds_narrow_corridor) {
           tunnel_override_allowed_[idx] = 1;
           continue;
         }
+        if (!in_tmask) continue;
 
         // Case (a): Tunnel-jamb wall near actual TERRAIN_TUNNEL:
         // - Flat tunnel jambs (no elevation cliff): within 0.55m of TERRAIN_TUNNEL
@@ -433,6 +472,12 @@ void LocalCostmap::updateMovingObstacleTracks(double now_s, const Eigen::Vector2
       if (cnt >= 3 && cnt <= 200) {
         MovingObstacle ob;
         ob.pos = Eigen::Vector2f(sx / cnt, sy / cnt);
+        // Reject drifted static-wall slivers hugging known prior walls: a real robot (radius >= 0.25m)
+        // cannot have its center within 0.22m of an immutable static wall, whereas 8-15cm SLAM drift
+        // produces 1-cell wall-edge strips whose visible centroid slides rapidly as viewing angle changes!
+        if (last_use_prior_ && staticSignedDistance(ob.pos.x(), ob.pos.y()) < 0.22f) {
+          continue;
+        }
         ob.radius_m = std::clamp(0.5f * std::hypot(maxx - minx, maxy - miny) + 0.08f, 0.16f, 0.45f);
         cur_clusters.push_back(ob);
       }
@@ -484,7 +529,8 @@ void LocalCostmap::update(double now_s,
                           bool ducked,
                           bool ingest_new_cloud,
                           const Eigen::Isometry3d* T_odom_gimbal_cloud,
-                          const Eigen::Vector3f& sensor_origin_in_gimbal) {
+                          const Eigen::Vector3f& sensor_origin_in_gimbal,
+                          bool allow_corridor_override) {
   if (width_ <= 0 || height_ <= 0) return;
 
   last_use_prior_ = (use_prior && prior_terrain && !prior_terrain->empty());
@@ -750,9 +796,10 @@ void LocalCostmap::update(double now_s,
         }
       }
 
-      // Near-field 3.0m live override: ONLY erase shifted prior tunnel jamb walls when ducked & rays cleanly pass through!
-      // NEVER erase general annotated static OBS / forbidden zones / vertical elevation cliffs!
-      if (s_occ && ducked && tunnel_override_allowed_[idx] &&
+      // Near-field 3.0m live override: erase shifted prior tunnel/narrow-corridor physical walls when
+      // entering/traversing in 3-DOF passage modes (TUNNEL_DUCK or SLOPE_ALIGN) and rays cleanly pass through!
+      // NEVER erase bare vertical elevation cliffs or general annotated static OBS / forbidden zones!
+      if (s_occ && (ducked || allow_corridor_override) && tunnel_override_allowed_[idx] &&
           !y_out && wx >= arena_xmin_ && wx <= arena_xmax_ && ray_cleared && !d_occ) {
         const float dx = wx - robot_map_xy.x();
         const float dy = wy - robot_map_xy.y();

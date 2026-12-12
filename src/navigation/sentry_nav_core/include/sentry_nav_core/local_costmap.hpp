@@ -66,7 +66,8 @@ public:
               bool ducked,
               bool ingest_new_cloud = true,
               const Eigen::Isometry3d* T_odom_gimbal_cloud = nullptr,
-              const Eigen::Vector3f& sensor_origin_in_gimbal = Eigen::Vector3f::Zero());
+              const Eigen::Vector3f& sensor_origin_in_gimbal = Eigen::Vector3f::Zero(),
+              bool allow_corridor_override = false);
 
   int width() const { return width_; }
   int height() const { return height_; }
