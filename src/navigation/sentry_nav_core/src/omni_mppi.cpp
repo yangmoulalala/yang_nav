@@ -322,11 +322,16 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
                                  ? std::min(cfg_.noise_std_wr, std::max(0.25f, 0.45f * eff_max_wr))
                                  : cfg_.noise_std_wr;
 
-  // Reference path target points & travel-aligned passage axis (snaps 90-deg symmetric prior axis to path tangent
-  // so PCA-axis flips never misalign longitudinal vs lateral decomposition!)
+  // Reference path cumulative arc-length & local travel-aligned passage axis
+  // (use short 0.8m local lookahead for travel_dir so U-turn hairpins never flip longitudinal/lateral axis!)
   const size_t path_end = path.size() - 1;
-  const Eigen::Vector2f final_look = findLookahead(in.pos_map, closest_i, std::min(dist_to_goal, vmax * H * dt));
-  Eigen::Vector2f travel_dir = final_look - in.pos_map;
+  std::vector<float> path_s(path.size(), 0.0f);
+  for (size_t i = 1; i < path.size(); ++i) {
+    path_s[i] = path_s[i - 1] + (path[i] - path[i - 1]).norm();
+  }
+  const float total_path_s = path_s.back();
+  const Eigen::Vector2f axis_look = findLookahead(in.pos_map, closest_i, std::min(dist_to_goal, 0.80f));
+  Eigen::Vector2f travel_dir = axis_look - in.pos_map;
   float travel_axis_rad = in.target_axis_rad;
   if (travel_dir.norm() > 1e-3f) {
     const float path_ang = std::atan2(travel_dir.y(), travel_dir.x());
@@ -389,7 +394,13 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
   // - Disable moving dynamic obstacle avoidance inside tunnels (only the narrow terrain walls matter here).
   const float w_path_eff = (in.mode == PassageMode::TUNNEL_DUCK) ? (0.25f * cfg_.weight_path) : cfg_.weight_path;
   const float w_prog_eff = (in.mode == PassageMode::TUNNEL_DUCK) ? (1.5f * cfg_.weight_progress) : cfg_.weight_progress;
-  const float safe_margin = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.045f : 0.14f;
+  // Keep positive-clearance soft repulsion strictly below progress gain so physically passable (cl > 0)
+  // corridors never form an entry barrier, while hard collision (cl < 0) remains steeply penalized.
+  // In SLOPE_ALIGN (3-DOF aligned square chassis), a 0.75-0.80m narrow corridor has ~0.073-0.078m centerline
+  // clearance, so keep safe_margin = 0.055m so centered entry is penalty-free and anti-ramming never brakes at mouths.
+  const float safe_margin = (in.mode == PassageMode::TUNNEL_DUCK)
+                                ? 0.045f
+                                : ((in.mode == PassageMode::SLOPE_ALIGN) ? 0.055f : 0.09f);
   const float graze_tol = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.030f : 0.0f;
 
   #pragma omp parallel for schedule(static) num_threads(4)
@@ -401,20 +412,20 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     float J = 0.0f;
     size_t local_idx = closest_i;
 
+    float best_pd2 = (path[local_idx] - p).squaredNorm();
     for (int t = 0; t < H; ++t) {
       const Eigen::Vector3f u = all_u[static_cast<size_t>(k) * H + t];
       p += u.head<2>() * dt;
       yaw += u.z() * dt;
 
-      // Advance local path index cheaply
-      float best_pd2 = (path[local_idx] - p).squaredNorm();
-      while (local_idx < path_end) {
-        const float nd2 = (path[local_idx + 1] - p).squaredNorm();
+      // Advance local path index smoothly within a small local window (prevents teleporting across U-turn walls!)
+      best_pd2 = (path[local_idx] - p).squaredNorm();
+      const size_t search_lim = std::min(path_end, local_idx + 4);
+      for (size_t cand_i = local_idx + 1; cand_i <= search_lim; ++cand_i) {
+        const float nd2 = (path[cand_i] - p).squaredNorm();
         if (nd2 <= best_pd2) {
           best_pd2 = nd2;
-          ++local_idx;
-        } else {
-          break;
+          local_idx = cand_i;
         }
       }
 
@@ -427,7 +438,7 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       const bool in_ram_zone = ram_active && ((p - goal_xy).norm() <= ram_radius);
       const float cl = costmap.sweptSquareClearance(p.x(), p.y(), yaw, spin_sweep);
       if (!in_ram_zone) {
-        const float margin_scale = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.16f : 1.0f;
+        const float margin_scale = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.16f : 0.25f;
         const float hard_thresh = -graze_tol;
         if (cl < hard_thresh) {
           // Genuine wall collision beyond allowable light graze: continuous at cl = hard_thresh, steep ramp!
@@ -490,10 +501,26 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       prev_w = u.z();
     }
 
-    // 5. Terminal progress toward lookahead / goal
-    const float rem = (final_look - p).norm();
-    const float rem_goal = (goal_xy - p).norm();
-    J += w_prog_eff * (rem + 0.5f * rem_goal);
+    // 5. Path-geodesic terminal progress: remaining arc-length along A* path + distance to local path segment.
+    // Preserves exact 1.5x progress gradient on straight runs while eliminating Euclidean cross-wall pull on U-turns!
+    float s_final = path_s[local_idx];
+    float dist_to_seg = std::sqrt(best_pd2);
+    auto projectOnSeg = [&](size_t a_idx, size_t b_idx) {
+      const Eigen::Vector2f ab = path[b_idx] - path[a_idx];
+      const float len2 = ab.squaredNorm();
+      if (len2 < 1e-8f) return;
+      const float frac = std::clamp((p - path[a_idx]).dot(ab) / len2, 0.0f, 1.0f);
+      const Eigen::Vector2f proj = path[a_idx] + frac * ab;
+      const float d = (p - proj).norm();
+      if (d <= dist_to_seg + 1e-4f) {
+        dist_to_seg = d;
+        s_final = path_s[a_idx] + frac * std::sqrt(len2);
+      }
+    };
+    if (local_idx > 0) projectOnSeg(local_idx - 1, local_idx);
+    if (local_idx < path_end) projectOnSeg(local_idx, local_idx + 1);
+    const float rem_along_path = std::max(0.0f, total_path_s - s_final) + dist_to_seg;
+    J += 1.5f * w_prog_eff * rem_along_path;
     costs[k] = J;
   }
 
