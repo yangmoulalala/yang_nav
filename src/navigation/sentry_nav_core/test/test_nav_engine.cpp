@@ -192,6 +192,45 @@ TEST(NavEngineTest, TunnelDuckAndOptimisticExit) {
   EXPECT_EQ(d3.passage_mode, PassageMode::FREE_CRUISE);
 }
 
+TEST(NavEngineTest, SmallerTunnelDuckZoneDoesNotFalseTriggerNearby) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(5.0f, 3.6f, 6.0f, 4.4f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(1.0f);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  // 0.70m from tunnel mouth while heading away -> must NOT duck
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(4.30, 4.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(1.0f, 4.0f);
+  const NavStepOutput far_out = eng.step(in);
+  EXPECT_EQ(far_out.passage_mode, PassageMode::FREE_CRUISE);
+
+  // 0.40m from tunnel mouth -> enters TUNNEL_DUCK
+  in.now_s = 2.0;
+  in.T_odom_gimbal = pose2d(4.60, 4.0, 0.0);
+  const NavStepOutput near_in = eng.step(in);
+  EXPECT_EQ(near_in.passage_mode, PassageMode::TUNNEL_DUCK);
+
+  // 1.15m past tunnel exit (x=7.15 > 6.0 + 0.45 + 0.297 + 0.25 = 6.997) -> stands up cleanly
+  in.T_odom_gimbal = pose2d(7.15, 4.0, 0.0);
+  in.goal_xy = Eigen::Vector2f(10.0f, 4.0f);
+  for (int i = 0; i < 20; ++i) {
+    in.now_s = 3.0 + i * 0.02;
+    eng.step(in);
+  }
+  const NavStepOutput exit_out = eng.step(in);
+  EXPECT_EQ(exit_out.passage_mode, PassageMode::FREE_CRUISE);
+}
+
 // Isolated 1-point flying noise filter + negative ZLIO Z drift low-barricade detection
 TEST(NavEngineTest, NoiseFilterRejectsIsolatedSpecksAndNegativeZDriftDetectsBarricade) {
   LocalCostmap cm;
@@ -908,7 +947,7 @@ TEST(NavEngineTest, Rmuc225510GlobalPathNeverCutsAcrossBareCliffInTunnelDuck) {
 
   NavStepInput in;
   in.now_s = 1.0;
-  const float rx = 11.50f, ry = 12.75f;
+  const float rx = 12.80f, ry = 13.00f;
   const float z_floor_here = eng.terrain().groundZAt(rx, ry, 0.15f);
   in.T_odom_gimbal = pose2d(rx, ry, 0.0, z_floor_here + 0.05f);
   in.has_goal = true;
@@ -1084,4 +1123,280 @@ TEST(NavEngineTest, Rmuc231729Tunnel5MaintainsDecisiveSpeedUnder10cmDriftAndJitt
       << " cl_138=" << eng.costmap().sweptSquareClearance(13.8f, 13.21f, 0.0f, 0.0f)
       << " cl_142=" << eng.costmap().sweptSquareClearance(14.2f, 13.21f, 0.0f, 0.0f)
       << " cl_144=" << eng.costmap().sweptSquareClearance(14.4f, 13.21f, 0.0f, 0.0f);
+}
+
+// Regression: robot wedged near a tunnel/ramp wall corner must NOT keep pushing its square corner into the wall
+// during ESCAPE_STUCK; footprint-aware scoring must pick the clear axial pull-out, and repeated failed escapes
+// must rotate away from the failed direction and escalate escape speed.
+TEST(NavEngineTest, EscapeStuckUsesFootprintClearanceAndRotatesAfterFailedAttempt) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 6.0f;
+  cfg.stuck_check_window_s = 1.5f;
+  cfg.stuck_escape_duration_s = 0.9f;
+  cfg.stuck_escape_speed_mps = 0.45f;
+  eng.configure(cfg);
+
+  // Replicate the exact wall-corner geometry from logs/20261208_131643 (shifted by -10, +1):
+  // Robot at (3.10, 2.41), north wall starts at x >= 3.30, y >= 2.80; south wall at x >= 2.60, y <= 2.00;
+  // tunnel zone at x in [3.5, 4.5], y in [2.05, 2.75] so passage_mode == TUNNEL_DUCK.
+  eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(3.30f, 2.80f, 6.00f, 3.30f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(2.60f, 1.50f, 6.00f, 2.00f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(3.50f, 2.05f, 4.50f, 2.75f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(1.0f);
+
+  NavStepInput in;
+  in.T_odom_gimbal = pose2d(3.10, 2.41, 0.0);
+  in.yaw_enc_rad = 0.0f;
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(1.5f, 5.0f);
+  in.has_new_cloud = false;
+
+  // Hold position fixed past stuck_check_window_s to trigger first ESCAPE_STUCK
+  NavStepOutput out1;
+  for (int i = 0; i <= 80; ++i) {
+    in.now_s = 1.0 + i * 0.02;
+    out1 = eng.step(in);
+    if (out1.nav_state == "ESCAPE_STUCK") break;
+  }
+  ASSERT_EQ(out1.nav_state, "ESCAPE_STUCK");
+  const Eigen::Vector2f dir1 = Eigen::Vector2f(out1.vx_gimbal, out1.vy_gimbal).normalized();
+  const float spd1 = std::hypot(out1.vx_gimbal, out1.vy_gimbal);
+  // Must pull out westward (-X) rather than jamming its NE corner diagonally (+Y) into the (3.30, 2.80) wall corner!
+  EXPECT_LT(dir1.x(), -0.80f) << "First escape must pull back in -X, got dir=(" << dir1.x() << "," << dir1.y() << ")";
+  EXPECT_NEAR(spd1, 0.45f, 0.02f);
+
+  // Keep robot physically pinned at the exact same spot until second ESCAPE_STUCK triggers
+  NavStepOutput out2;
+  bool left_first_escape = false;
+  for (int i = 1; i <= 150; ++i) {
+    in.now_s += 0.02;
+    out2 = eng.step(in);
+    if (out2.nav_state != "ESCAPE_STUCK") left_first_escape = true;
+    if (left_first_escape && out2.nav_state == "ESCAPE_STUCK") break;
+  }
+  ASSERT_TRUE(left_first_escape);
+  ASSERT_EQ(out2.nav_state, "ESCAPE_STUCK");
+  const Eigen::Vector2f dir2 = Eigen::Vector2f(out2.vx_gimbal, out2.vy_gimbal).normalized();
+  const float spd2 = std::hypot(out2.vx_gimbal, out2.vy_gimbal);
+  // Second escape must rotate away from the failed first direction and escalate speed!
+  EXPECT_LT(dir1.dot(dir2), 0.77f) << "Failed escape direction must be rotated away! dir1=(" << dir1.x() << ","
+                                   << dir1.y() << ") dir2=(" << dir2.x() << "," << dir2.y() << ")";
+  EXPECT_GT(spd2, spd1 + 0.10f) << "Consecutive failed escape must escalate speed!";
+}
+
+// Regression for logs/20261208_140527 (and symmetric 20261208_130333):
+// In FREE_CRUISE, robot approaching the RMUC north elevated corridor (x=10.0..12.25, ~0.88m map width,
+// cl_FREE > 0) from (8.5, 13.95) toward (16.80, 13.82) must smoothly enter and traverse the corridor
+// instead of stalling outside at x ~ 9.2m due to excessive positive-clearance soft repulsion.
+TEST(NavEngineTest, Rmuc140527FreeCruiseEntersNorthCorridorWithoutStalling) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << terrain_bin;
+  }
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 28.1f;
+  cfg.arena_width_m = 16.1f;
+  cfg.costmap.arena_length_m = 28.1f;
+  cfg.costmap.arena_width_m = 16.1f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+  std::string err;
+  ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+  Eigen::Vector2f pos(8.50f, 13.95f);
+  Eigen::Vector2f vel(0.0f, 0.0f);
+  NavStepInput in;
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(16.80f, 13.82f);
+  in.has_new_cloud = false;
+  in.yaw_enc_rad = 0.0f;
+
+  const float dt = 0.02f;
+  bool ever_stuck = false;
+  for (int i = 0; i < 300; ++i) {  // 6.0s closed-loop rollout
+    in.now_s = 1.0 + i * dt;
+    const float zf = eng.terrain().groundZAt(pos.x(), pos.y(), 0.32f);
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0, zf + 0.05f);
+    in.vel_map = vel;
+    const NavStepOutput out = eng.step(in);
+    if (out.nav_state == "ESCAPE_STUCK") ever_stuck = true;
+    // First-order chassis velocity response (tau = 0.08s)
+    const Eigen::Vector2f cmd(out.vx_gimbal, out.vy_gimbal);
+    vel += (cmd - vel) * (dt / 0.08f);
+    pos += vel * dt;
+    if (pos.x() >= 12.2f) break;
+  }
+
+  EXPECT_FALSE(ever_stuck) << "FREE_CRUISE must not stall into ESCAPE_STUCK at corridor entrance! pos=("
+                           << pos.x() << "," << pos.y() << ")";
+  EXPECT_GT(pos.x(), 11.8f) << "Robot must enter and traverse the north corridor past x=11.8m, stopped at ("
+                            << pos.x() << "," << pos.y() << ")";
+}
+
+// Regression for logs/20261212_222703 (Goal 3: (15.51, 11.46) -> (6.691, 12.865)):
+// 1) Rounding the corner (15.8, 13.5->14.3) into the 0.80m horizontal upper corridor (y=13.90..14.70)
+//    must NOT twist the aligned square chassis diagonally (e.g. 131-160 deg) on curved approach tangents;
+// 2) Under +12cm Y drift outside the corridor mouth in SLOPE_ALIGN (before TUNNEL_DUCK engages),
+//    near-field rays must erase the shifted prior north wall (y=14.70) so the real corridor stays unpinched
+//    and drifted wall slivers must NOT spawn phantom high-speed MovingObstacles!
+TEST(NavEngineTest, Rmuc222703Goal3HairpinTurnAndNarrowChuteEntryDoesNotTwistDiagonalOrStall) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << terrain_bin;
+  }
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 28.1f;
+  cfg.arena_width_m = 16.1f;
+  cfg.costmap.arena_length_m = 28.1f;
+  cfg.costmap.arena_width_m = 16.1f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+  std::string err;
+  ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+  // Part A: Closed-loop navigation from (15.51, 11.46) -> (6.691, 12.865)
+  Eigen::Vector2f pos(15.51f, 11.46f);
+  Eigen::Vector2f vel(-1.12f, 1.41f);
+  float yaw_base = static_cast<float>(M_PI * 0.5);
+  float wr_cur = 0.0f;
+  const Eigen::Vector2f goal(6.691f, 12.865f);
+  const float dt = 0.02f;
+
+  bool ever_stuck = false;
+  float max_diag_err_deg = 0.0f;
+  double reach_t = -1.0;
+
+  for (int i = 0; i < 600; ++i) {  // 12.0s max (previously stalled for 44.7s!)
+    NavStepInput in;
+    in.now_s = 1.0 + i * dt;
+    const float zf = eng.terrain().groundZAt(pos.x(), pos.y(), 0.32f);
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), yaw_base, zf + 0.05f);
+    in.vel_map = vel;
+    in.yaw_enc_rad = 0.0f;
+    in.spin_rate_radps = wr_cur;
+    in.has_goal = true;
+    in.goal_xy = goal;
+    in.has_new_cloud = false;
+    const NavStepOutput out = eng.step(in);
+    if (out.nav_state == "ESCAPE_STUCK") ever_stuck = true;
+
+    if (pos.x() >= 14.5f && pos.x() <= 16.5f && pos.y() >= 13.0f && pos.y() <= 14.6f) {
+      const float err_deg = std::abs(symmetricYawError90(0.0f, yaw_base)) * 180.0f / static_cast<float>(M_PI);
+      max_diag_err_deg = std::max(max_diag_err_deg, err_deg);
+    }
+
+    const float cg = std::cos(yaw_base), sg = std::sin(yaw_base);
+    const Eigen::Vector2f cmd_w(cg * out.vx_gimbal - sg * out.vy_gimbal,
+                                sg * out.vx_gimbal + cg * out.vy_gimbal);
+    vel += (cmd_w - vel) * (dt / 0.08f);
+    pos += vel * dt;
+    const float target_wr = (out.yaw_mode != YAW_FREE_SPIN) ? out.wr_radps : 0.0f;
+    wr_cur += (target_wr - wr_cur) * (dt / 0.08f);
+    yaw_base += wr_cur * dt;
+    if ((pos - goal).norm() < 0.25f) {
+      reach_t = i * dt;
+      break;
+    }
+  }
+
+  EXPECT_FALSE(ever_stuck) << "Goal 3 must never stall into ESCAPE_STUCK!";
+  EXPECT_GT(reach_t, 0.0) << "Robot must reach Goal 3 within 12s, stopped at (" << pos.x() << "," << pos.y() << ")";
+  EXPECT_LT(max_diag_err_deg, 15.0f)
+      << "Chassis approaching horizontal 0.80m corridor must stay 90-deg aligned (never twisted diagonal to 30-45 deg)!";
+
+  // Part B: +12cm Y drift at corridor mouth (15.85, 14.20) in SLOPE_ALIGN (prior to TUNNEL_DUCK):
+  // Real walls sit at y=14.02 (south) and y=14.82 (north) while prior north wall sits at y=14.70.
+  NavEngine eng2;
+  eng2.configure(cfg);
+  ASSERT_TRUE(eng2.loadTerrainBin(terrain_bin, &err)) << err;
+  const float rx = 15.85f, ry = 14.20f;
+  const float z_r = eng2.terrain().groundZAt(rx, ry, 0.32f);
+  NavStepInput in2;
+  in2.T_odom_gimbal = pose2d(rx, ry, M_PI, z_r + 0.05f);
+  in2.sensor_origin_in_gimbal = Eigen::Vector3f(0.056f, -0.164f, 0.137f);
+  in2.has_goal = true;
+  in2.goal_xy = goal;
+  in2.has_new_cloud = true;
+  // Build drifted live walls (y=14.02 south, y=14.82 north along corridor x=13.4..15.32) in gimbal_nav frame (yaw=pi)
+  for (float wx = 13.40f; wx <= 15.32f; wx += 0.02f) {
+    const float dz = 0.13f - 0.05f;
+    in2.cloud_in_gimbal.emplace_back(-(wx - rx), -(14.02f - ry), dz);
+    in2.cloud_in_gimbal.emplace_back(-(wx - rx), -(14.82f - ry), dz);
+  }
+  NavStepOutput out2;
+  for (int i = 0; i < 6; ++i) {
+    in2.now_s = 1.0 + i * 0.10;
+    out2 = eng2.step(in2);
+  }
+  EXPECT_EQ(out2.passage_mode, PassageMode::SLOPE_ALIGN);
+  int cn = 0, rn = 0;
+  ASSERT_TRUE(eng2.costmap().worldToCell(14.80f, 14.70f, cn, rn));
+  EXPECT_FALSE(eng2.costmap().isCellOccupied(cn, rn, false))
+      << "Shifted prior north chute wall at (14.80, 14.70) must be ray-erased in SLOPE_ALIGN to prevent double-wall pinch!";
+  const float cl_real_chute = eng2.costmap().sweptSquareClearance(14.80f, 14.42f, static_cast<float>(M_PI), 0.0f);
+  EXPECT_GT(cl_real_chute, 0.04f)
+      << "Real drifted corridor centerline (14.80, 14.42) must stay cleanly passable!";
+  EXPECT_TRUE(eng2.costmap().movingObstacles().empty())
+      << "Drifted static corridor wall returns must NOT spawn phantom MovingObstacles!";
+}
+
+// Regression for logs/20261212_222703 (t=45s & t=58s):
+// When A* routes around a U-turn dividing wall (east around wall end, then west to goal behind wall),
+// path-geodesic MPPI terminal progress must drive EAST along the path instead of pulling WEST into the dead end!
+TEST(NavEngineTest, HairpinUturnPathProgressNeverPullsAcrossDividingWall) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  // Horizontal dividing wall from x=1.0 to x=6.3 at y=3.7..4.0; dead-end south wall at x=1.0..6.3, y=2.5..2.8;
+  // north boundary wall at y=4.8..5.1 -> upper corridor y=4.0..4.8 (0.80m), lower dead-end y=2.8..3.7 (0.90m).
+  tg.setRect(1.0f, 3.7f, 6.3f, 4.0f, TERRAIN_OBSTACLE);
+  tg.setRect(1.0f, 2.5f, 6.3f, 2.8f, TERRAIN_OBSTACLE);
+  tg.setRect(1.0f, 4.8f, 11.0f, 5.1f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 0.0f, 1.1f, 8.0f, TERRAIN_OBSTACLE);  // solid west wall closing lower lane into a dead end!
+
+  // Robot sits on the south side of the dividing wall at (5.8, 3.25), goal is directly west on the north side (2.0, 4.4)!
+  Eigen::Vector2f pos(5.80f, 3.25f);
+  Eigen::Vector2f vel(0.0f, 0.0f);
+  float yaw_base = 0.0f;
+  const Eigen::Vector2f goal(2.00f, 4.40f);
+  const float dt = 0.02f;
+  float min_x_before_north = pos.x();
+
+  for (int i = 0; i < 400; ++i) {
+    NavStepInput in;
+    in.now_s = 1.0 + i * dt;
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0, 0.20);
+    in.vel_map = vel;
+    in.yaw_enc_rad = -yaw_base;
+    in.has_goal = true;
+    in.goal_xy = goal;
+    in.has_new_cloud = false;
+    const NavStepOutput out = eng.step(in);
+    const Eigen::Vector2f cmd_w(out.vx_gimbal, out.vy_gimbal);
+    vel += (cmd_w - vel) * (dt / 0.08f);
+    pos += vel * dt;
+    if (out.yaw_mode != YAW_FREE_SPIN) yaw_base += out.wr_radps * dt;
+    if (pos.y() < 3.85f) min_x_before_north = std::min(min_x_before_north, pos.x());
+    if ((pos - goal).norm() < 0.25f) break;
+  }
+
+  EXPECT_GT(min_x_before_north, 5.40f)
+      << "Robot must round the east end of the dividing wall immediately instead of diving west into the dead end!";
+  EXPECT_LT((pos - goal).norm(), 0.30f)
+      << "Robot must cleanly round the U-turn and reach goal behind the wall, stopped at ("
+      << pos.x() << "," << pos.y() << ")";
 }
