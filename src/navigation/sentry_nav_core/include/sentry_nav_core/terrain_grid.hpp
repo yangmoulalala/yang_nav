@@ -31,6 +31,8 @@ public:
   void setRect(float xmin, float ymin, float xmax, float ymax, TerrainLabel label,
                float z_ground = 0.0f, float clearance = 1e6f, float dir_rad = 0.0f);
   void rebuildTunnelTrigger(float margin_m);
+  /// Rebuild the smaller crouch-detection mask around TERRAIN_TUNNEL cells.
+  void rebuildTunnelDuck(float margin_m);
 
   int width() const { return width_; }
   int height() const { return height_; }
@@ -38,6 +40,7 @@ public:
   float originX() const { return origin_x_; }
   float originY() const { return origin_y_; }
   float tunnelTriggerMargin() const { return tunnel_trigger_margin_m_; }
+  float tunnelDuckMargin() const { return tunnel_duck_margin_m_; }
 
   bool worldToCell(float x, float y, int& col, int& row) const;
   TerrainLabel labelAt(float x, float y) const;
@@ -48,7 +51,9 @@ public:
   float axisAt(float x, float y) const;
 
   bool inTunnelTrigger(float x, float y) const;
-  /// Check if full chassis footprint envelope (half_extent) is completely outside tunnel trigger + extra hysteresis.
+  /// True when (x, y) is inside the crouch-detection zone (falls back to tunnel_trigger_ if not rebuilt).
+  bool inTunnelDuck(float x, float y) const;
+  /// Check if full chassis footprint envelope (half_extent) is completely outside tunnel duck zone + extra hysteresis.
   bool bodyCompletelyOutsideTunnel(float x, float y, float extra_margin_m) const;
   /// Strictly TERRAIN_SLOPE only (steps/fly_slope/undulation do not require chassis yaw alignment).
   bool inSlopeRegion(float x, float y, float margin_m = 0.0f) const;
@@ -56,15 +61,19 @@ public:
   bool nearestSlopeAxis(float x, float y, float margin_m, float& axis_out) const;
 
 private:
+  void buildDilatedTunnelMask(float margin_m, std::vector<uint8_t>& out_mask, bool propagate_dir);
+
   int width_ = 0;
   int height_ = 0;
   float resolution_ = 0.05f;
   float origin_x_ = 0.0f;
   float origin_y_ = 0.0f;
   float tunnel_trigger_margin_m_ = 1.0f;
+  float tunnel_duck_margin_m_ = 0.45f;
 
   std::vector<uint8_t> label_;
   std::vector<uint8_t> tunnel_trigger_;
+  std::vector<uint8_t> tunnel_duck_;
   std::vector<float> z_ground_;
   std::vector<float> clearance_;
   std::vector<float> dir_rad_;

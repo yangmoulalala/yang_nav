@@ -69,8 +69,9 @@ perception:
 
 # ---- 特殊地形状态机（顶层唯一显式迟滞锁存） ----
 passage:
-  tunnel_trigger_margin_m: 1.0    # 隧道先验触发框外扩距离 (m)（抗 40-60cm 漂移 + 提前 1s 变形）
-  tunnel_exit_hysteresis_m: 0.35  # 离开隧道触发框后的额外空间迟滞 (m)
+  tunnel_trigger_margin_m: 1.0    # 隧道走廊局部代价/漂移擦除框外扩距离 (m)
+  tunnel_duck_margin_m: 0.45      # 隧道缩头判定区域外扩距离 (m)（缩小缩头判定范围，避免路过隧道旁误缩头）
+  tunnel_exit_hysteresis_m: 0.25  # 离开隧道缩头框后的额外空间迟滞 (m)
   slope_exit_hysteresis_m: 0.30   # 离开斜坡区域后的额外空间迟滞 (m)
 
 # ---- 全局 Always-Plan A* ----

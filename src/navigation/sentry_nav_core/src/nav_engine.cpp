@@ -50,7 +50,8 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
   }
   if (const auto ps = root["passage"]) {
     c.tunnel_trigger_margin_m = ps["tunnel_trigger_margin_m"].as<float>(1.0f);
-    c.tunnel_exit_hysteresis_m = ps["tunnel_exit_hysteresis_m"].as<float>(0.35f);
+    c.tunnel_duck_margin_m = ps["tunnel_duck_margin_m"].as<float>(0.45f);
+    c.tunnel_exit_hysteresis_m = ps["tunnel_exit_hysteresis_m"].as<float>(0.25f);
     c.slope_exit_hysteresis_m = ps["slope_exit_hysteresis_m"].as<float>(0.30f);
   }
   if (const auto pl = root["planner"]) {
@@ -99,10 +100,17 @@ void NavEngine::configure(const NavEngineConfig& cfg) {
   costmap_.configure(cfg_.costmap);
   planner_.configure(cfg_.planner);
   mppi_.configure(cfg_.mppi);
+  if (!terrain_.empty() && std::abs(terrain_.tunnelDuckMargin() - cfg_.tunnel_duck_margin_m) > 1e-4f) {
+    terrain_.rebuildTunnelDuck(cfg_.tunnel_duck_margin_m);
+  }
 }
 
 bool NavEngine::loadTerrainBin(const std::string& bin_path, std::string* error) {
-  return terrain_.loadBin(bin_path, error);
+  if (!terrain_.loadBin(bin_path, error)) return false;
+  if (std::abs(terrain_.tunnelDuckMargin() - cfg_.tunnel_duck_margin_m) > 1e-4f) {
+    terrain_.rebuildTunnelDuck(cfg_.tunnel_duck_margin_m);
+  }
+  return true;
 }
 
 PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float speed_mps, double now_s) {
@@ -113,12 +121,84 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
   }
 
   // Path-aware lookahead entry check:
-  // - TUNNEL_DUCK: look >= 1.05m ahead along global path (1.0m trigger box guarantees ducking & align-on-the-fly)
-  // - SLOPE_ALIGN: look >= 0.85m ahead along global path for TERRAIN_SLOPE only (steps/fly_slope/undulation excluded)
-  const float tunnel_lead = std::max(1.05f, speed_mps * 0.65f);
+  // - TUNNEL_DUCK: look >= 0.75m ahead along global path (combined with tunnel_duck_margin_m for ducking & align-on-the-fly)
+  // - SLOPE_ALIGN: look >= 0.85m ahead along global path for TERRAIN_SLOPE OR true two-sided narrow corridors
+  //   whose wall-to-wall width is narrower than spinning clearance (2*(R_circ + 0.04m)) yet passable when aligned!
+  const float tunnel_lead = std::max(0.75f, speed_mps * 0.55f);
   const float slope_lead = std::max(0.85f, speed_mps * 0.55f);
-  bool entering_tunnel = terrain_.inTunnelTrigger(pos_xy.x(), pos_xy.y());
+  const float slope_stay_lead = slope_lead + cfg_.slope_exit_hysteresis_m;
+  const bool in_slope_align = (passage_mode_ == PassageMode::SLOPE_ALIGN);
+  const float eff_slope_lead = in_slope_align ? slope_stay_lead : slope_lead;
+  const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
+  const float narrow_enter_sd = r_circ + 0.04f;
+  const float narrow_exit_sd = r_circ + 0.08f;
+  const float eff_narrow_sd = in_slope_align ? narrow_exit_sd : narrow_enter_sd;
+  const float narrow_min_sd = 0.5f * cfg_.costmap.chassis_width_m - 0.05f;
+  const bool costmap_ready = (costmap_.width() > 1 && costmap_.height() > 1);
+
+  // Sphere-trace ESDF along unit direction u up to max_half to measure exact free-space span to wall.
+  auto rayDistToWall = [&](const Eigen::Vector2f& p, const Eigen::Vector2f& u, float max_half) -> float {
+    float d = 0.0f;
+    for (int step = 0; step < 12 && d < max_half; ++step) {
+      const float sd = costmap_.signedDistance(p.x() + u.x() * d, p.y() + u.y() * d);
+      if (sd <= 0.0f) return std::max(0.0f, d + sd);
+      d += std::max(0.04f, sd);
+    }
+    return max_half;
+  };
+  // Two-sided narrow corridor check: rejects single walls and convex approach corners (where opposite side is open),
+  // and only triggers when opposing obstacles actually confine free width below 2 * max_sd!
+  auto isTwoSidedNarrow = [&](const Eigen::Vector2f& p, const Eigen::Vector2f& normal_hint, float max_sd) -> bool {
+    if (!costmap_ready) return false;
+    const float sd = costmap_.signedDistance(p.x(), p.y());
+    if (!(sd < max_sd && sd > narrow_min_sd)) return false;
+    const float max_half = max_sd + 0.25f;
+    const float max_width = 2.0f * max_sd;
+    float best_w = 1e9f;
+    bool tested = false;
+    if (normal_hint.squaredNorm() > 0.25f) {
+      const Eigen::Vector2f u = normal_hint.normalized();
+      best_w = std::min(best_w, rayDistToWall(p, u, max_half) + rayDistToWall(p, -u, max_half));
+      tested = true;
+    }
+    const Eigen::Vector2f grad = costmap_.signedGradient(p.x(), p.y());
+    if (grad.norm() > 0.15f) {
+      const Eigen::Vector2f u = grad.normalized();
+      best_w = std::min(best_w, rayDistToWall(p, u, max_half) + rayDistToWall(p, -u, max_half));
+      tested = true;
+    }
+    if (!tested) {
+      static constexpr float kAxes[4][2] = {{1.f, 0.f}, {0.f, 1.f}, {0.70710678f, 0.70710678f}, {-0.70710678f, 0.70710678f}};
+      for (const auto& a : kAxes) {
+        const Eigen::Vector2f u(a[0], a[1]);
+        best_w = std::min(best_w, rayDistToWall(p, u, max_half) + rayDistToWall(p, -u, max_half));
+      }
+    }
+    return best_w < max_width && best_w > 2.0f * narrow_min_sd;
+  };
+
+  size_t start_i = 0;
+  if (last_plan_.path.size() >= 2) {
+    float best_d2 = 1e9f;
+    for (size_t i = 0; i < last_plan_.path.size(); ++i) {
+      const float d2 = (last_plan_.path[i] - pos_xy).squaredNorm();
+      if (d2 < best_d2) { best_d2 = d2; start_i = i; }
+    }
+  }
+  auto pathNormalAt = [&](size_t idx) -> Eigen::Vector2f {
+    if (last_plan_.path.size() < 2) return Eigen::Vector2f::Zero();
+    const size_t ia = (idx > 0) ? (idx - 1) : 0;
+    const size_t ib = std::min(last_plan_.path.size() - 1, idx + 1);
+    const Eigen::Vector2f tang = last_plan_.path[ib] - last_plan_.path[ia];
+    if (tang.norm() < 1e-3f) return Eigen::Vector2f::Zero();
+    return Eigen::Vector2f(-tang.y(), tang.x()).normalized();
+  };
+
+  const Eigen::Vector2f pos_normal = pathNormalAt(start_i);
+  bool entering_tunnel = terrain_.inTunnelDuck(pos_xy.x(), pos_xy.y());
   bool entering_slope = terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), 0.25f);
+  const bool pos_is_narrow_enter = isTwoSidedNarrow(pos_xy, pos_normal, eff_narrow_sd);
+  bool entering_narrow = pos_is_narrow_enter;
   bool tunnel_has_climb = false;
   const float z_here = terrain_.groundZAt(pos_xy.x(), pos_xy.y(), 0.0f);
   if (entering_tunnel) {
@@ -129,24 +209,27 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
     slope_anchor_xy_ = pos_xy;
     has_slope_anchor_ = true;
   }
-  if (last_plan_.path.size() >= 2 && (!entering_tunnel || !entering_slope || !tunnel_has_climb)) {
-    size_t start_i = 0;
-    float best_d2 = 1e9f;
-    for (size_t i = 0; i < last_plan_.path.size(); ++i) {
-      const float d2 = (last_plan_.path[i] - pos_xy).squaredNorm();
-      if (d2 < best_d2) { best_d2 = d2; start_i = i; }
-    }
-    const float max_lead = std::max(tunnel_lead, slope_lead);
+
+  // Always scan the global path ahead to detect upcoming tunnels/slopes/narrow corridors AND
+  // continuously refresh narrow_corridor_axis_rad_ along the true straight corridor span
+  // (never latching a stale curved approach tangent!).
+  int first_narrow_i = pos_is_narrow_enter ? static_cast<int>(start_i) : -1;
+  int last_narrow_i = first_narrow_i;
+  float narrow_span_acc = 0.0f;
+  if (last_plan_.path.size() >= 2) {
+    const float max_lead = std::max(tunnel_lead, eff_slope_lead);
+    const float max_scan = max_lead + 0.90f;
     float acc = 0.0f;
-    for (size_t i = start_i; i + 1 < last_plan_.path.size() && acc < max_lead; ++i) {
-      acc += (last_plan_.path[i + 1] - last_plan_.path[i]).norm();
+    for (size_t i = start_i; i + 1 < last_plan_.path.size() && acc < max_scan; ++i) {
+      const float seg = (last_plan_.path[i + 1] - last_plan_.path[i]).norm();
+      acc += seg;
       const Eigen::Vector2f& pt = last_plan_.path[i + 1];
-      if (!entering_tunnel && acc <= tunnel_lead && terrain_.inTunnelTrigger(pt.x(), pt.y())) {
+      if (!entering_tunnel && acc <= tunnel_lead && terrain_.inTunnelDuck(pt.x(), pt.y())) {
         entering_tunnel = true;
         tunnel_anchor_xy_ = pt;
         has_tunnel_anchor_ = true;
       }
-      if (!entering_slope && acc <= slope_lead && terrain_.labelAt(pt.x(), pt.y()) == TERRAIN_SLOPE) {
+      if (!entering_slope && acc <= eff_slope_lead && terrain_.labelAt(pt.x(), pt.y()) == TERRAIN_SLOPE) {
         entering_slope = true;
         slope_anchor_xy_ = pt;
         has_slope_anchor_ = true;
@@ -158,12 +241,56 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
           tunnel_has_climb = true;
         }
       }
-      if (entering_tunnel && entering_slope && tunnel_has_climb) break;
+      const Eigen::Vector2f pt_norm = pathNormalAt(i + 1);
+      if (first_narrow_i < 0) {
+        if (acc <= eff_slope_lead && isTwoSidedNarrow(pt, pt_norm, eff_narrow_sd)) {
+          entering_narrow = true;
+          first_narrow_i = static_cast<int>(i + 1);
+          last_narrow_i = first_narrow_i;
+          narrow_span_acc = 0.0f;
+        }
+      } else if (narrow_span_acc < 0.90f) {
+        if (isTwoSidedNarrow(pt, pt_norm, narrow_exit_sd)) {
+          last_narrow_i = static_cast<int>(i + 1);
+          narrow_span_acc += seg;
+        } else if (acc > eff_slope_lead) {
+          break;
+        }
+      }
+    }
+  }
+
+  // Refresh narrow corridor alignment axis from the true inside-corridor chord (or wall tangent fallback).
+  if (first_narrow_i >= 0 && last_plan_.path.size() >= 2) {
+    const Eigen::Vector2f chord = last_plan_.path[static_cast<size_t>(last_narrow_i)] -
+                                  last_plan_.path[static_cast<size_t>(first_narrow_i)];
+    if (chord.norm() >= 0.25f) {
+      narrow_corridor_axis_rad_ = std::atan2(chord.y(), chord.x());
+      has_narrow_corridor_ = true;
+    } else {
+      const Eigen::Vector2f& ref_pt = last_plan_.path[static_cast<size_t>(first_narrow_i)];
+      const Eigen::Vector2f grad = costmap_.signedGradient(ref_pt.x(), ref_pt.y());
+      if (grad.norm() > 0.25f) {
+        // Wall tangent = perpendicular to outward ESDF gradient (90-deg symmetric!)
+        narrow_corridor_axis_rad_ = std::atan2(grad.y(), grad.x()) + static_cast<float>(M_PI * 0.5);
+        has_narrow_corridor_ = true;
+      } else {
+        const size_t ia = (first_narrow_i > 0) ? static_cast<size_t>(first_narrow_i - 1) : 0;
+        const size_t ib = std::min(last_plan_.path.size() - 1, static_cast<size_t>(first_narrow_i + 2));
+        const Eigen::Vector2f tang = last_plan_.path[ib] - last_plan_.path[ia];
+        if (tang.norm() > 1e-3f) {
+          narrow_corridor_axis_rad_ = std::atan2(tang.y(), tang.x());
+          has_narrow_corridor_ = true;
+        }
+      }
     }
   }
 
   on_slope_context_ = entering_slope || tunnel_has_climb ||
                       terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), cfg_.slope_exit_hysteresis_m);
+  if (!entering_slope && !terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), cfg_.slope_exit_hysteresis_m)) {
+    has_slope_anchor_ = false;
+  }
 
   if (passage_mode_ == PassageMode::TUNNEL_DUCK) {
     // Optimistic exit policy (confirmed on real robot where chassis parts partially occlude MID-360):
@@ -176,7 +303,7 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
       if (now_s - overhead_clear_since_s_ >= exit_confirm_s) {
         overhead_clear_since_s_ = -1.0;
         has_tunnel_anchor_ = false;
-        return entering_slope ? PassageMode::SLOPE_ALIGN : PassageMode::FREE_CRUISE;
+        return (entering_slope || entering_narrow) ? PassageMode::SLOPE_ALIGN : PassageMode::FREE_CRUISE;
       }
     } else {
       overhead_clear_since_s_ = -1.0;
@@ -190,17 +317,29 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
   }
   has_tunnel_anchor_ = false;
   if (passage_mode_ == PassageMode::SLOPE_ALIGN) {
-    if (entering_slope || terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), cfg_.slope_exit_hysteresis_m)) {
+    const bool still_narrow = entering_narrow || isTwoSidedNarrow(pos_xy, pos_normal, narrow_exit_sd);
+    if (entering_slope || terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), cfg_.slope_exit_hysteresis_m) || still_narrow) {
       return PassageMode::SLOPE_ALIGN;
     }
     has_slope_anchor_ = false;
+    has_narrow_corridor_ = false;
     return PassageMode::FREE_CRUISE;
   }
-  if (entering_slope) {
+  if (entering_slope || entering_narrow) {
     return PassageMode::SLOPE_ALIGN;
   }
   has_slope_anchor_ = false;
+  has_narrow_corridor_ = false;
   return PassageMode::FREE_CRUISE;
+}
+
+void NavEngine::resetStuckState() {
+  stuck_anchor_s_ = -1.0;
+  escape_until_s_ = -1.0;
+  escape_speed_mps_ = cfg_.stuck_escape_speed_mps;
+  has_stuck_cluster_ = false;
+  consecutive_escape_fails_ = 0;
+  failed_escape_dirs_.clear();
 }
 
 NavStepOutput NavEngine::step(const NavStepInput& in) {
@@ -212,8 +351,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     out.nav_state = "EMERGENCY_LOCKED";
     out.detail = "WebUI control lock active";
     out.passage_mode = passage_mode_;
-    stuck_anchor_s_ = -1.0;
-    escape_until_s_ = -1.0;
+    resetStuckState();
     return out;
   }
 
@@ -234,17 +372,20 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
 
   // 2. Update fused costmap + true Signed ESDF (height limit drops 0.45m -> 0.21m when ducked!)
   // Only ingests cloud when has_new_cloud==true using its exact capture-time pose (zero turret-sweep ghosting!)
+  // Allow near-field drift ray-override of physical narrow corridor walls in both TUNNEL_DUCK and SLOPE_ALIGN
+  // so 8-15cm localization drift never pinches a 0.80m tunnel entry chute before TUNNEL_DUCK engages!
+  const bool allow_corridor_override =
+      (passage_mode_ == PassageMode::TUNNEL_DUCK || passage_mode_ == PassageMode::SLOPE_ALIGN);
   costmap_.update(in.now_s, in.T_map_odom, in.T_odom_gimbal, yaw_base,
                   in.cloud_in_gimbal, &terrain_, cfg_.use_prior_terrain_map, duck,
                   in.has_new_cloud, in.has_cloud_pose ? &in.T_odom_gimbal_cloud : nullptr,
-                  in.sensor_origin_in_gimbal);
+                  in.sensor_origin_in_gimbal, allow_corridor_override);
 
   // 3. Continuous state-stream servoing: ALWAYS track latest finite goal_xy (including (0,0)!)
   if (!in.has_goal || !in.goal_xy.allFinite()) {
     holding_goal_ = false;
     has_last_raw_goal_ = false;
-    stuck_anchor_s_ = -1.0;
-    escape_until_s_ = -1.0;
+    resetStuckState();
     out.nav_state = "IDLE";
     out.detail = !in.has_goal ? "waiting for goal_xy" : "ignoring non-finite goal_xy";
     return out;
@@ -258,8 +399,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     holding_goal_ = false;
     mppi_.resetWarmStart();
     last_replan_s_ = -1e9;
-    stuck_anchor_s_ = -1.0;
-    escape_until_s_ = -1.0;
+    resetStuckState();
   }
 
   // 4. Periodic 5-10Hz Always-Plan A* global planning.
@@ -304,8 +444,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     out.nav_state = "HOLDING_GOAL";
     out.detail = "at goal (free spin; auto-reacquire if bumped > " +
                  std::to_string(cfg_.reacquire_distance_m).substr(0, 4) + "m)";
-    stuck_anchor_s_ = -1.0;
-    escape_until_s_ = -1.0;
+    resetStuckState();
     return out;
   }
 
@@ -330,51 +469,108 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   const bool ramming_goal = last_plan_.goal_in_obstacle && (dist_goal <= goal_ram_radius);
 
   // 5. Stuck watchdog: if making < 5cm progress for 1.5s while > 0.35m from goal (and NOT intentionally ramming goal),
-  // inject ESDF-checked safe escape pulse
+  // inject swept-footprint-checked escape pulse with failed-direction rotation & mild speed escalation.
   if (dist_goal < 0.35f || ramming_goal) {
-    stuck_anchor_s_ = -1.0;
-    escape_until_s_ = -1.0;
-  } else if (stuck_anchor_s_ < 0.0) {
-    stuck_anchor_xy_ = pos_xy;
-    stuck_anchor_s_ = in.now_s;
-  } else if ((pos_xy - stuck_anchor_xy_).norm() >= cfg_.stuck_min_displacement_m) {
-    stuck_anchor_xy_ = pos_xy;
-    stuck_anchor_s_ = in.now_s;
-  } else if (in.now_s - stuck_anchor_s_ >= cfg_.stuck_check_window_s && in.now_s > escape_until_s_) {
-    // Pick safest escape direction via ESDF pre-check across 8 directions (never blindly sprint into a wall!)
-    Eigen::Vector2f best_dir = Eigen::Vector2f::Zero();
-    float best_sd = -1e9f;
-    const Eigen::Vector2f grad = costmap_.signedGradient(pos_xy.x(), pos_xy.y());
-    if (grad.norm() > 0.05f) {
-      const Eigen::Vector2f gdir = grad.normalized();
-      const float sd_g = costmap_.signedDistance(pos_xy.x() + gdir.x() * 0.35f, pos_xy.y() + gdir.y() * 0.35f);
-      best_sd = sd_g;
-      best_dir = gdir;
+    resetStuckState();
+  } else {
+    if (has_stuck_cluster_ &&
+        (pos_xy - stuck_cluster_xy_).norm() >= std::max(0.15f, 3.0f * cfg_.stuck_min_displacement_m)) {
+      has_stuck_cluster_ = false;
+      consecutive_escape_fails_ = 0;
+      failed_escape_dirs_.clear();
     }
-    for (int k = 0; k < 8; ++k) {
-      const float ang = static_cast<float>(k) * (static_cast<float>(M_PI) * 0.25f);
-      const Eigen::Vector2f d(std::cos(ang), std::sin(ang));
-      const float sd = costmap_.signedDistance(pos_xy.x() + d.x() * 0.35f, pos_xy.y() + d.y() * 0.35f);
-      if (sd > best_sd) {
-        best_sd = sd;
-        best_dir = d;
+    if (stuck_anchor_s_ < 0.0) {
+      stuck_anchor_xy_ = pos_xy;
+      stuck_anchor_s_ = in.now_s;
+    } else if ((pos_xy - stuck_anchor_xy_).norm() >= cfg_.stuck_min_displacement_m) {
+      stuck_anchor_xy_ = pos_xy;
+      stuck_anchor_s_ = in.now_s;
+    } else if (in.now_s - stuck_anchor_s_ >= cfg_.stuck_check_window_s && in.now_s > escape_until_s_) {
+      if (has_stuck_cluster_) {
+        failed_escape_dirs_.push_back(escape_dir_);
+        ++consecutive_escape_fails_;
+      } else {
+        has_stuck_cluster_ = true;
+        stuck_cluster_xy_ = pos_xy;
+        consecutive_escape_fails_ = 0;
+        failed_escape_dirs_.clear();
       }
+
+      const float escape_sweep = (passage_mode_ == PassageMode::FREE_CRUISE) ? 1.5707963f : 0.0f;
+      const float cur_cl = costmap_.sweptSquareClearance(pos_xy.x(), pos_xy.y(), yaw_base, escape_sweep);
+
+      std::vector<Eigen::Vector2f> candidates;
+      candidates.reserve(17);
+      const Eigen::Vector2f grad = costmap_.signedGradient(pos_xy.x(), pos_xy.y());
+      if (grad.norm() > 0.05f) {
+        candidates.push_back(grad.normalized());
+      }
+      for (int k = 0; k < 16; ++k) {
+        const float ang = static_cast<float>(k) * (static_cast<float>(M_PI) * 0.125f);
+        candidates.emplace_back(std::cos(ang), std::sin(ang));
+      }
+
+      auto evalDir = [&](const Eigen::Vector2f& d, float& min_cl_out, float& end_cl_out) -> float {
+        const float c1 = costmap_.sweptSquareClearance(pos_xy.x() + d.x() * 0.08f,
+                                                       pos_xy.y() + d.y() * 0.08f, yaw_base, escape_sweep);
+        const float c2 = costmap_.sweptSquareClearance(pos_xy.x() + d.x() * 0.18f,
+                                                       pos_xy.y() + d.y() * 0.18f, yaw_base, escape_sweep);
+        const float c3 = costmap_.sweptSquareClearance(pos_xy.x() + d.x() * 0.32f,
+                                                       pos_xy.y() + d.y() * 0.32f, yaw_base, escape_sweep);
+        min_cl_out = std::min({c1, c2, c3});
+        end_cl_out = c3;
+        return min_cl_out + 0.35f * end_cl_out;
+      };
+
+      auto isFailedDir = [&](const Eigen::Vector2f& d) -> bool {
+        for (const auto& f : failed_escape_dirs_) {
+          if (d.dot(f) > 0.76f) return true;  // within ~40 deg of a direction that already failed here
+        }
+        return false;
+      };
+
+      Eigen::Vector2f best_dir = Eigen::Vector2f::Zero();
+      float best_score = -1e9f;
+
+      for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+          // Every non-colliding direction was already tried; clear memory and cycle cleanly.
+          failed_escape_dirs_.clear();
+        }
+        for (const auto& d : candidates) {
+          if (pass == 0 && isFailedDir(d)) continue;
+          float min_cl = -1e9f;
+          float end_cl = -1e9f;
+          const float score = evalDir(d, min_cl, end_cl);
+          const bool safe_enough = (min_cl > -0.15f) && (end_cl >= cur_cl - 0.03f || end_cl > 0.0f);
+          if (!safe_enough) continue;
+          if (score > best_score) {
+            best_score = score;
+            best_dir = d;
+          }
+        }
+        if (best_dir.norm() > 0.5f) break;
+      }
+
+      if (best_dir.norm() > 0.5f) {
+        const float boost = 1.0f + 0.35f * static_cast<float>(std::min(consecutive_escape_fails_, 3));
+        escape_dir_ = best_dir;
+        escape_speed_mps_ = std::min(1.0f, cfg_.stuck_escape_speed_mps * boost);
+        escape_until_s_ = in.now_s + cfg_.stuck_escape_duration_s;
+        mppi_.resetWarmStart();
+      }
+      stuck_anchor_s_ = in.now_s;
+      stuck_anchor_xy_ = pos_xy;
     }
-    if (best_dir.norm() > 0.5f && best_sd > 0.05f) {
-      escape_dir_ = best_dir;
-      escape_until_s_ = in.now_s + cfg_.stuck_escape_duration_s;
-    }
-    stuck_anchor_s_ = in.now_s;
-    stuck_anchor_xy_ = pos_xy;
   }
 
   Eigen::Vector2f vel_world = Eigen::Vector2f::Zero();
   float wr_cmd = 0.0f;
 
   if (in.now_s <= escape_until_s_) {
-    vel_world = escape_dir_ * cfg_.stuck_escape_speed_mps;
+    vel_world = escape_dir_ * escape_speed_mps_;
     out.nav_state = "ESCAPE_STUCK";
-    out.detail = "ESDF free-space escape pulse";
+    out.detail = "ESDF footprint escape pulse";
     out.min_clearance_m = costmap_.sweptSquareClearance(pos_xy.x(), pos_xy.y(), yaw_base, 0.0f);
   } else {
     // 6. 50Hz Standalone C++ Omni-MPPI (2-DOF in FREE_CRUISE, 3-DOF in TUNNEL_DUCK/SLOPE_ALIGN)
@@ -405,6 +601,9 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
         } else if (terrain_.nearestSlopeAxis(pos_xy.x(), pos_xy.y(),
                                              std::max(0.35f, cfg_.slope_exit_hysteresis_m), slope_axis)) {
           mi.target_axis_rad = slope_axis;
+          mi.use_axis_prior = true;
+        } else if (has_narrow_corridor_) {
+          mi.target_axis_rad = narrow_corridor_axis_rad_;
           mi.use_axis_prior = true;
         }
       }

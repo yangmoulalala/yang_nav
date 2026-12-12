@@ -71,6 +71,7 @@ bool TerrainGrid::loadBin(const std::string& path, std::string* error) {
   for (float& a : dir_rad_) {
     if (!std::isfinite(a)) a = 0.0f;
   }
+  rebuildTunnelDuck(tunnel_duck_margin_m_);
   return true;
 }
 
@@ -83,6 +84,7 @@ void TerrainGrid::createSynthetic(int width, int height, float resolution, float
   const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
   label_.assign(n, TERRAIN_FLAT);
   tunnel_trigger_.assign(n, 0);
+  tunnel_duck_.clear();
   z_ground_.assign(n, 0.0f);
   clearance_.assign(n, std::numeric_limits<float>::infinity());
   dir_rad_.assign(n, 0.0f);
@@ -105,12 +107,14 @@ void TerrainGrid::setRect(float xmin, float ymin, float xmax, float ymax, Terrai
   }
 }
 
-void TerrainGrid::rebuildTunnelTrigger(float margin_m) {
-  tunnel_trigger_margin_m_ = margin_m;
+void TerrainGrid::buildDilatedTunnelMask(float margin_m, std::vector<uint8_t>& out_mask, bool propagate_dir) {
   const int rad = std::max(0, static_cast<int>(std::ceil(margin_m / resolution_)));
   const float r2_max = margin_m * margin_m;
-  tunnel_trigger_.assign(label_.size(), 0);
-  std::vector<float> best_d2(label_.size(), std::numeric_limits<float>::infinity());
+  out_mask.assign(label_.size(), 0);
+  std::vector<float> best_d2;
+  if (propagate_dir) {
+    best_d2.assign(label_.size(), std::numeric_limits<float>::infinity());
+  }
   for (int r = 0; r < height_; ++r) {
     for (int c = 0; c < width_; ++c) {
       const size_t src_idx = static_cast<size_t>(r) * width_ + c;
@@ -125,8 +129,8 @@ void TerrainGrid::rebuildTunnelTrigger(float margin_m) {
           const float d2 = (dr * dr + dc * dc) * resolution_ * resolution_;
           if (d2 <= r2_max) {
             const size_t dst_idx = static_cast<size_t>(nr) * width_ + nc;
-            tunnel_trigger_[dst_idx] = 1;
-            if (label_[dst_idx] != TERRAIN_TUNNEL && d2 < best_d2[dst_idx]) {
+            out_mask[dst_idx] = 1;
+            if (propagate_dir && label_[dst_idx] != TERRAIN_TUNNEL && d2 < best_d2[dst_idx]) {
               best_d2[dst_idx] = d2;
               dir_rad_[dst_idx] = src_dir;
             }
@@ -135,6 +139,16 @@ void TerrainGrid::rebuildTunnelTrigger(float margin_m) {
       }
     }
   }
+}
+
+void TerrainGrid::rebuildTunnelTrigger(float margin_m) {
+  tunnel_trigger_margin_m_ = margin_m;
+  buildDilatedTunnelMask(margin_m, tunnel_trigger_, true);
+}
+
+void TerrainGrid::rebuildTunnelDuck(float margin_m) {
+  tunnel_duck_margin_m_ = margin_m;
+  buildDilatedTunnelMask(margin_m, tunnel_duck_, false);
 }
 
 bool TerrainGrid::worldToCell(float x, float y, int& col, int& row) const {
@@ -195,12 +209,20 @@ bool TerrainGrid::inTunnelTrigger(float x, float y) const {
   return tunnel_trigger_[static_cast<size_t>(r) * width_ + c] != 0;
 }
 
+bool TerrainGrid::inTunnelDuck(float x, float y) const {
+  int c = 0, r = 0;
+  if (!worldToCell(x, y, c, r)) return false;
+  const size_t idx = static_cast<size_t>(r) * width_ + c;
+  if (!tunnel_duck_.empty()) return tunnel_duck_[idx] != 0;
+  return tunnel_trigger_[idx] != 0;
+}
+
 bool TerrainGrid::bodyCompletelyOutsideTunnel(float x, float y, float extra_margin_m) const {
-  // Check 9 points across robot footprint + hysteresis margin; all must be outside tunnel cells.
+  // Check 9 points across robot footprint + hysteresis margin; all must be outside tunnel duck zone.
   const float offsets[3] = {-extra_margin_m, 0.0f, extra_margin_m};
   for (float dx : offsets) {
     for (float dy : offsets) {
-      if (inTunnelTrigger(x + dx, y + dy)) return false;
+      if (inTunnelDuck(x + dx, y + dy)) return false;
     }
   }
   return true;

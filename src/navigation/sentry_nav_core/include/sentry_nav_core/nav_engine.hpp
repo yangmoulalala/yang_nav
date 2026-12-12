@@ -25,7 +25,8 @@ struct NavEngineConfig {
   float arena_length_m = 8.0f;
   float arena_width_m = 12.0f;
   float tunnel_trigger_margin_m = 1.0f;
-  float tunnel_exit_hysteresis_m = 0.35f;
+  float tunnel_duck_margin_m = 0.45f;
+  float tunnel_exit_hysteresis_m = 0.25f;
   float slope_exit_hysteresis_m = 0.30f;
   float xy_goal_tolerance_m = 0.15f;
   float reacquire_distance_m = 0.25f;
@@ -107,6 +108,7 @@ public:
 
 private:
   PassageMode updatePassageMode(const Eigen::Vector2f& pos_xy, float speed_mps, double now_s);
+  void resetStuckState();
 
   NavEngineConfig cfg_;
   TerrainGrid terrain_;
@@ -124,6 +126,8 @@ private:
   Eigen::Vector2f tunnel_anchor_xy_{0.f, 0.f};
   bool has_slope_anchor_ = false;
   Eigen::Vector2f slope_anchor_xy_{0.f, 0.f};
+  bool has_narrow_corridor_ = false;
+  float narrow_corridor_axis_rad_ = 0.0f;
   double last_replan_s_ = -1e9;
   PlanResult last_plan_;
 
@@ -135,6 +139,11 @@ private:
   double stuck_anchor_s_ = -1.0;
   double escape_until_s_ = -1.0;
   Eigen::Vector2f escape_dir_{1.f, 0.f};
+  float escape_speed_mps_ = 0.45f;
+  bool has_stuck_cluster_ = false;
+  Eigen::Vector2f stuck_cluster_xy_{0.f, 0.f};
+  int consecutive_escape_fails_ = 0;
+  std::vector<Eigen::Vector2f> failed_escape_dirs_;
 };
 
 }  // namespace sentry_nav_core
