@@ -138,6 +138,16 @@ NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", o
   if (!engine_.loadConfigYaml(cfg_path, &err)) {
     RCLCPP_WARN(get_logger(), "Nav config load warning: %s", err.c_str());
   }
+  const double yaml_odom_timeout =
+      (std::isfinite(engine_.config().odom_timeout_s) && engine_.config().odom_timeout_s > 0.0f)
+          ? static_cast<double>(engine_.config().odom_timeout_s)
+          : 0.50;
+  odom_timeout_s_ = declare_parameter<double>("odom_timeout_s", yaml_odom_timeout);
+  if (!std::isfinite(odom_timeout_s_) || odom_timeout_s_ <= 0.0) {
+    RCLCPP_WARN(get_logger(), "Invalid odom_timeout_s=%.3f; clamping to %.3fs",
+                odom_timeout_s_, yaml_odom_timeout);
+    odom_timeout_s_ = yaml_odom_timeout;
+  }
 
   std::string terrain_path = terrain_override;
   if (terrain_path.empty() && std::filesystem::exists(cfg_path)) {
@@ -192,18 +202,26 @@ NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", o
   status_pub_ = create_publisher<std_msgs::msg::String>("/nav/status_json", 10);
 
   control_timer_ = create_wall_timer(std::chrono::milliseconds(20), [this] { onTimer50Hz(); });
-  RCLCPP_INFO(get_logger(), "sentry_nav_core 50Hz engine started (locked=%d)", emergency_locked_);
+  RCLCPP_INFO(get_logger(), "sentry_nav_core 50Hz engine started (locked=%d, odom_timeout_s=%.3f)",
+              emergency_locked_, odom_timeout_s_);
 }
 
 NavNode::~NavNode() { blackbox_.stop(); }
 
 void NavNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg) {
+  if (!std::isfinite(msg->pose.pose.position.x) || !std::isfinite(msg->pose.pose.position.y) ||
+      !std::isfinite(msg->pose.pose.position.z) || !std::isfinite(msg->pose.pose.orientation.w) ||
+      !std::isfinite(msg->pose.pose.orientation.x) || !std::isfinite(msg->pose.pose.orientation.y) ||
+      !std::isfinite(msg->pose.pose.orientation.z)) {
+    return;
+  }
   Eigen::Isometry3d T_map_g = Eigen::Isometry3d::Identity();
   T_map_g.translation() = Eigen::Vector3d(msg->pose.pose.position.x, msg->pose.pose.position.y,
                                           msg->pose.pose.position.z);
   Eigen::Quaterniond q(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x,
                        msg->pose.pose.orientation.y, msg->pose.pose.orientation.z);
-  if (q.norm() > 1e-6) T_map_g.linear() = q.normalized().toRotationMatrix();
+  if (q.norm() <= 1e-6) return;
+  T_map_g.linear() = q.normalized().toRotationMatrix();
 
   // Perform TF lookups outside mtx_ to avoid stalling control timer threads
   Eigen::Isometry3d T_mo = Eigen::Isometry3d::Identity();
@@ -211,8 +229,13 @@ void NavNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg) {
   try {
     const auto tf_mo = tf_buffer_->lookupTransform(map_frame_, odom_frame_, tf2::TimePointZero);
     const auto tf_og = tf_buffer_->lookupTransform(odom_frame_, gimbal_frame_, tf2::TimePointZero);
-    T_mo = isoFromTf(tf_mo);
-    T_og = isoFromTf(tf_og);
+    const Eigen::Isometry3d cand_mo = isoFromTf(tf_mo);
+    const Eigen::Isometry3d cand_og = isoFromTf(tf_og);
+    if (cand_mo.translation().allFinite() && cand_mo.linear().allFinite() &&
+        cand_og.translation().allFinite() && cand_og.linear().allFinite()) {
+      T_mo = cand_mo;
+      T_og = cand_og;
+    }
   } catch (const tf2::TransformException&) {
   }
 
@@ -221,12 +244,15 @@ void NavNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg) {
   const Eigen::Vector3d v_body(msg->twist.twist.linear.x, msg->twist.twist.linear.y,
                                msg->twist.twist.linear.z);
   const Eigen::Vector3d v_map = T_map_g.linear() * v_body;
+  const auto rx_steady = std::chrono::steady_clock::now();
 
   std::lock_guard<std::mutex> lk(mtx_);
   T_map_odom_ = T_mo;
   T_odom_gimbal_ = T_og;
   vel_map_ = v_map.allFinite() ? Eigen::Vector2f(static_cast<float>(v_map.x()), static_cast<float>(v_map.y()))
                                : Eigen::Vector2f::Zero();
+  has_odom_ = true;
+  last_odom_rx_ = rx_steady;
 }
 
 void NavNode::onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
@@ -333,30 +359,40 @@ void NavNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
 void NavNode::onTimer50Hz() {
   NavStepInput in;
   in.now_s = now().seconds();
+  const auto now_steady = std::chrono::steady_clock::now();
+  OdomFreshnessStatus freshness;
   {
     std::lock_guard<std::mutex> lk(mtx_);
+    freshness = evaluateOdomFreshness(has_odom_, last_odom_rx_, now_steady, odom_timeout_s_);
+    in.has_odom = freshness.ever_received;
+    in.odom_fresh = freshness.fresh;
     in.T_map_odom = T_map_odom_;
     in.T_odom_gimbal = T_odom_gimbal_;
     in.vel_map = vel_map_;
     in.yaw_enc_rad = yaw_enc_rad_;
 
-    // Estimate TRUE world-frame chassis angular velocity d(yaw_gimbal - yaw_enc)/dt.
-    // Differentiating raw yaw_enc alone conflates fast auto-aim turret motion with chassis spin!
-    const Eigen::Isometry3d T_mg_now = T_map_odom_ * T_odom_gimbal_;
-    const float yaw_g_now = static_cast<float>(std::atan2(T_mg_now.linear()(1, 0), T_mg_now.linear()(0, 0)));
-    const float yaw_b_now = yaw_g_now - yaw_enc_rad_;
-    if (has_last_yaw_base_) {
-      const double dt = in.now_s - last_yaw_base_s_;
-      if (dt > 1e-3 && dt < 0.25) {
-        const float dy = std::atan2(std::sin(yaw_b_now - last_yaw_base_rad_),
-                                    std::cos(yaw_b_now - last_yaw_base_rad_));
-        const float raw_rate = dy / static_cast<float>(dt);
-        spin_rate_radps_ = 0.65f * spin_rate_radps_ + 0.35f * raw_rate;
+    if (freshness.fresh) {
+      // Estimate TRUE world-frame chassis angular velocity d(yaw_gimbal - yaw_enc)/dt.
+      // Differentiating raw yaw_enc alone conflates fast auto-aim turret motion with chassis spin!
+      const Eigen::Isometry3d T_mg_now = T_map_odom_ * T_odom_gimbal_;
+      const float yaw_g_now = static_cast<float>(std::atan2(T_mg_now.linear()(1, 0), T_mg_now.linear()(0, 0)));
+      const float yaw_b_now = yaw_g_now - yaw_enc_rad_;
+      if (has_last_yaw_base_) {
+        const double dt = in.now_s - last_yaw_base_s_;
+        if (dt > 1e-3 && dt < 0.25) {
+          const float dy = std::atan2(std::sin(yaw_b_now - last_yaw_base_rad_),
+                                      std::cos(yaw_b_now - last_yaw_base_rad_));
+          const float raw_rate = dy / static_cast<float>(dt);
+          spin_rate_radps_ = 0.65f * spin_rate_radps_ + 0.35f * raw_rate;
+        }
       }
+      last_yaw_base_rad_ = yaw_b_now;
+      last_yaw_base_s_ = in.now_s;
+      has_last_yaw_base_ = true;
+    } else {
+      has_last_yaw_base_ = false;
+      spin_rate_radps_ = 0.f;
     }
-    last_yaw_base_rad_ = yaw_b_now;
-    last_yaw_base_s_ = in.now_s;
-    has_last_yaw_base_ = true;
     in.spin_rate_radps = spin_rate_radps_;
     in.has_goal = has_goal_;
     in.goal_xy = goal_xy_;
@@ -373,6 +409,22 @@ void NavNode::onTimer50Hz() {
       in.has_cloud_pose = false;
     }
   }
+
+  if (!freshness.fresh) {
+    if (last_odom_fresh_) {
+      RCLCPP_WARN(get_logger(),
+                  "Localization odometry stale (age=%.3fs > %.3fs); zeroing /cmd_vel and holding goal",
+                  freshness.age_s, odom_timeout_s_);
+    } else if (!freshness.ever_received && !logged_waiting_odom_) {
+      RCLCPP_INFO(get_logger(),
+                  "Waiting for initial /localization/odometry; outputting zero /cmd_vel");
+      logged_waiting_odom_ = true;
+    }
+  } else if (!last_odom_fresh_) {
+    RCLCPP_INFO(get_logger(), "Localization odometry fresh; navigation control active");
+    logged_waiting_odom_ = false;
+  }
+  last_odom_fresh_ = freshness.fresh;
 
   const NavStepOutput out = engine_.step(in);
 

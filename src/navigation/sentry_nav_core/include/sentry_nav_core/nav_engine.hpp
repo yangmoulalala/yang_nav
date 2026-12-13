@@ -2,6 +2,9 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,11 +39,48 @@ struct NavEngineConfig {
   float stuck_escape_speed_mps = 0.45f;
   float stuck_escape_duration_s = 0.9f;
   float overhead_confirm_s = 0.30f;
+  /// Monotonic receive-time freshness timeout (s) for /localization/odometry.
+  /// Sized for 200Hz odom while tolerating frontend <=0.15s input gaps and scheduling jitter.
+  float odom_timeout_s = 0.50f;
 
   CostmapConfig costmap;
   PlannerConfig planner;
   MppiConfig mppi;
 };
+
+/// Result of evaluating monotonic receive-time freshness for /localization/odometry.
+struct OdomFreshnessStatus {
+  bool fresh = false;
+  bool ever_received = false;
+  double age_s = -1.0;
+};
+
+/// Pure helper evaluating whether odometry with receive age `age_s` is fresh under `timeout_s`.
+/// Unreceived odometry (`has_odom == false`) or non-positive/non-finite timeouts are never fresh;
+/// boundary `age_s <= timeout_s` is treated as fresh (negative clock deltas clamp to 0).
+inline OdomFreshnessStatus evaluateOdomFreshness(bool has_odom, double age_s, double timeout_s) {
+  if (!has_odom) {
+    return OdomFreshnessStatus{false, false, -1.0};
+  }
+  if (!std::isfinite(age_s) || !std::isfinite(timeout_s) || timeout_s <= 0.0) {
+    return OdomFreshnessStatus{false, true, age_s};
+  }
+  const double clamped_age = std::max(0.0, age_s);
+  return OdomFreshnessStatus{clamped_age <= timeout_s, true, clamped_age};
+}
+
+/// Steady-clock overload of `evaluateOdomFreshness`.
+inline OdomFreshnessStatus evaluateOdomFreshness(
+    bool has_odom,
+    std::chrono::steady_clock::time_point last_odom_rx,
+    std::chrono::steady_clock::time_point now_steady,
+    double timeout_s) {
+  if (!has_odom) {
+    return OdomFreshnessStatus{false, false, -1.0};
+  }
+  const double age_s = std::chrono::duration<double>(now_steady - last_odom_rx).count();
+  return evaluateOdomFreshness(true, age_s, timeout_s);
+}
 
 struct NavStepInput {
   double now_s = 0.0;
@@ -52,6 +92,8 @@ struct NavStepInput {
   bool has_goal = false;
   Eigen::Vector2f goal_xy{0.f, 0.f};
   bool emergency_locked = false;    // WebUI manual control lock ONLY!
+  bool has_odom = true;             // False before first /localization/odometry arrives (defaults true for offline callers)
+  bool odom_fresh = true;           // False when /localization/odometry is unreceived or stale beyond odom_timeout_s
   std::vector<Eigen::Vector3f> cloud_in_gimbal;
   Eigen::Vector3f sensor_origin_in_gimbal{0.f, 0.f, 0.f};  // LiDAR optical center in gimbal_nav for exact 3D ray origin
   bool has_new_cloud = true;        // False when 50Hz tick has no fresh LiDAR frame (avoids turret-sweep ghosting!)

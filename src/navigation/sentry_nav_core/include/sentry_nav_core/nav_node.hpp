@@ -4,6 +4,7 @@
 #include <tf2_ros/transform_listener.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <geometry_msgs/msg/point_stamped.hpp>
@@ -70,11 +71,14 @@ private:
   std::string map_frame_ = "map";
   std::string odom_frame_ = "lio_odom";
   std::string gimbal_frame_ = "gimbal_nav";
+  double odom_timeout_s_ = 0.50;
 
   mutable std::mutex mtx_;
   Eigen::Isometry3d T_map_odom_ = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d T_odom_gimbal_ = Eigen::Isometry3d::Identity();
   Eigen::Vector2f vel_map_{0.f, 0.f};
+  bool has_odom_ = false;
+  std::chrono::steady_clock::time_point last_odom_rx_{};
   float yaw_enc_rad_ = 0.f;
   bool has_last_yaw_base_ = false;
   float last_yaw_base_rad_ = 0.f;
@@ -91,6 +95,8 @@ private:
   uint64_t last_ingested_cloud_seq_ = 0;
 
   uint64_t tick_count_ = 0;
+  bool last_odom_fresh_ = false;
+  bool logged_waiting_odom_ = false;
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;

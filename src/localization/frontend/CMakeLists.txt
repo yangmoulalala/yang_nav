@@ -119,6 +119,12 @@ if(BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
     ament_add_gtest(frontend_input_timing_test test/input_timing_test.cpp)
     target_link_libraries(frontend_input_timing_test zlio)
+
+    ament_add_gtest(frontend_node_recovery_test test/node_recovery_test.cpp)
+    target_include_directories(frontend_node_recovery_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps)
+    target_link_libraries(frontend_node_recovery_test zlio_component)
+    ament_target_dependencies(frontend_node_recovery_test
+        rclcpp rcl_interfaces sensor_msgs nav_msgs geometry_msgs tf2_ros localization_interfaces)
 endif()
 
 ament_package()

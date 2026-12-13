@@ -123,6 +123,7 @@ ROS 通用话题：
 重复时间戳则直接丢弃。尚未输出初始估计时，中断后会清空缓存并在同一代次重新初始化。
 已经开始运行时，`session.coordinated_reset=false` 的独立前端自动换代冷启动；设置为 `true` 后，前端通过
 `FrontendSession.reset_required` 通知后端，待后端冻结输出后再协调重置。统一 bringup 默认开启此模式。
+物理速度／单步跳变熔断触发时同样以 `CloseMode::Cancel` 关闭并废止旧输入队列，因此会按冷启动方式开启新代次（重置初始化尝试诊断计数与跳变基准），并在新代次尚未完成有效 LiDAR + IMU 初始化前不再发布 `/odometry` 与 `/frontend/odometry`。
 
 主动调用 `/stop`、无效输入或程序错误不会触发上述自动恢复。普通处理失败通过 `FrontendSession.failed`
 通知后端冻结输出，前端等待显式重置。冷启动无法补回缺测期间的运动，因此自动冷恢复后需要重新通过先验地图

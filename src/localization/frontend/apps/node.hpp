@@ -50,6 +50,8 @@ private:
     };
     /// 按当前配置构造完整替代资源，不改变运行会话。
     PreparedInput prepareInput() const;
+    /// 安装干净的冷启动估计器、预测器与输入队列，并重置会话级诊断与跳变基准。
+    void installColdInput(PreparedInput prepared);
     /// 从参数文件读取算法配置和 ROS 传输参数，并从 TF 取得雷达外参。
     void loadParameters();
     /// 阻塞等待 TF 中的 imu ← lidar 变换，返回雷达在 IMU 系中的位姿。

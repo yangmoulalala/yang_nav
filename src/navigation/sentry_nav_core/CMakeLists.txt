@@ -75,6 +75,10 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_nav_engine test/test_nav_engine.cpp)
   target_link_libraries(test_nav_engine sentry_nav_engine)
+
+  ament_add_gtest(test_nav_node test/test_nav_node.cpp)
+  target_link_libraries(test_nav_node sentry_nav_component)
+  ament_target_dependencies(test_nav_node rclcpp std_msgs geometry_msgs nav_msgs)
 endif()
 
 ament_package()

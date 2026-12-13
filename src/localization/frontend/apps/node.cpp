@@ -11,7 +11,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -89,6 +91,18 @@ OdometryNode::PreparedInput OdometryNode::prepareInput() const {
     prepared.queue =
         std::make_unique<InputQueue>(maximum_queue_events_, input_limits_.maximum_lidar_points);
     return prepared;
+}
+
+/// 安装干净的冷启动会话资源，并重置代次内序号、后验标记、跳变基准与初始化诊断计数。
+void OdometryNode::installColdInput(PreparedInput prepared) {
+    odometry_ = std::move(prepared.odometry);
+    predictor_ = std::move(prepared.predictor);
+    queue_ = std::move(prepared.queue);
+    has_posterior_ = false;
+    has_last_valid_pos_ = false;
+    last_valid_pos_.setZero();
+    logged_attempts_ = 0;
+    sequence_ = 0;
 }
 
 /// 从参数文件读取全部必填参数，再用 TF 外参完成算法配置的校验与规范化。
@@ -305,6 +319,8 @@ void OdometryNode::startInput() {
     reset_required_ = false;
     input_failed_ = false;
     failure_reported_ = false;
+    has_last_valid_pos_ = false;
+    last_valid_pos_.setZero();
     try {
         setupSubscriptions();
         worker_ = std::thread([this] { work(); });
@@ -436,11 +452,7 @@ void OdometryNode::recoverInput() {
         if (!allow_input_restart_)
             return;
         if (!has_posterior_) {
-            auto prepared = prepareInput();
-            odometry_ = std::move(prepared.odometry);
-            predictor_ = std::move(prepared.predictor);
-            queue_ = std::move(prepared.queue);
-            sequence_ = 0;
+            installColdInput(prepareInput());
             startInput();
             publishSession();
         } else if (coordinated_reset_) {
@@ -456,30 +468,30 @@ void OdometryNode::recoverInput() {
             localization_interfaces::srv::ResetFrontend::Response response;
             reset(request, response);
             if (response.outcome != response.COMPLETED) {
-                RCLCPP_WARN(get_logger(), "Warm recovery returned %s; falling back to clean cold re-init (epoch %lu)",
-                            response.message.c_str(), epoch_ + 1);
-                ++epoch_;
-                auto prepared = prepareInput();
-                odometry_ = std::move(prepared.odometry);
-                predictor_ = std::move(prepared.predictor);
-                queue_ = std::move(prepared.queue);
-                has_posterior_ = false;
-                sequence_ = 0;
+                if (epoch_ == std::numeric_limits<std::uint64_t>::max())
+                    throw std::overflow_error(
+                        "front-end epoch exhausted during fallback cold re-init");
+                const std::uint64_t next_epoch = epoch_ + 1;
+                RCLCPP_WARN(get_logger(),
+                            "Autonomous reset returned outcome %u (%s); activating clean cold "
+                            "re-init (epoch %lu)",
+                            static_cast<unsigned>(response.outcome), response.message.c_str(),
+                            static_cast<unsigned long>(next_epoch));
+                epoch_ = next_epoch;
+                installColdInput(prepareInput());
                 startInput();
                 publishSession();
             }
         }
     } catch (const std::exception& error) {
-        RCLCPP_WARN(get_logger(), "Input recovery exception (%s); performing clean cold restart instead of halting",
+        RCLCPP_WARN(get_logger(),
+                    "Input recovery exception (%s); performing clean cold restart instead of halting",
                     error.what());
         try {
+            if (epoch_ == std::numeric_limits<std::uint64_t>::max())
+                throw std::overflow_error("front-end epoch exhausted during cold restart");
             ++epoch_;
-            auto prepared = prepareInput();
-            odometry_ = std::move(prepared.odometry);
-            predictor_ = std::move(prepared.predictor);
-            queue_ = std::move(prepared.queue);
-            has_posterior_ = false;
-            sequence_ = 0;
+            installColdInput(prepareInput());
             startInput();
             publishSession();
         } catch (const std::exception& fatal_err) {
@@ -505,30 +517,61 @@ void OdometryNode::collect(bool flush) {
             RCLCPP_WARN(get_logger(), "initialization attempt %d rejected: %s", init.attempts,
                         init.reason.c_str());
     }
-    if (odometry_->initialized() && !has_posterior_) {
-        commit(odometry_->estimate());
-        has_posterior_ = true;
-    }
+    if (!odometry_->initialized())
+        return;
+
+    const bool need_initial_commit = !has_posterior_;
+    std::optional<Estimate> initial_estimate;
+    if (need_initial_commit)
+        initial_estimate = odometry_->estimate();
     const auto results = odometry_->processAvailable(flush);
-    if (!results.empty()) {
-        const auto& last_est = results.back().estimate;
-        const bool finite_ok =
-            last_est.state.pose.position.allFinite() && last_est.state.velocity.allFinite();
-        const double speed = finite_ok ? last_est.state.velocity.norm() : 1e9;
-        const double jump = (finite_ok && has_last_valid_pos_)
-                                ? (last_est.state.pose.position - last_valid_pos_).norm()
-                                : 0.0;
+
+    auto checkPhysicalFuse = [&](const Estimate& est, const Vec3& prev_pos,
+                                 bool has_prev) -> bool {
+        const bool finite_ok = est.state.pose.position.allFinite() &&
+                               est.state.pose.rotation.coeffs().allFinite() &&
+                               est.state.velocity.allFinite();
+        const double speed = finite_ok ? est.state.velocity.norm() : 1e9;
+        const double jump =
+            (finite_ok && has_prev) ? (est.state.pose.position - prev_pos).norm() : 0.0;
         if (!finite_ok || speed > max_valid_speed_mps_ || jump > max_single_step_jump_m_) {
-            RCLCPP_WARN(get_logger(),
-                        "ZLIO physical fuse triggered (speed=%.2f m/s, jump=%.2f m); warm recovering",
-                        speed, jump);
+            std::ostringstream reason;
+            reason << std::fixed << std::setprecision(2)
+                   << "ZLIO physical fuse triggered (speed=" << speed << " m/s, jump=" << jump
+                   << " m); cancelling input queue for "
+                   << (!has_posterior_
+                           ? "local cold re-init"
+                           : (coordinated_reset_ ? "coordinated cold reset" : "cold re-init"));
             has_last_valid_pos_ = false;
-            interruptInput("ZLIO physical velocity/jump fuse triggered");
-            return;
+            last_valid_pos_.setZero();
+            interruptInput(reason.str());
+            return false;
         }
-        last_valid_pos_ = last_est.state.pose.position;
+        return true;
+    };
+
+    Vec3 prev_pos = last_valid_pos_;
+    bool has_prev = has_last_valid_pos_;
+    if (initial_estimate) {
+        if (!checkPhysicalFuse(*initial_estimate, prev_pos, has_prev))
+            return;
+        prev_pos = initial_estimate->state.pose.position;
+        has_prev = true;
+    }
+    for (const auto& result : results) {
+        if (!checkPhysicalFuse(result.estimate, prev_pos, has_prev))
+            return;
+        prev_pos = result.estimate.state.pose.position;
+        has_prev = true;
+    }
+
+    if (initial_estimate || !results.empty()) {
+        const Estimate& commit_est =
+            results.empty() ? *initial_estimate : results.back().estimate;
+        commit(commit_est);
+        has_posterior_ = true;
+        last_valid_pos_ = prev_pos;
         has_last_valid_pos_ = true;
-        commit(last_est);
     }
     for (const auto& result : results) {
         localization_interfaces::msg::FrontendFrame message;
@@ -670,18 +713,19 @@ void OdometryNode::reset(const localization_interfaces::srv::ResetFrontend::Requ
         if (warm) {
             predictor_->reset(odometry_->estimate(), odometry_->gravity());
             setResetBoundary(result, source_epoch, previous.state, odometry_->estimate().state);
+            queue_ = std::move(prepared.queue);
+            sequence_ = 0;
+            has_posterior_ = true;
         } else {
-            odometry_ = std::move(prepared.odometry);
-            predictor_ = std::move(prepared.predictor);
+            installColdInput(std::move(prepared));
         }
-        queue_ = std::move(prepared.queue);
         epoch_ = request.target_epoch;
-        sequence_ = 0;
-        has_posterior_ = warm;
         startInput();
         result.message =
             warm ? "ZLIO warm reset; velocity, gravity and biases preserved in the new odom frame"
                  : "ZLIO cold-start session activated";
+        RCLCPP_INFO(get_logger(), "Reset to epoch %lu: %s",
+                    static_cast<unsigned long>(epoch_), result.message.c_str());
         reset_cache_.finish(request, std::move(result), &response);
         publishSession();
     } catch (const std::exception& e) {

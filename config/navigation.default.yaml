@@ -90,6 +90,7 @@ planner:
 # ---- 50Hz 独立 C++ Omni-MPPI（FREE_CRUISE 2-DOF / TUNNEL&SLOPE 3-DOF） ----
 controller:
   control_rate_hz: 50.0           # 主控制循环频率 (Hz)
+  odom_timeout_s: 0.50             # 定位里程计接收超时 (s)；超时后保持目标并持续下发零速度
   xy_goal_tolerance_m: 0.15       # 到达目标容差 (m)（容差内发零平移保持小陀螺）
   reacquire_distance_m: 0.25      # 到达后被撞离触发自动回位的阈值 (m)
   horizon_steps: 20               # MPPI 前瞻步数 (20 * 0.05s = 1.0s)

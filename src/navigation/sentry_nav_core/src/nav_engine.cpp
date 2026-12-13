@@ -92,6 +92,12 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
     c.stuck_min_displacement_m = ct["stuck_min_displacement_m"].as<float>(0.05f);
     c.stuck_escape_speed_mps = ct["stuck_escape_speed_mps"].as<float>(0.45f);
     c.stuck_escape_duration_s = ct["stuck_escape_duration_s"].as<float>(0.9f);
+    if (ct["odom_timeout_s"]) {
+      const float parsed_timeout = ct["odom_timeout_s"].as<float>(c.odom_timeout_s);
+      if (std::isfinite(parsed_timeout) && parsed_timeout > 0.0f) {
+        c.odom_timeout_s = parsed_timeout;
+      }
+    }
   }
 
   configure(c);
@@ -354,6 +360,28 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     out.nav_state = "EMERGENCY_LOCKED";
     out.detail = "WebUI control lock active";
     out.passage_mode = passage_mode_;
+    resetStuckState();
+    return out;
+  }
+
+  // 1. Odometry freshness gate: never drive, update map, or trigger stuck escape from unreceived/stale odom!
+  if (!in.odom_fresh) {
+    out.vx_gimbal = 0.f;
+    out.vy_gimbal = 0.f;
+    out.wr_radps = 0.f;
+    out.pause_tx_for_lock = false;   // Keep chassis receiving explicit zero-velocity commands
+    out.pause_match_update = false;  // Do not block backend localization recovery
+    out.passage_mode = passage_mode_;
+    out.is_through_hole = (passage_mode_ == PassageMode::TUNNEL_DUCK) ? 1 : 0;
+    out.yaw_mode = (passage_mode_ == PassageMode::TUNNEL_DUCK)
+                       ? YAW_TUNNEL_DUCK
+                       : ((passage_mode_ == PassageMode::SLOPE_ALIGN) ? YAW_NAV_WR : YAW_FREE_SPIN);
+    out.nav_state = "IDLE";
+    out.detail = in.has_odom ? "localization odometry stale; holding zero velocity"
+                             : "waiting for /localization/odometry";
+    mppi_.resetWarmStart();
+    last_plan_.path.clear();
+    last_replan_s_ = -1e9;
     resetStuckState();
     return out;
   }

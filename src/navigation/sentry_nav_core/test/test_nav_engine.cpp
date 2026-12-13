@@ -2370,3 +2370,104 @@ TEST(NavEngineTest, EscapeStuckMatchesResidualSpinFootprintAndChecksHardMinProgr
         << "Intermediate hard_cl regression during active ESCAPE_STUCK must cancel immediately!";
   }
 }
+
+TEST(NavEngineTest, OdomFreshnessHelperHandlesUnreceivedFreshTimeoutAndInvalid) {
+  const auto unrx = evaluateOdomFreshness(false, 0.0, 0.5);
+  EXPECT_FALSE(unrx.fresh);
+  EXPECT_FALSE(unrx.ever_received);
+
+  const auto zero_age = evaluateOdomFreshness(true, 0.0, 0.5);
+  EXPECT_TRUE(zero_age.fresh);
+  EXPECT_TRUE(zero_age.ever_received);
+  EXPECT_DOUBLE_EQ(zero_age.age_s, 0.0);
+
+  const auto at_boundary = evaluateOdomFreshness(true, 0.5, 0.5);
+  EXPECT_TRUE(at_boundary.fresh);
+
+  const auto past_boundary = evaluateOdomFreshness(true, 0.5001, 0.5);
+  EXPECT_FALSE(past_boundary.fresh);
+  EXPECT_TRUE(past_boundary.ever_received);
+
+  const auto invalid_timeout = evaluateOdomFreshness(true, 0.1, 0.0);
+  EXPECT_FALSE(invalid_timeout.fresh);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto steady_fresh = evaluateOdomFreshness(true, t0, t0 + std::chrono::milliseconds(150), 0.5);
+  EXPECT_TRUE(steady_fresh.fresh);
+  const auto steady_stale = evaluateOdomFreshness(true, t0, t0 + std::chrono::milliseconds(550), 0.5);
+  EXPECT_FALSE(steady_stale.fresh);
+}
+
+TEST(NavEngineTest, StaleOrUnreceivedOdomZerosCmdVelSuppressesStuckAndResumes) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 8.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.costmap.arena_length_m = 8.0f;
+  cfg.costmap.arena_width_m = 6.0f;
+  cfg.stuck_check_window_s = 1.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(160, 120, 0.05f, 0.0f, 0.0f);
+
+  NavStepInput in;
+  in.T_odom_gimbal = pose2d(1.0, 3.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(6.0f, 3.0f);
+  in.has_new_cloud = false;
+
+  // 1. Before any odom arrives: explicit zero velocity, no TX lock, no ESCAPE_STUCK even > 2s
+  in.has_odom = false;
+  in.odom_fresh = false;
+  for (int i = 0; i < 110; ++i) {
+    in.now_s = 1.0 + i * 0.02;
+    const NavStepOutput out = eng.step(in);
+    EXPECT_FLOAT_EQ(out.vx_gimbal, 0.0f);
+    EXPECT_FLOAT_EQ(out.vy_gimbal, 0.0f);
+    EXPECT_FLOAT_EQ(out.wr_radps, 0.0f);
+    EXPECT_FALSE(out.pause_tx_for_lock);
+    EXPECT_FALSE(out.pause_match_update);
+    EXPECT_EQ(out.nav_state, "IDLE");
+  }
+
+  // 2. Odom arrives fresh -> immediately plans and drives toward goal
+  in.has_odom = true;
+  in.odom_fresh = true;
+  in.now_s += 0.02;
+  const NavStepOutput fresh_out = eng.step(in);
+  EXPECT_EQ(fresh_out.nav_state, "NAVIGATING");
+  EXPECT_GT(std::hypot(fresh_out.vx_gimbal, fresh_out.vy_gimbal), 0.1f);
+
+  // 3. Odom goes stale with frozen pose for > stuck_check_window_s -> zero cmd_vel, no ESCAPE_STUCK!
+  in.odom_fresh = false;
+  for (int i = 0; i < 100; ++i) {
+    in.now_s += 0.02;
+    const NavStepOutput stale_out = eng.step(in);
+    EXPECT_FLOAT_EQ(stale_out.vx_gimbal, 0.0f);
+    EXPECT_FLOAT_EQ(stale_out.vy_gimbal, 0.0f);
+    EXPECT_FLOAT_EQ(stale_out.wr_radps, 0.0f);
+    EXPECT_FALSE(stale_out.pause_tx_for_lock);
+    EXPECT_FALSE(stale_out.pause_match_update);
+    EXPECT_EQ(stale_out.nav_state, "IDLE");
+  }
+
+  // 4. Fresh odom resumes -> immediately navigates without triggering false stuck escape
+  in.odom_fresh = true;
+  in.now_s += 0.02;
+  const NavStepOutput resumed_out = eng.step(in);
+  EXPECT_EQ(resumed_out.nav_state, "NAVIGATING");
+  EXPECT_GT(std::hypot(resumed_out.vx_gimbal, resumed_out.vy_gimbal), 0.1f);
+}
+
+TEST(NavEngineTest, LoadConfigYamlReadsOdomTimeout) {
+  const auto path = std::filesystem::temp_directory_path() / "sentry_nav_odom_timeout_cfg.yaml";
+  {
+    std::ofstream ofs(path);
+    ofs << "controller:\n"
+        << "  odom_timeout_s: 0.35\n";
+  }
+  NavEngine eng;
+  std::string err;
+  ASSERT_TRUE(eng.loadConfigYaml(path.string(), &err)) << err;
+  EXPECT_NEAR(eng.config().odom_timeout_s, 0.35f, 1e-5f);
+  std::filesystem::remove(path);
+}

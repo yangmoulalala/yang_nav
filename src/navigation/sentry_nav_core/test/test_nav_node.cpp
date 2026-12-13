@@ -1,0 +1,265 @@
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <geometry_msgs/msg/point_stamped.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include "sentry_nav_core/nav_node.hpp"
+
+namespace {
+
+class RclcppGuard {
+ public:
+  RclcppGuard() {
+    if (!rclcpp::ok()) rclcpp::init(0, nullptr);
+  }
+  ~RclcppGuard() {
+    if (rclcpp::ok()) rclcpp::shutdown();
+  }
+};
+
+struct TempCleanup {
+  std::filesystem::path file;
+  std::filesystem::path dir;
+  ~TempCleanup() {
+    std::error_code ec;
+    if (!file.empty()) std::filesystem::remove(file, ec);
+    if (!dir.empty()) std::filesystem::remove_all(dir, ec);
+  }
+};
+
+std::string writeTempConfig(const std::string& filename, const std::string& body) {
+  const auto path = std::filesystem::temp_directory_path() / filename;
+  std::ofstream ofs(path);
+  ofs << body;
+  return path.string();
+}
+
+nav_msgs::msg::Odometry makeOdom(double x, double y, double z = 0.05) {
+  nav_msgs::msg::Odometry m;
+  m.header.frame_id = "map";
+  m.child_frame_id = "gimbal_nav";
+  m.pose.pose.position.x = x;
+  m.pose.pose.position.y = y;
+  m.pose.pose.position.z = z;
+  m.pose.pose.orientation.w = 1.0;
+  return m;
+}
+
+bool isZeroTwist(const geometry_msgs::msg::Twist& tw) {
+  return std::abs(tw.linear.x) < 1e-6 && std::abs(tw.linear.y) < 1e-6 && std::abs(tw.angular.z) < 1e-6;
+}
+
+double twistSpeed(const geometry_msgs::msg::Twist& tw) {
+  return std::hypot(tw.linear.x, tw.linear.y);
+}
+
+}  // namespace
+
+TEST(NavNodeTest, UnreceivedOdomPublishesExplicitZeroAndPreservesGoalUntilFreshOdomArrives) {
+  RclcppGuard guard;
+  const auto session_dir = std::filesystem::temp_directory_path() / "sentry_nav_node_test_init";
+  std::filesystem::remove_all(session_dir);
+  const std::string cfg_path = writeTempConfig(
+      "sentry_nav_node_test_init.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: false\n"
+      "arena:\n"
+      "  length_m: 8.0\n"
+      "  width_m: 6.0\n"
+      "controller:\n"
+      "  odom_timeout_s: 0.25\n");
+  TempCleanup cleanup{cfg_path, session_dir};
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto nav_node = std::make_shared<sentry_nav_core::NavNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("nav_node_init_tester");
+
+  std::vector<geometry_msgs::msg::Twist> cmds;
+  std::vector<bool> lock_flags;
+  std::vector<std::string> statuses;
+  auto cmd_sub = tester->create_subscription<geometry_msgs::msg::Twist>(
+      "/cmd_vel", 50, [&](const geometry_msgs::msg::Twist::SharedPtr m) { cmds.push_back(*m); });
+  auto lock_sub = tester->create_subscription<std_msgs::msg::Bool>(
+      "/chassis/pause_tx", 50, [&](const std_msgs::msg::Bool::SharedPtr m) { lock_flags.push_back(m->data); });
+  auto status_sub = tester->create_subscription<std_msgs::msg::String>(
+      "/nav/status_json", 20, [&](const std_msgs::msg::String::SharedPtr m) { statuses.push_back(m->data); });
+
+  auto goal_pub = tester->create_publisher<geometry_msgs::msg::PointStamped>("/nav/goal_xy", 10);
+  auto odom_pub = tester->create_publisher<nav_msgs::msg::Odometry>("/localization/odometry", 20);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(nav_node);
+  exec.add_node(tester);
+
+  auto pump = [&](int ms) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+
+  const auto disc_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < disc_end &&
+         (goal_pub->get_subscription_count() == 0 || odom_pub->get_subscription_count() == 0 ||
+          cmd_sub->get_publisher_count() == 0 || lock_sub->get_publisher_count() == 0 ||
+          status_sub->get_publisher_count() == 0)) {
+    pump(10);
+  }
+  ASSERT_GT(goal_pub->get_subscription_count(), 0U);
+  ASSERT_GT(odom_pub->get_subscription_count(), 0U);
+  ASSERT_GT(cmd_sub->get_publisher_count(), 0U);
+  ASSERT_GT(lock_sub->get_publisher_count(), 0U);
+  ASSERT_GT(status_sub->get_publisher_count(), 0U);
+  cmds.clear();
+  lock_flags.clear();
+  statuses.clear();
+
+  geometry_msgs::msg::PointStamped goal;
+  goal.header.frame_id = "map";
+  goal.point.x = 5.0;
+  goal.point.y = 3.0;
+  goal_pub->publish(goal);
+  pump(250);
+
+  ASSERT_FALSE(cmds.empty());
+  for (const auto& tw : cmds) {
+    EXPECT_TRUE(isZeroTwist(tw));
+  }
+  ASSERT_FALSE(lock_flags.empty());
+  EXPECT_FALSE(lock_flags.back());
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"nav_state\":\"IDLE\""), std::string::npos);
+  EXPECT_NE(statuses.back().find("\"goal\":{\"has\":true,\"x\":5.000,\"y\":3.000"), std::string::npos);
+
+  cmds.clear();
+  statuses.clear();
+  odom_pub->publish(makeOdom(1.0, 3.0));
+  pump(120);
+
+  ASSERT_FALSE(cmds.empty());
+  EXPECT_GT(twistSpeed(cmds.back()), 0.1);
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"nav_state\":\"NAVIGATING\""), std::string::npos);
+  EXPECT_NE(statuses.back().find("\"goal\":{\"has\":true,\"x\":5.000,\"y\":3.000"), std::string::npos);
+}
+
+TEST(NavNodeTest, StaleOdomZerosCmdVelPreservesAndUpdatesGoalAndResumesOnFreshOdom) {
+  RclcppGuard guard;
+  const auto session_dir = std::filesystem::temp_directory_path() / "sentry_nav_node_test_stale";
+  std::filesystem::remove_all(session_dir);
+  const std::string cfg_path = writeTempConfig(
+      "sentry_nav_node_test_stale.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: false\n"
+      "arena:\n"
+      "  length_m: 8.0\n"
+      "  width_m: 6.0\n"
+      "controller:\n"
+      "  odom_timeout_s: 0.50\n");
+  TempCleanup cleanup{cfg_path, session_dir};
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  opts.append_parameter_override("odom_timeout_s", 0.15);
+  auto nav_node = std::make_shared<sentry_nav_core::NavNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("nav_node_stale_tester");
+
+  std::vector<geometry_msgs::msg::Twist> cmds;
+  std::vector<bool> lock_flags;
+  std::vector<std::string> statuses;
+  auto cmd_sub = tester->create_subscription<geometry_msgs::msg::Twist>(
+      "/cmd_vel", 50, [&](const geometry_msgs::msg::Twist::SharedPtr m) { cmds.push_back(*m); });
+  auto lock_sub = tester->create_subscription<std_msgs::msg::Bool>(
+      "/chassis/pause_tx", 50, [&](const std_msgs::msg::Bool::SharedPtr m) { lock_flags.push_back(m->data); });
+  auto status_sub = tester->create_subscription<std_msgs::msg::String>(
+      "/nav/status_json", 20, [&](const std_msgs::msg::String::SharedPtr m) { statuses.push_back(m->data); });
+
+  auto goal_pub = tester->create_publisher<geometry_msgs::msg::PointStamped>("/nav/goal_xy", 10);
+  auto cmd_json_pub = tester->create_publisher<std_msgs::msg::String>("/nav/command_json", 10);
+  auto odom_pub = tester->create_publisher<nav_msgs::msg::Odometry>("/localization/odometry", 20);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(nav_node);
+  exec.add_node(tester);
+
+  auto pump = [&](int ms, bool keep_odom = false) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      if (keep_odom) odom_pub->publish(makeOdom(1.0, 3.0));
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  };
+
+  const auto disc_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < disc_end &&
+         (goal_pub->get_subscription_count() == 0 || cmd_json_pub->get_subscription_count() == 0 ||
+          odom_pub->get_subscription_count() == 0 || cmd_sub->get_publisher_count() == 0 ||
+          lock_sub->get_publisher_count() == 0 || status_sub->get_publisher_count() == 0)) {
+    pump(10, false);
+  }
+  ASSERT_GT(goal_pub->get_subscription_count(), 0U);
+  ASSERT_GT(cmd_json_pub->get_subscription_count(), 0U);
+  ASSERT_GT(odom_pub->get_subscription_count(), 0U);
+  ASSERT_GT(cmd_sub->get_publisher_count(), 0U);
+  ASSERT_GT(lock_sub->get_publisher_count(), 0U);
+  ASSERT_GT(status_sub->get_publisher_count(), 0U);
+  cmds.clear();
+  lock_flags.clear();
+  statuses.clear();
+
+  geometry_msgs::msg::PointStamped goal;
+  goal.header.frame_id = "map";
+  goal.point.x = 5.0;
+  goal.point.y = 3.0;
+  goal_pub->publish(goal);
+  pump(120, true);
+  ASSERT_FALSE(cmds.empty());
+  EXPECT_GT(twistSpeed(cmds.back()), 0.1);
+
+  // Stop odom > 0.15s timeout -> cmd_vel must return to explicit zero and stay zero even on goal update
+  pump(220, false);
+  cmds.clear();
+  statuses.clear();
+  lock_flags.clear();
+
+  std_msgs::msg::String new_goal;
+  new_goal.data = "{\"action\":\"set_goal\",\"x\":6.0,\"y\":2.0}";
+  cmd_json_pub->publish(new_goal);
+  pump(160, false);
+
+  ASSERT_FALSE(cmds.empty());
+  for (const auto& tw : cmds) {
+    EXPECT_TRUE(isZeroTwist(tw));
+  }
+  ASSERT_FALSE(lock_flags.empty());
+  EXPECT_FALSE(lock_flags.back());
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"nav_state\":\"IDLE\""), std::string::npos);
+  EXPECT_NE(statuses.back().find("\"goal\":{\"has\":true,\"x\":6.000,\"y\":2.000"), std::string::npos);
+
+  // Fresh odom resumes (without LiDAR clouds) -> navigation continues toward preserved goal (6.0, 2.0)
+  cmds.clear();
+  statuses.clear();
+  pump(140, true);
+  ASSERT_FALSE(cmds.empty());
+  EXPECT_GT(twistSpeed(cmds.back()), 0.1);
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"nav_state\":\"NAVIGATING\""), std::string::npos);
+  EXPECT_NE(statuses.back().find("\"goal\":{\"has\":true,\"x\":6.000,\"y\":2.000"), std::string::npos);
+}
