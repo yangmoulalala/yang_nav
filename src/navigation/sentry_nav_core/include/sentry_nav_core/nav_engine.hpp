@@ -139,6 +139,9 @@ private:
   double stuck_anchor_s_ = -1.0;
   double escape_until_s_ = -1.0;
   Eigen::Vector2f escape_dir_{1.f, 0.f};
+  Eigen::Vector2f escape_start_xy_{0.f, 0.f};
+  float escape_start_cl_ = 0.0f;
+  float escape_start_hard_cl_ = 10.0f;
   float escape_speed_mps_ = 0.45f;
   bool has_stuck_cluster_ = false;
   Eigen::Vector2f stuck_cluster_xy_{0.f, 0.f};

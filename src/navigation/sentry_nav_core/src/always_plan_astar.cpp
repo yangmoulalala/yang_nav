@@ -19,6 +19,63 @@ inline float pointToSegmentDist(const Eigen::Vector2f& a,
   return (p - (a + t * ab)).norm();
 }
 
+size_t closestWaypointIndex(const std::vector<Eigen::Vector2f>& path, const Eigen::Vector2f& xy) {
+  size_t best_i = 0;
+  float best_d2 = 1e9f;
+  for (size_t i = 0; i < path.size(); ++i) {
+    const float d2 = (path[i] - xy).squaredNorm();
+    if (d2 < best_d2) {
+      best_d2 = d2;
+      best_i = i;
+    }
+  }
+  return best_i;
+}
+
+float oneSidedSubsampledMaxDist(const std::vector<Eigen::Vector2f>& a,
+                                size_t a_start,
+                                const std::vector<Eigen::Vector2f>& b,
+                                size_t b_start) {
+  auto sampleIndices = [](size_t start, size_t end) {
+    std::vector<size_t> idx;
+    if (start >= end) return idx;
+    const size_t len = end - start;
+    constexpr size_t kMaxSamples = 24;
+    if (len <= kMaxSamples) {
+      idx.reserve(len);
+      for (size_t i = start; i < end; ++i) idx.push_back(i);
+    } else {
+      idx.reserve(kMaxSamples);
+      for (size_t k = 0; k < kMaxSamples; ++k) {
+        idx.push_back(start + (k * (len - 1)) / (kMaxSamples - 1));
+      }
+    }
+    return idx;
+  };
+  const auto ia = sampleIndices(a_start, a.size());
+  const auto ib = sampleIndices(b_start, b.size());
+  if (ia.empty() || ib.empty()) return 0.0f;
+
+  float max_d = 0.0f;
+  for (size_t i : ia) {
+    const Eigen::Vector2f& p = a[i];
+    float min_d = (p - b[ib.front()]).norm();
+    for (size_t j = 0; j + 1 < ib.size(); ++j) {
+      min_d = std::min(min_d, pointToSegmentDist(b[ib[j]], b[ib[j + 1]], p));
+    }
+    max_d = std::max(max_d, min_d);
+  }
+  return max_d;
+}
+
+float routeDeviationM(const std::vector<Eigen::Vector2f>& a,
+                      size_t a_start,
+                      const std::vector<Eigen::Vector2f>& b,
+                      size_t b_start) {
+  return std::max(oneSidedSubsampledMaxDist(a, a_start, b, b_start),
+                  oneSidedSubsampledMaxDist(b, b_start, a, a_start));
+}
+
 bool segmentEsdfSafe(const Eigen::Vector2f& a,
                      const Eigen::Vector2f& b,
                      float min_sd,
@@ -201,6 +258,10 @@ void AlwaysPlanAStar::resetRerouteState() {
   active_path_.clear();
   active_path_cost_ = 1e9;
   blocked_since_s_ = -1.0;
+  pending_cand_path_.clear();
+  cand_better_since_s_ = -1.0;
+  last_distinct_switch_s_ = -1.0;
+  distinct_switch_count_ = 0;
 }
 
 Eigen::Vector2f AlwaysPlanAStar::projectGoalToFree(const Eigen::Vector2f& start_xy,
@@ -319,12 +380,7 @@ double AlwaysPlanAStar::evaluatePathCost(const std::vector<Eigen::Vector2f>& pat
                                          const LocalCostmap& costmap,
                                          const Eigen::Vector2f& robot_xy) const {
   if (path.size() < 2) return 1e9;
-  size_t best_i = 0;
-  float best_d2 = 1e9f;
-  for (size_t i = 0; i < path.size(); ++i) {
-    const float d2 = (path[i] - robot_xy).squaredNorm();
-    if (d2 < best_d2) { best_d2 = d2; best_i = i; }
-  }
+  const size_t best_i = closestWaypointIndex(path, robot_xy);
   double total = 0.0;
   for (size_t i = best_i; i + 1 < path.size(); ++i) {
     const float seg = (path[i + 1] - path[i]).norm();
@@ -343,12 +399,7 @@ bool AlwaysPlanAStar::isPathBlockedByDynamic(const std::vector<Eigen::Vector2f>&
                                              const Eigen::Vector2f& robot_xy) const {
   if (path.size() < 2) return false;
   // Find closest waypoint on active path, then scan ahead 4.5m for dynamic blockage
-  size_t best_i = 0;
-  float best_d2 = 1e9f;
-  for (size_t i = 0; i < path.size(); ++i) {
-    const float d2 = (path[i] - robot_xy).squaredNorm();
-    if (d2 < best_d2) { best_d2 = d2; best_i = i; }
-  }
+  const size_t best_i = closestWaypointIndex(path, robot_xy);
   float ahead = 0.0f;
   int dyn_hits = 0;
   for (size_t i = best_i; i < path.size() && ahead < 4.5f; ++i) {
@@ -692,7 +743,7 @@ PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
                                  double now_s,
                                  const TerrainGrid* prior_terrain) {
   PlanResult res;
-  const bool goal_changed = (goal_xy - last_goal_).norm() > 0.15f;
+  const bool goal_changed = (goal_xy - last_goal_).norm() > 0.05f;
   if (goal_changed) {
     resetRerouteState();
     last_goal_ = goal_xy;
@@ -723,10 +774,21 @@ PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
   }
 
   // 3. Check enemy blocking persistence on active path
+  if (blocked_since_s_ > now_s) blocked_since_s_ = -1.0;
+  if (last_distinct_switch_s_ > now_s) {
+    last_distinct_switch_s_ = -1.0;
+    distinct_switch_count_ = 0;
+    pending_cand_path_.clear();
+    cand_better_since_s_ = -1.0;
+  } else if (cand_better_since_s_ > now_s) {
+    pending_cand_path_.clear();
+    cand_better_since_s_ = -1.0;
+  }
+
   bool confirmed_blocked = false;
   if (!active_path_.empty() && isPathBlockedByDynamic(active_path_, costmap, start_xy)) {
     if (blocked_since_s_ < 0.0) blocked_since_s_ = now_s;
-    if (now_s - blocked_since_s_ >= cfg_.block_confirm_s) confirmed_blocked = true;
+    if ((now_s - blocked_since_s_) + 1e-6 >= static_cast<double>(cfg_.block_confirm_s)) confirmed_blocked = true;
   } else {
     blocked_since_s_ = -1.0;
   }
@@ -760,13 +822,68 @@ PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
     res.used_straight_breakout = true;
   }
 
-  // 6. Re-evaluate active path on CURRENT costmap so hysteresis compares apples-to-apples and detects new walls!
+  // 6. Re-evaluate active path on CURRENT costmap so hysteresis compares apples-to-apples and prevents route oscillation!
   const double cur_active_cost = active_path_.empty() ? 1e9 : evaluatePathCost(active_path_, costmap, start_xy);
-  if (active_path_.empty() || goal_changed || confirmed_blocked ||
-      cand_cost < cur_active_cost * (1.0 - cfg_.reroute_hysteresis_ratio)) {
+  const bool cost_significantly_better = cand_cost < cur_active_cost * (1.0 - cfg_.reroute_hysteresis_ratio);
+
+  bool switch_to_cand = false;
+  bool is_distinct = false;
+  if (active_path_.empty() || goal_changed) {
+    switch_to_cand = true;
+  } else {
+    const size_t active_best_i = closestWaypointIndex(active_path_, start_xy);
+    is_distinct = routeDeviationM(active_path_, active_best_i, cand_path, 0) >= cfg_.distinct_route_deviation_m;
+
+    if (confirmed_blocked) {
+      switch_to_cand = true;
+    } else if (!is_distinct) {
+      pending_cand_path_.clear();
+      cand_better_since_s_ = -1.0;
+      if (cost_significantly_better) {
+        switch_to_cand = true;
+      }
+    } else {
+      // Unblocked distinct-route switch: enforce ratcheted post-switch commitment cooldown and sustained
+      // candidate confirmation so transient dynamic clutter / TTL decay never drives rapid route oscillation.
+      const int exp_step = std::min(std::max(0, distinct_switch_count_ - 1), 2);
+      const double eff_cooldown_s = static_cast<double>(cfg_.reroute_cooldown_s) * static_cast<double>(1 << exp_step);
+      const bool in_cooldown =
+          (last_distinct_switch_s_ >= 0.0) && ((now_s - last_distinct_switch_s_) < eff_cooldown_s);
+
+      if (!in_cooldown && cost_significantly_better) {
+        const bool same_pending =
+            !pending_cand_path_.empty() &&
+            routeDeviationM(pending_cand_path_, closestWaypointIndex(pending_cand_path_, start_xy),
+                            cand_path, closestWaypointIndex(cand_path, start_xy)) < cfg_.distinct_route_deviation_m;
+        if (!same_pending) {
+          cand_better_since_s_ = now_s;
+        }
+        pending_cand_path_ = cand_path;
+        const double confirm_s =
+            std::max(static_cast<double>(cfg_.distinct_reroute_confirm_s), static_cast<double>(cfg_.block_confirm_s));
+        if ((now_s - cand_better_since_s_) + 1e-6 >= confirm_s) {
+          switch_to_cand = true;
+        }
+      } else {
+        pending_cand_path_.clear();
+        cand_better_since_s_ = -1.0;
+      }
+    }
+  }
+
+  if (switch_to_cand) {
     if (confirmed_blocked && !active_path_.empty()) {
       res.rerouted_around_block = true;
     }
+    if (!active_path_.empty() && !goal_changed && is_distinct) {
+      last_distinct_switch_s_ = now_s;
+      ++distinct_switch_count_;
+      blocked_since_s_ = -1.0;
+    } else if (confirmed_blocked) {
+      blocked_since_s_ = -1.0;
+    }
+    pending_cand_path_.clear();
+    cand_better_since_s_ = -1.0;
     active_path_ = cand_path;
     active_path_cost_ = cand_cost;
   } else {

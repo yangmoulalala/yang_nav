@@ -216,10 +216,11 @@ void NavNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg) {
   } catch (const tf2::TransformException&) {
   }
 
-  // Rotate body-frame (gimbal_nav) twist into map world frame for Omni-MPPI!
+  // Rotate body-frame (gimbal_nav) twist into map world frame using the message's own T_map_gimbal
+  // so velocity transformation stays strictly time-consistent with msg->twist!
   const Eigen::Vector3d v_body(msg->twist.twist.linear.x, msg->twist.twist.linear.y,
                                msg->twist.twist.linear.z);
-  const Eigen::Vector3d v_map = (T_mo * T_og).linear() * v_body;
+  const Eigen::Vector3d v_map = T_map_g.linear() * v_body;
 
   std::lock_guard<std::mutex> lk(mtx_);
   T_map_odom_ = T_mo;

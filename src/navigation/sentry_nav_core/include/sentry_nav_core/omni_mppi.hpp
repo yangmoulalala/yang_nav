@@ -76,6 +76,13 @@ inline float symmetricYawError90(float target_rad, float current_rad) {
   return 0.25f * std::atan2(std::sin(4.0f * d), std::cos(4.0f * d));
 }
 
+/// Effective swept-square spin angle shared by MPPI rollout checks and active escape footprint checks.
+inline float effectiveSpinSweepRad(PassageMode mode, float spin_rate_radps, const MppiConfig& cfg) {
+  if (mode == PassageMode::FREE_CRUISE) return 1.5707963f;
+  const float excess_spin = std::max(0.0f, std::abs(spin_rate_radps) - cfg.max_wr_radps);
+  return std::min(1.5707963f, excess_spin * cfg.brake_window_s);
+}
+
 /// Standalone 50Hz C++20 Omni-MPPI controller:
 /// - Fixed-world frame (map) rollout & acceleration limits
 /// - Automatically runs 2-DOF (vx, vy) in FREE_CRUISE and 3-DOF (vx, vy, wr) in TUNNEL_DUCK/SLOPE_ALIGN
@@ -94,6 +101,10 @@ public:
 private:
   MppiConfig cfg_;
   std::vector<Eigen::Vector3f> warm_u_;  // (vx_world, vy_world, wr_chassis) per step
+  Eigen::Vector2f vel_est_{0.f, 0.f};
+  bool has_vel_est_ = false;
+  Eigen::Vector2f last_vel_cmd_{0.f, 0.f};
+  bool has_last_vel_cmd_ = false;
   float last_wr_cmd_ = 0.0f;             // Previous commanded chassis angular velocity (rad/s)
   std::mt19937 rng_;
 };

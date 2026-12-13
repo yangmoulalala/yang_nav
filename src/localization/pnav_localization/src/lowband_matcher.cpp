@@ -40,6 +40,7 @@ struct LowBandMatcher::Impl {
   std::vector<Eigen::Vector3f> prior_normals;
   std::unique_ptr<CloudAdaptor> adaptor;
   std::unique_ptr<KDTree> tree;
+  TerrainElevation terrain;
   float roi_xmin = 0.f;
   float roi_xmax = 0.f;
   float roi_ymin = 0.f;
@@ -50,6 +51,24 @@ LowBandMatcher::LowBandMatcher() : impl_(std::make_unique<Impl>()) {}
 LowBandMatcher::~LowBandMatcher() = default;
 
 void LowBandMatcher::setConfig(const MatcherConfig& cfg) { cfg_ = cfg; }
+
+void LowBandMatcher::setTerrainElevation(const TerrainElevation* terrain) {
+  if (terrain && terrain->valid()) {
+    impl_->terrain = *terrain;
+  } else {
+    impl_->terrain = TerrainElevation{};
+  }
+}
+
+void LowBandMatcher::resolveZBand(float z_min_override_m, float z_max_override_m,
+                                  float& z_min_out, float& z_max_out) const {
+  const bool has_min = std::isfinite(z_min_override_m) && (z_min_override_m > -99.0f);
+  const bool has_max = std::isfinite(z_max_override_m) && (z_max_override_m > -99.0f);
+  z_min_out = has_min ? z_min_override_m : cfg_.match_z_min_m;
+  z_max_out = (has_max && z_max_override_m > z_min_out)
+                  ? z_max_override_m
+                  : std::max(cfg_.match_z_max_m, z_min_out + 0.10f);
+}
 
 bool LowBandMatcher::hasPrior() const {
   return impl_ && impl_->tree && !impl_->prior_pts.empty();
@@ -80,12 +99,25 @@ std::vector<Eigen::Vector2f> LowBandMatcher::priorPreview2D(size_t max_points) c
   return out;
 }
 
-bool LowBandMatcher::loadPriorCloud(const PointList& raw_prior) {
+bool LowBandMatcher::loadPriorCloud(const PointList& raw_prior, float z_min_override_m,
+                                    float z_max_override_m) {
+  float z_min = 0.f, z_max = 0.f;
+  resolveZBand(z_min_override_m, z_max_override_m, z_min, z_max);
+  const bool use_terrain = impl_->terrain.valid();
   PointList filtered;
   filtered.reserve(raw_prior.size());
   for (const auto& p : raw_prior) {
     if (!p.allFinite()) continue;
-    if (p.z() < cfg_.match_z_min_m || p.z() > cfg_.match_z_max_m) continue;
+    float pt_z_min = z_min;
+    float pt_z_max = z_max;
+    if (use_terrain) {
+      float lz_min = 0.f, lz_max = 0.f;
+      if (impl_->terrain.localBandAt(p.x(), p.y(), cfg_.match_z_min_m, cfg_.match_z_max_m, lz_min, lz_max)) {
+        pt_z_min = lz_min;
+        pt_z_max = lz_max;
+      }
+    }
+    if (p.z() < pt_z_min || p.z() > pt_z_max) continue;
     filtered.push_back(p);
   }
   impl_->prior_pts = voxelDownsample(filtered, std::max(0.04f, cfg_.voxel_size_m * 0.75f));
@@ -144,10 +176,11 @@ bool LowBandMatcher::loadPriorCloud(const PointList& raw_prior) {
   return true;
 }
 
-bool LowBandMatcher::loadPriorFile(const std::string& pcd_path, std::string* error) {
+bool LowBandMatcher::loadPriorFile(const std::string& pcd_path, std::string* error,
+                                   float z_min_override_m, float z_max_override_m) {
   PointList pts;
   if (!readPcdFile(pcd_path, pts, error)) return false;
-  if (!loadPriorCloud(pts)) {
+  if (!loadPriorCloud(pts, z_min_override_m, z_max_override_m)) {
     if (error) *error = "prior cloud has too few low-band points in " + pcd_path;
     return false;
   }
@@ -155,7 +188,11 @@ bool LowBandMatcher::loadPriorFile(const std::string& pcd_path, std::string* err
 }
 
 PointList LowBandMatcher::filterSourceLowBand(const PointList& source_leveled,
-                                              float sensor_z_m) const {
+                                              float sensor_z_m,
+                                              float z_min_override_m,
+                                              float z_max_override_m) const {
+  float z_min = 0.f, z_max = 0.f;
+  resolveZBand(z_min_override_m, z_max_override_m, z_min, z_max);
   PointList kept;
   kept.reserve(source_leveled.size() / 4 + 16);
   for (const auto& p : source_leveled) {
@@ -163,15 +200,54 @@ PointList LowBandMatcher::filterSourceLowBand(const PointList& source_leveled,
     const float r2 = p.x() * p.x() + p.y() * p.y();
     if (r2 < 0.12f * 0.12f || r2 > 18.0f * 18.0f) continue;
     const float z_field = p.z() + sensor_z_m;
-    if (z_field < cfg_.match_z_min_m || z_field > cfg_.match_z_max_m) continue;
+    if (z_field < z_min || z_field > z_max) continue;
     kept.push_back(p);
   }
   return voxelDownsample(kept, cfg_.voxel_size_m);
 }
 
+PointList LowBandMatcher::rejectTerrainFloors(const PointList& src_leveled,
+                                              const Eigen::Isometry3d& pose_map) const {
+  if (!impl_->terrain.valid() || src_leveled.empty()) return src_leveled;
+  const double tx = pose_map.translation().x();
+  const double ty = pose_map.translation().y();
+  const double tz = pose_map.translation().z();
+  const double yaw = extractYaw(pose_map.linear());
+  const double c = std::cos(yaw), s = std::sin(yaw);
+  PointList filtered;
+  filtered.reserve(src_leveled.size());
+  for (const auto& ps : src_leveled) {
+    const double qx = c * ps.x() - s * ps.y() + tx;
+    const double qy = s * ps.x() + c * ps.y() + ty;
+    const float qz = static_cast<float>(ps.z() + tz);
+    if (impl_->terrain.isConfirmedFloorPoint(qx, qy, qz, cfg_.match_z_min_m)) continue;
+    filtered.push_back(ps);
+  }
+  return filtered;
+}
+
 MatchResult LowBandMatcher::refineLocal(const PointList& source_leveled,
                                         const Eigen::Isometry3d& initial_pose,
-                                        double max_corr_override_m) const {
+                                        double max_corr_override_m,
+                                        float z_min_override_m,
+                                        float z_max_override_m) const {
+  if (!hasPrior()) {
+    MatchResult res;
+    res.pose_map = initial_pose;
+    res.summary = "no prior map loaded";
+    return res;
+  }
+  const float sensor_z = static_cast<float>(initial_pose.translation().z());
+  PointList src = filterSourceLowBand(source_leveled, sensor_z, z_min_override_m, z_max_override_m);
+  if (impl_->terrain.valid()) {
+    src = rejectTerrainFloors(src, initial_pose);
+  }
+  return refineLocalFiltered(src, initial_pose, max_corr_override_m);
+}
+
+MatchResult LowBandMatcher::refineLocalFiltered(const PointList& src,
+                                                const Eigen::Isometry3d& initial_pose,
+                                                double max_corr_override_m) const {
   MatchResult res;
   res.pose_map = initial_pose;
   if (!hasPrior()) {
@@ -179,8 +255,6 @@ MatchResult LowBandMatcher::refineLocal(const PointList& source_leveled,
     return res;
   }
 
-  const float sensor_z = static_cast<float>(initial_pose.translation().z());
-  const PointList src = filterSourceLowBand(source_leveled, sensor_z);
   res.filtered_source_points = static_cast<int>(src.size());
   if (src.size() < 15) {
     res.summary = "too few low-band source points (" + std::to_string(src.size()) + ")";
@@ -361,7 +435,9 @@ MatchResult LowBandMatcher::refineLocal(const PointList& source_leveled,
 
 MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
                                             const Eigen::Isometry3d& hint_pose,
-                                            bool full_yaw_sweep) const {
+                                            bool full_yaw_sweep,
+                                            float z_min_override_m,
+                                            float z_max_override_m) const {
   if (!hasPrior()) {
     MatchResult res;
     res.pose_map = hint_pose;
@@ -370,7 +446,7 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
   }
 
   const float sensor_z = static_cast<float>(hint_pose.translation().z());
-  const PointList src = filterSourceLowBand(source_leveled, sensor_z);
+  const PointList src = filterSourceLowBand(source_leveled, sensor_z, z_min_override_m, z_max_override_m);
   if (src.size() < 15) {
     MatchResult res;
     res.pose_map = hint_pose;
@@ -446,8 +522,9 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
 
   for (size_t i = 0; i < top_k; ++i) {
     const Eigen::Isometry3d seed = makePose4D(hyps[i].x, hyps[i].y, hyps[i].z, hyps[i].yaw);
-    const MatchResult coarse_ref = refineLocal(src, seed, 0.80);
-    const MatchResult fine_ref = refineLocal(src, coarse_ref.pose_map, cfg_.max_correspondence_m);
+    const PointList seed_src = impl_->terrain.valid() ? rejectTerrainFloors(src, seed) : src;
+    const MatchResult coarse_ref = refineLocalFiltered(seed_src, seed, 0.80);
+    const MatchResult fine_ref = refineLocalFiltered(seed_src, coarse_ref.pose_map, cfg_.max_correspondence_m);
     const double metric = fine_ref.inlier_ratio - 2.0 * std::min(fine_ref.rmse_m, 0.5);
     refined.push_back(fine_ref);
     if (metric > best_metric) {

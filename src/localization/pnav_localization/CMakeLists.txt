@@ -77,6 +77,11 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_lowband_matcher test/test_lowband_matcher.cpp)
   target_link_libraries(test_lowband_matcher pnav_localization_core)
+  ament_add_gtest(test_localizer_node test/test_localizer_node.cpp)
+  target_link_libraries(test_localizer_node pnav_localizer_component)
+  ament_target_dependencies(test_localizer_node
+    rclcpp localization_interfaces nav_msgs tf2_msgs
+  )
 endif()
 
 ament_package()

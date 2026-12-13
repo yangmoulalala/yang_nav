@@ -83,6 +83,9 @@ planner:
   dynamic_block_cost: 80.0        # 敌车持续堵路代价（触发自动换走替代通路）
   reroute_hysteresis_ratio: 0.15  # 换路防抖滞回比例（新路代价须优 15% 才切换）
   block_confirm_s: 0.30           # 判定主路径被敌车堵死的连续阻塞时间 (s)
+  distinct_route_deviation_m: 1.5 # 判定跨走廊不同候选路径的空间偏离阈值 (m)
+  distinct_reroute_confirm_s: 0.60 # 未堵死时跨走廊换线的连续确认时间 (s)
+  reroute_cooldown_s: 4.0         # 跨走廊切线后的主路径承诺冷却基准时间 (s)
 
 # ---- 50Hz 独立 C++ Omni-MPPI（FREE_CRUISE 2-DOF / TUNNEL&SLOPE 3-DOF） ----
 controller:

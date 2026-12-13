@@ -63,6 +63,9 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
     c.costmap.dynamic_block_cost = pl["dynamic_block_cost"].as<float>(80.0f);
     c.planner.reroute_hysteresis_ratio = pl["reroute_hysteresis_ratio"].as<float>(0.15f);
     c.planner.block_confirm_s = pl["block_confirm_s"].as<float>(0.30f);
+    c.planner.distinct_route_deviation_m = pl["distinct_route_deviation_m"].as<float>(1.5f);
+    c.planner.distinct_reroute_confirm_s = pl["distinct_reroute_confirm_s"].as<float>(0.60f);
+    c.planner.reroute_cooldown_s = pl["reroute_cooldown_s"].as<float>(4.0f);
   }
   if (const auto ct = root["controller"]) {
     c.xy_goal_tolerance_m = ct["xy_goal_tolerance_m"].as<float>(0.15f);
@@ -444,6 +447,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     out.nav_state = "HOLDING_GOAL";
     out.detail = "at goal (free spin; auto-reacquire if bumped > " +
                  std::to_string(cfg_.reacquire_distance_m).substr(0, 4) + "m)";
+    mppi_.resetWarmStart();
     resetStuckState();
     return out;
   }
@@ -496,11 +500,18 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
         failed_escape_dirs_.clear();
       }
 
-      const float escape_sweep = (passage_mode_ == PassageMode::FREE_CRUISE) ? 1.5707963f : 0.0f;
+      const float escape_sweep = effectiveSpinSweepRad(passage_mode_, in.spin_rate_radps, cfg_.mppi);
       const float cur_cl = costmap_.sweptSquareClearance(pos_xy.x(), pos_xy.y(), yaw_base, escape_sweep);
+      const float cur_hard_cl = costmap_.hardSafetyClearance(pos_xy.x(), pos_xy.y(), yaw_base, escape_sweep);
 
       std::vector<Eigen::Vector2f> candidates;
-      candidates.reserve(17);
+      candidates.reserve(18);
+      if (costmap_.hasHardSafety() && cur_hard_cl < 0.08f) {
+        const Eigen::Vector2f hgrad = costmap_.hardSafetyGradient(pos_xy.x(), pos_xy.y());
+        if (hgrad.norm() > 0.05f) {
+          candidates.push_back(hgrad.normalized());
+        }
+      }
       const Eigen::Vector2f grad = costmap_.signedGradient(pos_xy.x(), pos_xy.y());
       if (grad.norm() > 0.05f) {
         candidates.push_back(grad.normalized());
@@ -510,15 +521,23 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
         candidates.emplace_back(std::cos(ang), std::sin(ang));
       }
 
-      auto evalDir = [&](const Eigen::Vector2f& d, float& min_cl_out, float& end_cl_out) -> float {
-        const float c1 = costmap_.sweptSquareClearance(pos_xy.x() + d.x() * 0.08f,
-                                                       pos_xy.y() + d.y() * 0.08f, yaw_base, escape_sweep);
-        const float c2 = costmap_.sweptSquareClearance(pos_xy.x() + d.x() * 0.18f,
-                                                       pos_xy.y() + d.y() * 0.18f, yaw_base, escape_sweep);
-        const float c3 = costmap_.sweptSquareClearance(pos_xy.x() + d.x() * 0.32f,
-                                                       pos_xy.y() + d.y() * 0.32f, yaw_base, escape_sweep);
-        min_cl_out = std::min({c1, c2, c3});
-        end_cl_out = c3;
+      auto evalDir = [&](const Eigen::Vector2f& d, float& min_cl_out, float& end_cl_out,
+                         float& hard_min_out, float& hard_end_out) -> float {
+        static constexpr float kSteps[4] = {0.08f, 0.18f, 0.32f, 0.48f};
+        min_cl_out = 1e9f;
+        end_cl_out = 1e9f;
+        hard_min_out = 1e9f;
+        hard_end_out = 1e9f;
+        for (float dist : kSteps) {
+          const float qx = pos_xy.x() + d.x() * dist;
+          const float qy = pos_xy.y() + d.y() * dist;
+          const float c_val = costmap_.sweptSquareClearance(qx, qy, yaw_base, escape_sweep);
+          const float h_val = costmap_.hardSafetyClearance(qx, qy, yaw_base, escape_sweep);
+          min_cl_out = std::min(min_cl_out, c_val);
+          end_cl_out = c_val;
+          hard_min_out = std::min(hard_min_out, h_val);
+          hard_end_out = h_val;
+        }
         return min_cl_out + 0.35f * end_cl_out;
       };
 
@@ -539,11 +558,18 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
         }
         for (const auto& d : candidates) {
           if (pass == 0 && isFailedDir(d)) continue;
-          float min_cl = -1e9f;
-          float end_cl = -1e9f;
-          const float score = evalDir(d, min_cl, end_cl);
-          const bool safe_enough = (min_cl > -0.15f) && (end_cl >= cur_cl - 0.03f || end_cl > 0.0f);
-          if (!safe_enough) continue;
+          float min_cl = -1e9f, end_cl = -1e9f;
+          float hard_min = -1e9f, hard_end = -1e9f;
+          const float score = evalDir(d, min_cl, end_cl, hard_min, hard_end);
+          const bool hard_safe =
+              !costmap_.hasHardSafety() ||
+              ((cur_hard_cl >= 0.0f) ? (hard_min >= 0.0f)
+                                     : (hard_min > cur_hard_cl && hard_end > cur_hard_cl + 0.02f));
+          const bool cl_safe =
+              (cur_cl >= 0.0f)
+                  ? (min_cl >= -0.02f && (end_cl >= cur_cl - 0.03f || end_cl > 0.02f))
+                  : (end_cl > cur_cl + 0.02f && min_cl >= cur_cl - 0.02f);
+          if (!hard_safe || !cl_safe) continue;
           if (score > best_score) {
             best_score = score;
             best_dir = d;
@@ -555,12 +581,54 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
       if (best_dir.norm() > 0.5f) {
         const float boost = 1.0f + 0.35f * static_cast<float>(std::min(consecutive_escape_fails_, 3));
         escape_dir_ = best_dir;
+        escape_start_xy_ = pos_xy;
+        escape_start_cl_ = cur_cl;
+        escape_start_hard_cl_ = cur_hard_cl;
         escape_speed_mps_ = std::min(1.0f, cfg_.stuck_escape_speed_mps * boost);
         escape_until_s_ = in.now_s + cfg_.stuck_escape_duration_s;
         mppi_.resetWarmStart();
       }
       stuck_anchor_s_ = in.now_s;
       stuck_anchor_xy_ = pos_xy;
+    }
+  }
+
+  // Per-tick safety & progress re-evaluation during active ESCAPE_STUCK pulse (never run blind open-loop!)
+  const float active_escape_sweep = effectiveSpinSweepRad(passage_mode_, in.spin_rate_radps, cfg_.mppi);
+  if (in.now_s <= escape_until_s_) {
+    const float cur_cl = costmap_.sweptSquareClearance(pos_xy.x(), pos_xy.y(), yaw_base, active_escape_sweep);
+    const float cur_hard_cl = costmap_.hardSafetyClearance(pos_xy.x(), pos_xy.y(), yaw_base, active_escape_sweep);
+    const Eigen::Vector2f mid_xy = pos_xy + escape_dir_ * (escape_speed_mps_ * 0.06f);
+    const Eigen::Vector2f look_xy = pos_xy + escape_dir_ * (escape_speed_mps_ * 0.12f);
+    const float mid_cl = costmap_.sweptSquareClearance(mid_xy.x(), mid_xy.y(), yaw_base, active_escape_sweep);
+    const float look_cl = costmap_.sweptSquareClearance(look_xy.x(), look_xy.y(), yaw_base, active_escape_sweep);
+    const float next_cl = std::min(mid_cl, look_cl);
+    const float mid_hard_cl = costmap_.hardSafetyClearance(mid_xy.x(), mid_xy.y(), yaw_base, active_escape_sweep);
+    const float look_hard_cl = costmap_.hardSafetyClearance(look_xy.x(), look_xy.y(), yaw_base, active_escape_sweep);
+    const float next_hard_min = std::min(mid_hard_cl, look_hard_cl);
+
+    const bool hard_unsafe =
+        costmap_.hasHardSafety() &&
+        ((cur_hard_cl >= 0.0f && next_hard_min < 0.0f) ||
+         (cur_hard_cl < 0.0f && (next_hard_min <= cur_hard_cl || look_hard_cl <= cur_hard_cl + 0.005f)));
+    const bool cl_worsened =
+        (escape_start_cl_ >= 0.0f)
+            ? (cur_cl < -0.02f || next_cl < -0.02f ||
+               (cur_cl < escape_start_cl_ - 0.05f && next_cl < cur_cl))
+            : (next_cl < cur_cl - 0.02f);
+    const bool freed =
+        ((pos_xy - escape_start_xy_).norm() >= std::max(0.18f, 3.0f * cfg_.stuck_min_displacement_m)) &&
+        cur_cl >= 0.05f;
+
+    if (hard_unsafe || cl_worsened || freed) {
+      escape_until_s_ = -1.0;
+      stuck_anchor_s_ = in.now_s;
+      stuck_anchor_xy_ = pos_xy;
+      mppi_.resetWarmStart();
+      const TerrainGrid* tptr = (cfg_.use_prior_terrain_map && !terrain_.empty()) ? &terrain_ : nullptr;
+      last_plan_ = planner_.plan(pos_xy, in.goal_xy, costmap_, in.now_s, tptr);
+      last_replan_s_ = in.now_s;
+      out.plan = last_plan_;
     }
   }
 
@@ -571,7 +639,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     vel_world = escape_dir_ * escape_speed_mps_;
     out.nav_state = "ESCAPE_STUCK";
     out.detail = "ESDF footprint escape pulse";
-    out.min_clearance_m = costmap_.sweptSquareClearance(pos_xy.x(), pos_xy.y(), yaw_base, 0.0f);
+    out.min_clearance_m = costmap_.sweptSquareClearance(pos_xy.x(), pos_xy.y(), yaw_base, active_escape_sweep);
   } else {
     // 6. 50Hz Standalone C++ Omni-MPPI (2-DOF in FREE_CRUISE, 3-DOF in TUNNEL_DUCK/SLOPE_ALIGN)
     MppiInput mi;

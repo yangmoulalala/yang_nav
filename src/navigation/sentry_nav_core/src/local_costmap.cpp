@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <queue>
 
 namespace sentry_nav_core {
 
@@ -93,6 +94,7 @@ void LocalCostmap::resizeMapGrid(float xmin, float xmax, float ymin, float ymax)
   const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
 
   static_base_occ_.assign(n, 0);
+  hard_safety_occ_.assign(n, 0);
   tunnel_override_allowed_.assign(n, 0);
   static_occ_.assign(n, 0);
   dyn_occ_.assign(n, 0);
@@ -103,6 +105,8 @@ void LocalCostmap::resizeMapGrid(float xmin, float xmax, float ymin, float ymax)
   tunnel_body_mask_.assign(n, 0);
   signed_esdf_.assign(n, 10.0f);
   static_signed_esdf_.assign(n, 10.0f);
+  hard_safety_esdf_.assign(n, 10.0f);
+  has_hard_safety_ = false;
   prev_fused_occ_.clear();
   esdf_cache_valid_ = false;
   last_edt_skipped_ = false;
@@ -215,33 +219,41 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
       const float wx = origin_x_ + (c + 0.5f) * res_;
       const size_t idx = static_cast<size_t>(r) * width_ + c;
       uint8_t s_occ = 0;
+      uint8_t h_occ = 0;
       uint8_t nogo = 0;
       uint8_t unk = 0;
       const bool outside_arena = (wx < arena_xmin_ || wx > arena_xmax_ ||
                                   wy < arena_ymin_ || wy > arena_ymax_);
       if (active) {
-        TerrainLabel lab = prior_terrain->labelAt(wx, wy);
-        if (lab != TERRAIN_OBSTACLE && prior_terrain->resolution() < res_ * 0.8f) {
-          const float q = 0.25f * res_;
-          int obs_subs = 0;
-          if (prior_terrain->labelAt(wx - q, wy - q) == TERRAIN_OBSTACLE) ++obs_subs;
-          if (prior_terrain->labelAt(wx + q, wy - q) == TERRAIN_OBSTACLE) ++obs_subs;
-          if (prior_terrain->labelAt(wx - q, wy + q) == TERRAIN_OBSTACLE) ++obs_subs;
-          if (prior_terrain->labelAt(wx + q, wy + q) == TERRAIN_OBSTACLE) ++obs_subs;
-          // Inside tunnel trigger zones, require >=2 of 4 sub-cells (a true wall face, not a 1-subpixel
-          // tilted-edge graze) so 0.80m tunnels/ramps aren't artificially shrunk by 5-10cm!
-          const int min_subs = prior_terrain->inTunnelTrigger(wx, wy) ? 2 : 1;
-          if (obs_subs >= min_subs) {
-            lab = TERRAIN_OBSTACLE;
+        if (outside_arena) {
+          // Outside known prior arena bounds: hard safety barrier (never optimistic unknown).
+          s_occ = 1;
+          h_occ = 1;
+        } else {
+          TerrainLabel lab = prior_terrain->labelAt(wx, wy);
+          if (lab != TERRAIN_OBSTACLE && prior_terrain->resolution() < res_ * 0.8f) {
+            const float q = 0.25f * res_;
+            int obs_subs = 0;
+            if (prior_terrain->labelAt(wx - q, wy - q) == TERRAIN_OBSTACLE) ++obs_subs;
+            if (prior_terrain->labelAt(wx + q, wy - q) == TERRAIN_OBSTACLE) ++obs_subs;
+            if (prior_terrain->labelAt(wx - q, wy + q) == TERRAIN_OBSTACLE) ++obs_subs;
+            if (prior_terrain->labelAt(wx + q, wy + q) == TERRAIN_OBSTACLE) ++obs_subs;
+            // Inside tunnel trigger zones, require >=2 of 4 sub-cells (a true wall face, not a 1-subpixel
+            // tilted-edge graze) so 0.80m tunnels/ramps aren't artificially shrunk by 5-10cm!
+            const int min_subs = prior_terrain->inTunnelTrigger(wx, wy) ? 2 : 1;
+            if (obs_subs >= min_subs) {
+              lab = TERRAIN_OBSTACLE;
+            }
           }
+          if (lab == TERRAIN_OBSTACLE) s_occ = 1;
+          else if (lab == TERRAIN_STEP_HIGH) nogo = 1;
+          else if (lab == TERRAIN_UNKNOWN) unk = 1;
         }
-        if (lab == TERRAIN_OBSTACLE) s_occ = 1;
-        else if (lab == TERRAIN_STEP_HIGH) nogo = 1;
-        else if (lab == TERRAIN_UNKNOWN) unk = 1;
       } else if (outside_arena) {
         unk = 1;
       }
       static_base_occ_[idx] = s_occ;
+      hard_safety_occ_[idx] = h_occ;
       tunnel_override_allowed_[idx] = 0;
       soft_nogo_[idx] = nogo;
       unknown_mask_[idx] = unk;
@@ -250,6 +262,133 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
     }
   }
   if (active) {
+    // Flood-fill exterior TERRAIN_UNKNOWN connected to outside_arena / grid border:
+    // - Exterior unknown is treated as hard out-of-bounds safety obstacle (never passable).
+    // - Interior unknown islands (not connected to exterior) stay optimistically passable!
+    {
+      const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+      std::vector<uint8_t> vis(n, 0);
+      std::queue<std::pair<int, int>> q;
+      auto seedExterior = [&](int c, int r) {
+        const size_t idx = static_cast<size_t>(r) * width_ + c;
+        if (vis[idx]) return;
+        if (hard_safety_occ_[idx] || unknown_mask_[idx]) {
+          vis[idx] = 1;
+          q.emplace(c, r);
+        }
+      };
+      for (int r = 0; r < height_; ++r) {
+        for (int c = 0; c < width_; ++c) {
+          const float wx = origin_x_ + (c + 0.5f) * res_;
+          const float wy = origin_y_ + (r + 0.5f) * res_;
+          if (wx < arena_xmin_ || wx > arena_xmax_ || wy < arena_ymin_ || wy > arena_ymax_ ||
+              r == 0 || r == height_ - 1 || c == 0 || c == width_ - 1) {
+            seedExterior(c, r);
+          }
+        }
+      }
+      static constexpr int kFillDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+      while (!q.empty()) {
+        auto [cc, cr] = q.front();
+        q.pop();
+        const size_t cidx = static_cast<size_t>(cr) * width_ + cc;
+        if (unknown_mask_[cidx]) {
+          unknown_mask_[cidx] = 0;
+          static_base_occ_[cidx] = 1;
+          hard_safety_occ_[cidx] = 1;
+        }
+        for (const auto& d : kFillDirs) {
+          const int nc = cc + d[0];
+          const int nr = cr + d[1];
+          if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) continue;
+          const size_t nidx = static_cast<size_t>(nr) * width_ + nc;
+          if (!vis[nidx] && unknown_mask_[nidx]) {
+            vis[nidx] = 1;
+            q.emplace(nc, nr);
+          }
+        }
+      }
+    }
+
+    // Detect sustained unguarded vertical drops (>= 0.16m) strictly between TERRAIN_FLAT regions.
+    // Climbable steps (STEP_L1/L2), ramps (SLOPE/FLY_SLOPE), undulation, tunnels, and soft STEP_HIGH
+    // are intentionally excluded so they are never misclassified as hard drop-off obstacles.
+    {
+      auto isFlatCliffSurface = [&](int c, int r, float& z_out) -> bool {
+        if (c < 0 || c >= width_ || r < 0 || r >= height_) return false;
+        const size_t idx = static_cast<size_t>(r) * width_ + c;
+        if (static_base_occ_[idx] || unknown_mask_[idx] || soft_nogo_[idx]) return false;
+        const float wx = origin_x_ + (c + 0.5f) * res_;
+        const float wy = origin_y_ + (r + 0.5f) * res_;
+        if (prior_terrain->labelAt(wx, wy) != TERRAIN_FLAT) {
+          return false;
+        }
+        const float z = prior_terrain->groundZAt(wx, wy, std::numeric_limits<float>::quiet_NaN());
+        if (!std::isfinite(z)) return false;
+        z_out = z;
+        return true;
+      };
+      static constexpr int kCard[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+      std::vector<size_t> drop_cells;
+      for (int r = 1; r + 1 < height_; ++r) {
+        for (int c = 1; c + 1 < width_; ++c) {
+          float z0 = 0.f;
+          if (!isFlatCliffSurface(c, r, z0)) continue;
+          for (const auto& d : kCard) {
+            float z_back = 0.f, z_n1 = 0.f, z_n2 = 0.f;
+            if (!isFlatCliffSurface(c - d[0], r - d[1], z_back)) continue;
+            if (!isFlatCliffSurface(c + d[0], r + d[1], z_n1)) continue;
+            if (!isFlatCliffSurface(c + 2 * d[0], r + 2 * d[1], z_n2)) continue;
+            if (std::abs(z0 - z_back) <= 0.08f && std::abs(z_n1 - z_n2) <= 0.08f &&
+                (z0 - z_n1) >= 0.16f) {
+              drop_cells.push_back(static_cast<size_t>(r + d[1]) * width_ + (c + d[0]));
+            }
+          }
+        }
+      }
+      for (size_t idx : drop_cells) {
+        static_base_occ_[idx] = 1;
+        hard_safety_occ_[idx] = 1;
+      }
+    }
+
+    // Propagate hard safety from exterior unknown/out-of-arena into directly attached outer perimeter
+    // TERRAIN_OBSTACLE rim cells (up to 0.80m rim thickness) so out-of-bounds goals never ram through
+    // the arena perimeter wall/curb, while interior obstacle blocks remain unaffected.
+    {
+      const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+      const int max_rim_steps = std::max(1, static_cast<int>(std::ceil(0.80f / res_)));
+      std::vector<int> rim_dist(n, -1);
+      std::queue<std::pair<int, int>> q;
+      for (int r = 0; r < height_; ++r) {
+        for (int c = 0; c < width_; ++c) {
+          const size_t idx = static_cast<size_t>(r) * width_ + c;
+          if (hard_safety_occ_[idx]) {
+            rim_dist[idx] = 0;
+            q.emplace(c, r);
+          }
+        }
+      }
+      static constexpr int kRimDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+      while (!q.empty()) {
+        auto [cc, cr] = q.front();
+        q.pop();
+        const int d = rim_dist[static_cast<size_t>(cr) * width_ + cc];
+        if (d >= max_rim_steps) continue;
+        for (const auto& dir : kRimDirs) {
+          const int nc = cc + dir[0];
+          const int nr = cr + dir[1];
+          if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) continue;
+          const size_t nidx = static_cast<size_t>(nr) * width_ + nc;
+          if (rim_dist[nidx] >= 0) continue;
+          if (static_base_occ_[nidx]) {
+            rim_dist[nidx] = d + 1;
+            hard_safety_occ_[nidx] = 1;
+            q.emplace(nc, nr);
+          }
+        }
+      }
+    }
     // Precompute which static OBS cells are eligible for near-field MPPI drift override:
     // (a) Flat/raised tunnel-jamb walls near TERRAIN_TUNNEL inside tunnel_mask_, OR
     // (b) Physical raised side walls bounding a narrow passable corridor (0.50~1.25m in tunnel_mask_ for
@@ -299,6 +438,9 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
         // Inspect local elevation profile: distinguish flat walls, raised physical walls, and bare drop-off cliffs.
         float z_pass_min = 1e9f;
         float z_pass_max = -1e9f;
+        float z_flat_min = 1e9f;
+        float z_flat_max = -1e9f;
+        float z_obs_min = 1e9f;
         float z_obs_max = -1e9f;
         for (float oy_c : kCliffOffs) {
           for (float ox_c : kCliffOffs) {
@@ -308,6 +450,12 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
             if (clab != TERRAIN_OBSTACLE && clab != TERRAIN_UNKNOWN) {
               z_pass_min = std::min(z_pass_min, zc);
               z_pass_max = std::max(z_pass_max, zc);
+              if (clab == TERRAIN_FLAT) {
+                z_flat_min = std::min(z_flat_min, zc);
+                z_flat_max = std::max(z_flat_max, zc);
+              }
+            } else if (clab == TERRAIN_OBSTACLE) {
+              z_obs_min = std::min(z_obs_min, zc);
             }
           }
         }
@@ -319,8 +467,14 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
             if (std::isfinite(zc)) z_obs_max = std::max(z_obs_max, zc);
           }
         }
-        const bool has_elev_cliff = (z_pass_max >= z_pass_min) && ((z_pass_max - z_pass_min) >= 0.14f);
+        const float z_low_ref = std::min(z_pass_min, z_obs_min);
+        const bool has_elev_cliff = (z_pass_max >= z_low_ref) && ((z_pass_max - z_low_ref) >= 0.14f);
+        const bool has_flat_cliff = (z_flat_max >= z_flat_min) && ((z_flat_max - std::min(z_flat_min, z_obs_min)) >= 0.16f);
         const bool is_raised_physical_wall = (z_pass_max >= z_pass_min) && (z_obs_max >= z_pass_max + 0.08f);
+        // Mark bare unguarded FLAT cliffs as hard safety (climbable STEP_L1/L2 & soft STEP_HIGH stay non-hard).
+        if (has_flat_cliff && !is_raised_physical_wall) {
+          hard_safety_occ_[idx] = 1;
+        }
         // Bare elevation cliff / drop-off (no physical wall rising above upper floor): NEVER erasable!
         if (has_elev_cliff && !is_raised_physical_wall) continue;
 
@@ -406,8 +560,13 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
       }
     }
     computeDualSignedEdt(static_base_occ_, static_signed_esdf_);
+    computeDualSignedEdt(hard_safety_occ_, hard_safety_esdf_);
+    has_hard_safety_ = true;
   } else {
     static_signed_esdf_.assign(static_base_occ_.size(), 10.0f);
+    hard_safety_occ_.assign(static_base_occ_.size(), 0);
+    hard_safety_esdf_.assign(static_base_occ_.size(), 10.0f);
+    has_hard_safety_ = false;
   }
 }
 
@@ -871,27 +1030,10 @@ void LocalCostmap::cellToWorld(int col, int row, float& x, float& y) const {
   y = origin_y_ + (row + 0.5f) * res_;
 }
 
-float LocalCostmap::signedDistance(float x, float y) const {
-  if (width_ <= 1 || height_ <= 1 || !std::isfinite(x) || !std::isfinite(y)) return 10.0f;
-  const float fx = std::clamp((x - origin_x_) / res_ - 0.5f, 0.0f, static_cast<float>(width_ - 1) - 1e-4f);
-  const float fy = std::clamp((y - origin_y_) / res_ - 0.5f, 0.0f, static_cast<float>(height_ - 1) - 1e-4f);
-  const int x0 = static_cast<int>(fx);
-  const int y0 = static_cast<int>(fy);
-  const int x1 = std::min(x0 + 1, width_ - 1);
-  const int y1 = std::min(y0 + 1, height_ - 1);
-  const float tx = fx - x0;
-  const float ty = fy - y0;
-
-  const float d00 = signed_esdf_[static_cast<size_t>(y0) * width_ + x0];
-  const float d10 = signed_esdf_[static_cast<size_t>(y0) * width_ + x1];
-  const float d01 = signed_esdf_[static_cast<size_t>(y1) * width_ + x0];
-  const float d11 = signed_esdf_[static_cast<size_t>(y1) * width_ + x1];
-  return (1.f - ty) * ((1.f - tx) * d00 + tx * d10) + ty * ((1.f - tx) * d01 + tx * d11);
-}
-
-float LocalCostmap::staticSignedDistance(float x, float y) const {
+float LocalCostmap::sampleEsdf(const std::vector<float>& esdf, float x, float y,
+                               bool apply_exterior_penalty) const {
   if (width_ <= 1 || height_ <= 1 || !std::isfinite(x) || !std::isfinite(y) ||
-      static_signed_esdf_.size() != static_cast<size_t>(width_) * height_) {
+      esdf.size() != static_cast<size_t>(width_) * height_) {
     return 10.0f;
   }
   const float fx = std::clamp((x - origin_x_) / res_ - 0.5f, 0.0f, static_cast<float>(width_ - 1) - 1e-4f);
@@ -903,11 +1045,42 @@ float LocalCostmap::staticSignedDistance(float x, float y) const {
   const float tx = fx - x0;
   const float ty = fy - y0;
 
-  const float d00 = static_signed_esdf_[static_cast<size_t>(y0) * width_ + x0];
-  const float d10 = static_signed_esdf_[static_cast<size_t>(y0) * width_ + x1];
-  const float d01 = static_signed_esdf_[static_cast<size_t>(y1) * width_ + x0];
-  const float d11 = static_signed_esdf_[static_cast<size_t>(y1) * width_ + x1];
-  return (1.f - ty) * ((1.f - tx) * d00 + tx * d10) + ty * ((1.f - tx) * d01 + tx * d11);
+  const float d00 = esdf[static_cast<size_t>(y0) * width_ + x0];
+  const float d10 = esdf[static_cast<size_t>(y0) * width_ + x1];
+  const float d01 = esdf[static_cast<size_t>(y1) * width_ + x0];
+  const float d11 = esdf[static_cast<size_t>(y1) * width_ + x1];
+  const float sd = (1.f - ty) * ((1.f - tx) * d00 + tx * d10) + ty * ((1.f - tx) * d01 + tx * d11);
+  if (apply_exterior_penalty) {
+    const float dx_out = std::max({0.0f, arena_xmin_ - x, x - arena_xmax_});
+    const float dy_out = std::max({0.0f, arena_ymin_ - y, y - arena_ymax_});
+    // Exact signed distance to the arena rectangle [xmin, xmax] x [ymin, ymax] (zero jump across edges/corners).
+    const float sd_arena =
+        (dx_out > 0.0f || dy_out > 0.0f)
+            ? -std::hypot(dx_out, dy_out)
+            : std::min({x - arena_xmin_, arena_xmax_ - x, y - arena_ymin_, arena_ymax_ - y});
+    return std::min(sd, sd_arena);
+  }
+  return sd;
+}
+
+float LocalCostmap::signedDistance(float x, float y) const {
+  return sampleEsdf(signed_esdf_, x, y, last_use_prior_);
+}
+
+float LocalCostmap::staticSignedDistance(float x, float y) const {
+  return sampleEsdf(static_signed_esdf_, x, y, last_use_prior_);
+}
+
+float LocalCostmap::hardSafetySignedDistance(float x, float y) const {
+  if (!has_hard_safety_) return 10.0f;
+  return sampleEsdf(hard_safety_esdf_, x, y, true);
+}
+
+Eigen::Vector2f LocalCostmap::hardSafetyGradient(float x, float y) const {
+  const float eps = res_;
+  const float gx = (hardSafetySignedDistance(x + eps, y) - hardSafetySignedDistance(x - eps, y)) / (2.0f * eps);
+  const float gy = (hardSafetySignedDistance(x, y + eps) - hardSafetySignedDistance(x, y - eps)) / (2.0f * eps);
+  return Eigen::Vector2f(gx, gy);
 }
 
 float LocalCostmap::planningSignedDistance(float x, float y, bool ignore_dynamic) const {
@@ -923,12 +1096,17 @@ Eigen::Vector2f LocalCostmap::signedGradient(float x, float y) const {
   return Eigen::Vector2f(gx, gy);
 }
 
-float LocalCostmap::sweptSquareClearance(float x, float y, float yaw_base, float spin_sweep_rad) const {
+float LocalCostmap::evalSweptSquare(float x, float y, float yaw_base, float spin_sweep_rad,
+                                    bool hard_safety_only) const {
+  if (hard_safety_only && !has_hard_safety_) return 10.0f;
+  auto queryDist = [&](float qx, float qy) -> float {
+    return hard_safety_only ? hardSafetySignedDistance(qx, qy) : signedDistance(qx, qy);
+  };
   const float b = 0.5f * cfg_.chassis_width_m;       // 0.297 m
   const float R_circ = b * 1.41421356f;              // 0.420 m
   if (spin_sweep_rad >= 1.45f) {
     // Free spinning: exact circumscribed circle cover
-    return signedDistance(x, y) - R_circ;
+    return queryDist(x, y) - R_circ;
   }
 
   // Flush-edge overlapping disk cover (Fix #06 without artificial flat-face bulge!):
@@ -946,7 +1124,7 @@ float LocalCostmap::sweptSquareClearance(float x, float y, float yaw_base, float
   auto evalDisk = [&](float lx, float ly, float r) -> float {
     const float wx = x + c * lx - sn * ly;
     const float wy = y + sn * lx + c * ly;
-    return signedDistance(wx, wy) - r;
+    return queryDist(wx, wy) - r;
   };
 
   float min_clear = 1e6f;
@@ -970,6 +1148,14 @@ float LocalCostmap::sweptSquareClearance(float x, float y, float yaw_base, float
   return min_clear;
 }
 
+float LocalCostmap::sweptSquareClearance(float x, float y, float yaw_base, float spin_sweep_rad) const {
+  return evalSweptSquare(x, y, yaw_base, spin_sweep_rad, false);
+}
+
+float LocalCostmap::hardSafetyClearance(float x, float y, float yaw_base, float spin_sweep_rad) const {
+  return evalSweptSquare(x, y, yaw_base, spin_sweep_rad, true);
+}
+
 bool LocalCostmap::isCellOccupied(int col, int row, bool ignore_dynamic) const {
   if (col < 0 || col >= width_ || row < 0 || row >= height_) return false;
   const size_t idx = static_cast<size_t>(row) * width_ + col;
@@ -979,6 +1165,11 @@ bool LocalCostmap::isCellOccupied(int col, int row, bool ignore_dynamic) const {
 bool LocalCostmap::isCellStaticBaseOccupied(int col, int row) const {
   if (col < 0 || col >= width_ || row < 0 || row >= height_) return false;
   return static_base_occ_[static_cast<size_t>(row) * width_ + col] != 0;
+}
+
+bool LocalCostmap::isCellHardSafetyOccupied(int col, int row) const {
+  if (col < 0 || col >= width_ || row < 0 || row >= height_) return last_use_prior_;
+  return hard_safety_occ_[static_cast<size_t>(row) * width_ + col] != 0;
 }
 
 bool LocalCostmap::isCellDynamicOccupied(int col, int row) const {
@@ -1048,6 +1239,9 @@ float LocalCostmap::cellTraversalCost(int col, int row, bool ignore_dynamic) con
     // High soft cost (not infinity!) so A* never punches through static walls/cliffs/forbidden zones,
     // yet NEVER aborts if start itself is inside!
     cost += 5000.0f + std::max(0.0f, -static_signed_esdf_[idx]) * 4000.0f;
+    if (hard_safety_occ_[idx]) {
+      cost += 2000.0f + std::max(0.0f, -hard_safety_esdf_[idx]) * 4000.0f;
+    }
   } else if (d < half_w + 0.04f) {
     // Tighter than aligned chassis half-width (e.g. near wall or narrow slot): heavy penalty unless needed
     cost += (tunnel_mask_[idx] ? 35.0f : 120.0f) * (half_w + 0.04f - d) / std::max(0.05f, half_w);

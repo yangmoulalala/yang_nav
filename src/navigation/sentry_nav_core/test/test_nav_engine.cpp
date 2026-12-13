@@ -1,3 +1,5 @@
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -1399,4 +1401,972 @@ TEST(NavEngineTest, HairpinUturnPathProgressNeverPullsAcrossDividingWall) {
   EXPECT_LT((pos - goal).norm(), 0.30f)
       << "Robot must cleanly round the U-turn and reach goal behind the wall, stopped at ("
       << pos.x() << "," << pos.y() << ")";
+}
+
+// Regression: small goal updates in (0.05m, 0.15m] must refresh AlwaysPlanAStar active_path_ endpoint
+// consistently with NavEngine's 0.05m goal-change threshold.
+TEST(NavEngineTest, SmallGoalUpdateIn005To015mRangeRefreshesPlanEndpoint) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 6.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(2.0, 3.0, 0.0);
+  in.has_goal = true;
+  in.has_new_cloud = false;
+
+  // Initial goal
+  const Eigen::Vector2f goal_0(6.00f, 3.00f);
+  in.goal_xy = goal_0;
+  const NavStepOutput out_0 = eng.step(in);
+  ASSERT_GE(out_0.plan.path.size(), 2u);
+  EXPECT_NEAR(out_0.plan.effective_goal.x(), goal_0.x(), 1e-4f);
+  EXPECT_NEAR(out_0.plan.effective_goal.y(), goal_0.y(), 1e-4f);
+  EXPECT_NEAR(out_0.plan.path.back().x(), goal_0.x(), 1e-3f);
+  EXPECT_NEAR(out_0.plan.path.back().y(), goal_0.y(), 1e-3f);
+
+  // Small update of +0.10m (within 0.05m-0.15m) before replan_period_s elapses:
+  // cand_cost > cur_active_cost, so only consistent goal_changed refreshes active_path_.
+  const Eigen::Vector2f goal_1(6.10f, 3.00f);
+  in.now_s = 1.02;
+  in.goal_xy = goal_1;
+  const NavStepOutput out_1 = eng.step(in);
+  ASSERT_GE(out_1.plan.path.size(), 2u);
+  EXPECT_NEAR(out_1.plan.effective_goal.x(), goal_1.x(), 1e-4f);
+  EXPECT_NEAR(out_1.plan.effective_goal.y(), goal_1.y(), 1e-4f);
+  EXPECT_NEAR(out_1.plan.path.back().x(), goal_1.x(), 1e-3f);
+  EXPECT_NEAR(out_1.plan.path.back().y(), goal_1.y(), 1e-3f);
+
+  // Follow-up lateral update of +0.08m (total 0.128m from goal_0, still < 0.15m):
+  // verifies AlwaysPlanAStar::last_goal_ also updated on goal_1 and tracks goal_2.
+  const Eigen::Vector2f goal_2(6.10f, 3.08f);
+  in.now_s = 1.04;
+  in.goal_xy = goal_2;
+  const NavStepOutput out_2 = eng.step(in);
+  ASSERT_GE(out_2.plan.path.size(), 2u);
+  EXPECT_NEAR(out_2.plan.effective_goal.x(), goal_2.x(), 1e-4f);
+  EXPECT_NEAR(out_2.plan.effective_goal.y(), goal_2.y(), 1e-4f);
+  EXPECT_NEAR(out_2.plan.path.back().x(), goal_2.x(), 1e-3f);
+  EXPECT_NEAR(out_2.plan.path.back().y(), goal_2.y(), 1e-3f);
+}
+
+// Regression: competing distinct routes with intermittent dynamic sidewall clutter / TTL decay
+// must not trigger rapid back-and-forth route oscillation (log 20261213_133955 root cause).
+TEST(NavEngineTest, CompetingRouteCostFluctuationsDoNotOscillate) {
+  TerrainGrid tg;
+  tg.createSynthetic(320, 240, 0.05f, 0.0f, 0.0f);  // 16m x 12m
+  // Central island separating two distinct corridors:
+  // - Upper corridor: y in [6.8, 8.6] (shorter route, ~12m)
+  // - Lower corridor: y in [0.8, 2.6] (longer detour, ~16m; separated by ~6m)
+  tg.setRect(4.6f, 2.6f, 11.4f, 6.8f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 0.0f, 16.0f, 0.8f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 8.6f, 16.0f, 12.0f, TERRAIN_OBSTACLE);
+
+  CostmapConfig ccfg;
+  ccfg.arena_length_m = 16.0f;
+  ccfg.arena_width_m = 12.0f;
+  ccfg.gimbal_height_m = 0.05f;
+  ccfg.obstacle_ttl_s = 0.45f;  // Phase A: transient clutter spikes expire in <0.6s
+
+  LocalCostmap cm;
+  cm.configure(ccfg);
+  AlwaysPlanAStar planner;
+
+  const Eigen::Vector2f start_xy(3.0f, 7.7f);
+  const Eigen::Vector2f goal_xy(13.0f, 5.8f);
+  const Eigen::Isometry3d T_og = pose2d(start_xy.x(), start_xy.y(), 0.0, 0.05);
+
+  auto isUpperRoute = [](const std::vector<Eigen::Vector2f>& path) -> bool {
+    for (const auto& p : path) {
+      if (p.x() > 5.0f && p.x() < 11.0f && p.y() > 6.5f) return true;
+    }
+    return false;
+  };
+
+  // Build dense dynamic sidewall clutter inside upper corridor (off centerline y=7.70,
+  // matching the observed bag where dynamic cells pinched the corridor without centerline hits).
+  auto buildUpperClutterCloud = [&]() {
+    std::vector<Eigen::Vector3f> pts;
+    for (float wx = 4.8f; wx <= 8.8f; wx += 0.10f) {
+      for (float wy : {7.25f, 7.30f, 8.10f, 8.15f}) {
+        for (int rep = 0; rep < 3; ++rep) {
+          pts.emplace_back(wx - start_xy.x(), wy - start_xy.y(), 0.10f);
+        }
+      }
+    }
+    return pts;
+  };
+
+  // Initial clear plan chooses shorter upper route.
+  double t = 0.0;
+  cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+  PlanResult init_res = planner.plan(start_xy, goal_xy, cm, t, &tg);
+  ASSERT_GE(init_res.path.size(), 2u);
+  ASSERT_TRUE(isUpperRoute(init_res.path));
+
+  // Verify the upper clutter cloud genuinely makes the lower detour win instantaneously in A*
+  // (confirming the old instantaneous hysteresis rule would flip on the first spike).
+  {
+    LocalCostmap cm_probe;
+    cm_probe.configure(ccfg);
+    cm_probe.update(0.2, Eigen::Isometry3d::Identity(), T_og, 0.0, buildUpperClutterCloud(), &tg, true, false, true);
+    AlwaysPlanAStar probe_planner;
+    const PlanResult probe_res = probe_planner.plan(start_xy, goal_xy, cm_probe, 0.2, &tg);
+    ASSERT_FALSE(isUpperRoute(probe_res.path))
+        << "Probe cluttered upper corridor must prefer lower detour so oscillation scenario is non-vacuous!";
+  }
+
+  // Phase A: repeated transient (~0.45s) bursts of upper-corridor clutter followed by TTL expiry.
+  // Unblocked transient spikes (< distinct_reroute_confirm_s) must produce ZERO route flips!
+  int phase_a_flips = 0;
+  bool prev_upper = true;
+  for (int cycle = 0; cycle < 4; ++cycle) {
+    t += 0.2;
+    cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, buildUpperClutterCloud(), &tg, true, false, true);
+    const PlanResult r_spike = planner.plan(start_xy, goal_xy, cm, t, &tg);
+    EXPECT_EQ(r_spike.status, "OK");
+    if (isUpperRoute(r_spike.path) != prev_upper) ++phase_a_flips;
+    prev_upper = isUpperRoute(r_spike.path);
+
+    for (int k = 0; k < 4; ++k) {
+      t += 0.2;
+      cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+      const PlanResult r = planner.plan(start_xy, goal_xy, cm, t, &tg);
+      EXPECT_EQ(r.status, "OK");
+      const bool cur_upper = isUpperRoute(r.path);
+      if (cur_upper != prev_upper) ++phase_a_flips;
+      prev_upper = cur_upper;
+    }
+  }
+  EXPECT_EQ(phase_a_flips, 0) << "Transient dynamic corridor clutter must not flip distinct routes!";
+
+  // Phase B: with production 0.8s TTL, sustained 1.0s clutter pulses alternating with 1.4s clear intervals
+  // over >20s. Even if an initial switch to the lower detour occurs, cooldown + ratcheting must prevent
+  // rapid back-and-forth oscillation (observed 4 round-trips / 8 flips in 27s before fix).
+  ccfg.obstacle_ttl_s = 0.8f;
+  cm.configure(ccfg);
+  int phase_b_flips = 0;
+  double last_flip_t = -100.0;
+  double min_flip_interval_s = 1e9;
+  for (int cycle = 0; cycle < 8; ++cycle) {
+    for (int k = 0; k < 5; ++k) {
+      t += 0.2;
+      cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, buildUpperClutterCloud(), &tg, true, false, true);
+      const PlanResult r = planner.plan(start_xy, goal_xy, cm, t, &tg);
+      const bool cur_upper = isUpperRoute(r.path);
+      if (cur_upper != prev_upper) {
+        ++phase_b_flips;
+        if (last_flip_t > 0.0) min_flip_interval_s = std::min(min_flip_interval_s, t - last_flip_t);
+        last_flip_t = t;
+      }
+      prev_upper = cur_upper;
+    }
+    for (int k = 0; k < 7; ++k) {
+      t += 0.2;
+      cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+      const PlanResult r = planner.plan(start_xy, goal_xy, cm, t, &tg);
+      const bool cur_upper = isUpperRoute(r.path);
+      if (cur_upper != prev_upper) {
+        ++phase_b_flips;
+        if (last_flip_t > 0.0) min_flip_interval_s = std::min(min_flip_interval_s, t - last_flip_t);
+        last_flip_t = t;
+      }
+      prev_upper = cur_upper;
+    }
+  }
+  EXPECT_LE(phase_b_flips, 2) << "Distinct routes must not oscillate back-and-forth across repeated cycles!";
+  if (phase_b_flips >= 2) {
+    EXPECT_GE(min_flip_interval_s, 3.5) << "Repeated route reversals must respect commitment cooldown!";
+  }
+}
+
+// Regression: genuinely persistently blocked active path (>= block_confirm_s) must still reroute promptly
+// with REROUTED_BLOCKED, even inside a post-switch commitment cooldown window.
+TEST(NavEngineTest, PersistentlyBlockedRouteStillReroutesPromptly) {
+  TerrainGrid tg;
+  tg.createSynthetic(320, 240, 0.05f, 0.0f, 0.0f);  // 16m x 12m
+  tg.setRect(4.6f, 2.6f, 11.4f, 6.8f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 0.0f, 16.0f, 0.8f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 8.6f, 16.0f, 12.0f, TERRAIN_OBSTACLE);
+
+  CostmapConfig ccfg;
+  ccfg.arena_length_m = 16.0f;
+  ccfg.arena_width_m = 12.0f;
+  ccfg.gimbal_height_m = 0.05f;
+  ccfg.obstacle_ttl_s = 0.8f;
+
+  LocalCostmap cm;
+  cm.configure(ccfg);
+  AlwaysPlanAStar planner;
+
+  const Eigen::Vector2f start_xy(3.0f, 5.8f);
+  const Eigen::Vector2f goal_xy(13.0f, 5.8f);
+  const Eigen::Isometry3d T_og = pose2d(start_xy.x(), start_xy.y(), 0.0, 0.05);
+
+  auto isUpperRoute = [](const std::vector<Eigen::Vector2f>& path) -> bool {
+    for (const auto& p : path) {
+      if (p.x() > 5.0f && p.x() < 11.0f && p.y() > 6.5f) return true;
+    }
+    return false;
+  };
+  auto isLowerRoute = [](const std::vector<Eigen::Vector2f>& path) -> bool {
+    for (const auto& p : path) {
+      if (p.x() > 5.0f && p.x() < 11.0f && p.y() < 2.8f) return true;
+    }
+    return false;
+  };
+
+  auto buildBlockBarricade = [&](float wx_center, float wy_lo, float wy_hi) {
+    std::vector<Eigen::Vector3f> pts;
+    for (float wx = wx_center - 0.15f; wx <= wx_center + 0.15f; wx += 0.05f) {
+      for (float wy = wy_lo; wy <= wy_hi; wy += 0.05f) {
+        for (int rep = 0; rep < 3; ++rep) {
+          pts.emplace_back(wx - start_xy.x(), wy - start_xy.y(), 0.10f);
+        }
+      }
+    }
+    return pts;
+  };
+
+  // Step 1: initial clear path selects shorter upper corridor
+  double t = 0.0;
+  cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+  PlanResult r0 = planner.plan(start_xy, goal_xy, cm, t, &tg);
+  ASSERT_TRUE(isUpperRoute(r0.path));
+
+  // Step 2: enemy persistently blocks upper corridor ahead (within 4.5m of start_xy) for >= 0.30s
+  bool rerouted_to_lower = false;
+  for (int k = 0; k < 3; ++k) {
+    t += 0.2;
+    cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, buildBlockBarricade(4.8f, 6.8f, 8.6f), &tg, true, false,
+              true);
+    const PlanResult r = planner.plan(start_xy, goal_xy, cm, t, &tg);
+    if (r.rerouted_around_block) {
+      EXPECT_EQ(r.status, "REROUTED_BLOCKED");
+      EXPECT_TRUE(isLowerRoute(r.path));
+      rerouted_to_lower = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(rerouted_to_lower) << "Persistently blocked upper corridor must prompt REROUTED_BLOCKED within ~0.4s!";
+
+  // Step 3: wait for upper block TTL to expire (1.0s) while still inside 4.0s cooldown,
+  // then persistently block the lower corridor -> must STILL reroute immediately back to upper!
+  t += 1.0;
+  cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+  const PlanResult r_clear = planner.plan(start_xy, goal_xy, cm, t, &tg);
+  EXPECT_TRUE(isLowerRoute(r_clear.path)) << "Unblocked lower detour must hold during post-switch cooldown";
+
+  bool rerouted_back_to_upper = false;
+  for (int k = 0; k < 3; ++k) {
+    t += 0.2;
+    cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, buildBlockBarricade(4.2f, 0.8f, 2.8f), &tg, true, false,
+              true);
+    const PlanResult r = planner.plan(start_xy, goal_xy, cm, t, &tg);
+    if (r.rerouted_around_block) {
+      EXPECT_EQ(r.status, "REROUTED_BLOCKED");
+      EXPECT_TRUE(isUpperRoute(r.path));
+      rerouted_back_to_upper = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(rerouted_back_to_upper)
+      << "Persistently blocked active route must override cooldown and reroute promptly!";
+}
+
+// Finding 1: pending distinct-route confirmation must compare remaining geometry from closest waypoint to start_xy,
+// so robot progress along the shared prefix does not reset cand_better_since_s_.
+TEST(NavEngineTest, PendingDistinctCandidateConfirmationTracksRobotMovement) {
+  TerrainGrid tg;
+  tg.createSynthetic(320, 240, 0.05f, 0.0f, 0.0f);  // 16m x 12m
+  // Shared entry chute x in [0.0, 4.2], y in [4.7, 6.5] before forking (1.4m gap) into Upper (y in [7.0, 8.8])
+  // or Lower (y in [0.8, 2.5]) around central island x in [5.6, 11.2], y in [2.5, 7.0].
+  tg.setRect(0.0f, 0.0f, 16.0f, 0.8f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 8.8f, 16.0f, 12.0f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 0.8f, 4.2f, 4.7f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 6.5f, 4.2f, 8.8f, TERRAIN_OBSTACLE);
+  tg.setRect(5.6f, 2.5f, 11.2f, 7.0f, TERRAIN_OBSTACLE);
+
+  CostmapConfig ccfg;
+  ccfg.arena_length_m = 16.0f;
+  ccfg.arena_width_m = 12.0f;
+  ccfg.gimbal_height_m = 0.05f;
+  ccfg.obstacle_ttl_s = 0.8f;
+
+  LocalCostmap cm;
+  cm.configure(ccfg);
+  AlwaysPlanAStar planner;
+
+  const Eigen::Vector2f goal_xy(13.5f, 5.6f);
+  auto isUpperRoute = [](const std::vector<Eigen::Vector2f>& path) -> bool {
+    for (const auto& p : path) {
+      if (p.x() > 5.8f && p.x() < 11.0f && p.y() > 6.5f) return true;
+    }
+    return false;
+  };
+  auto buildUpperClutterCloud = [&](const Eigen::Vector2f& sensor_xy) {
+    std::vector<Eigen::Vector3f> pts;
+    // Keep clutter within 6.0m LiDAR range and above pt_z_obs_min even from initial pos (1.5, 5.6)
+    for (float wx = 5.2f; wx <= 6.8f; wx += 0.08f) {
+      for (float wy : {7.50f, 7.55f, 7.60f, 8.15f, 8.20f, 8.25f}) {
+        for (int rep = 0; rep < 3; ++rep) {
+          pts.emplace_back(wx - sensor_xy.x(), wy - sensor_xy.y(), 0.15f);
+        }
+      }
+    }
+    return pts;
+  };
+
+  // t=0.0 at (1.5, 5.6): picks shorter upper corridor
+  Eigen::Vector2f pos(1.5f, 5.6f);
+  cm.update(0.0, Eigen::Isometry3d::Identity(), pose2d(pos.x(), pos.y(), 0.0, 0.05), 0.0, {}, &tg, true, false, false);
+  const PlanResult r0 = planner.plan(pos, goal_xy, cm, 0.0, &tg);
+  ASSERT_TRUE(isUpperRoute(r0.path));
+
+  // Verify upper clutter at pos=(1.5, 5.6) makes lower detour win instantaneously
+  {
+    LocalCostmap cm_probe;
+    cm_probe.configure(ccfg);
+    cm_probe.update(0.2, Eigen::Isometry3d::Identity(), pose2d(pos.x(), pos.y(), 0.0, 0.05), 0.0,
+                    buildUpperClutterCloud(pos), &tg, true, false, true);
+    AlwaysPlanAStar probe_planner;
+    ASSERT_FALSE(isUpperRoute(probe_planner.plan(pos, goal_xy, cm_probe, 0.2, &tg).path));
+  }
+
+  // t=0.2 at (1.5, 5.6): upper clutter starts pending confirmation for lower detour (cand_better_since_s_ = 0.2)
+  cm.update(0.2, Eigen::Isometry3d::Identity(), pose2d(pos.x(), pos.y(), 0.0, 0.05), 0.0, buildUpperClutterCloud(pos),
+            &tg, true, false, true);
+  const PlanResult r1 = planner.plan(pos, goal_xy, cm, 0.2, &tg);
+  EXPECT_TRUE(isUpperRoute(r1.path));
+
+  // t=0.6: robot has advanced +1.9m (> distinct_route_deviation_m = 1.5m) down the shared entry chute to (3.4, 5.6).
+  // Remaining candidate geometry matches pending_cand_path_, so cand_better_since_s_ must NOT reset.
+  pos = Eigen::Vector2f(3.4f, 5.6f);
+  cm.update(0.6, Eigen::Isometry3d::Identity(), pose2d(pos.x(), pos.y(), 0.0, 0.05), 0.0, buildUpperClutterCloud(pos),
+            &tg, true, false, true);
+  const PlanResult r2 = planner.plan(pos, goal_xy, cm, 0.6, &tg);
+  EXPECT_TRUE(isUpperRoute(r2.path));
+
+  // t=0.8 (0.8 - 0.2 = 0.60s >= distinct_reroute_confirm_s): robot at (3.8, 5.6) confirms lower detour promptly!
+  pos = Eigen::Vector2f(3.8f, 5.6f);
+  cm.update(0.8, Eigen::Isometry3d::Identity(), pose2d(pos.x(), pos.y(), 0.0, 0.05), 0.0, buildUpperClutterCloud(pos),
+            &tg, true, false, true);
+  const PlanResult r3 = planner.plan(pos, goal_xy, cm, 0.8, &tg);
+  EXPECT_FALSE(isUpperRoute(r3.path))
+      << "Consumed prefix from robot movement must not reset pending candidate confirmation!";
+}
+
+// Finding 2: a confirmed_blocked switch (including same-corridor detour) must clear any stale pending
+// distinct candidate & confirmation timer so a later distinct candidate cannot switch prematurely.
+TEST(NavEngineTest, ConfirmedBlockedSameCorridorSwitchClearsPendingCandidate) {
+  TerrainGrid tg;
+  tg.createSynthetic(320, 240, 0.05f, 0.0f, 0.0f);  // 16m x 12m
+  // Wide 3.0m upper corridor y in [6.2, 9.2] allows same-corridor detour around a narrow centerline block,
+  // while central island x in [4.6, 11.4], y in [2.6, 6.2] separates the lower detour y in [0.8, 2.6].
+  tg.setRect(4.6f, 2.6f, 11.4f, 6.2f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 0.0f, 16.0f, 0.8f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 9.2f, 16.0f, 12.0f, TERRAIN_OBSTACLE);
+
+  CostmapConfig ccfg;
+  ccfg.arena_length_m = 16.0f;
+  ccfg.arena_width_m = 12.0f;
+  ccfg.gimbal_height_m = 0.05f;
+  ccfg.obstacle_ttl_s = 0.35f;  // Sidewall clutter expires before t=0.6 while centerline block is refreshed
+
+  LocalCostmap cm;
+  cm.configure(ccfg);
+  AlwaysPlanAStar planner;
+
+  const Eigen::Vector2f start_xy(3.0f, 7.7f);
+  const Eigen::Vector2f goal_xy(13.0f, 5.8f);
+  const Eigen::Isometry3d T_og = pose2d(start_xy.x(), start_xy.y(), 0.0, 0.05);
+
+  auto isUpperRoute = [](const std::vector<Eigen::Vector2f>& path) -> bool {
+    for (const auto& p : path) {
+      if (p.x() > 5.0f && p.x() < 11.0f && p.y() > 6.2f) return true;
+    }
+    return false;
+  };
+  auto buildCenterlineBlockOnly = [&]() {
+    std::vector<Eigen::Vector3f> pts;
+    for (float wx = 5.0f; wx <= 5.2f; wx += 0.05f) {
+      for (float wy = 7.45f; wy <= 7.95f; wy += 0.05f) {
+        for (int rep = 0; rep < 3; ++rep) {
+          pts.emplace_back(wx - start_xy.x(), wy - start_xy.y(), 0.10f);
+        }
+      }
+    }
+    return pts;
+  };
+  auto buildWideUpperPinchWithCenterBlock = [&]() {
+    auto pts = buildCenterlineBlockOnly();
+    for (float wx = 5.0f; wx <= 9.0f; wx += 0.10f) {
+      for (float wy : {6.70f, 6.75f, 7.10f, 7.15f, 8.25f, 8.30f, 8.65f, 8.70f}) {
+        for (int rep = 0; rep < 3; ++rep) {
+          pts.emplace_back(wx - start_xy.x(), wy - start_xy.y(), 0.10f);
+        }
+      }
+    }
+    return pts;
+  };
+
+  // t=0.0: clear -> active_path_ follows upper centerline y~7.7
+  cm.update(0.0, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+  const PlanResult r0 = planner.plan(start_xy, goal_xy, cm, 0.0, &tg);
+  ASSERT_TRUE(isUpperRoute(r0.path));
+
+  // t=0.2: wide pinch + centerline block -> cand_path prefers lower detour (sets pending_cand_path_=Lower,
+  // cand_better_since_s_=0.2) while centerline block starts blocked_since_s_=0.2.
+  cm.update(0.2, Eigen::Isometry3d::Identity(), T_og, 0.0, buildWideUpperPinchWithCenterBlock(), &tg, true, false, true);
+  const PlanResult r1 = planner.plan(start_xy, goal_xy, cm, 0.2, &tg);
+  ASSERT_TRUE(isUpperRoute(r1.path));
+
+  // t=0.4: keep centerline block alive (no pinch) -> blocked_since_s_ stays 0.2
+  cm.update(0.4, Eigen::Isometry3d::Identity(), T_og, 0.0, buildCenterlineBlockOnly(), &tg, true, false, true);
+  const PlanResult r2 = planner.plan(start_xy, goal_xy, cm, 0.4, &tg);
+  ASSERT_TRUE(isUpperRoute(r2.path));
+
+  // t=0.6: pinch TTL expired, centerline block confirmed (>=0.30s) -> confirmed_blocked switches to same-corridor
+  // upper detour (!is_distinct). Must clear stale pending_cand_path_ / cand_better_since_s_!
+  cm.update(0.6, Eigen::Isometry3d::Identity(), T_og, 0.0, buildCenterlineBlockOnly(), &tg, true, false, true);
+  const PlanResult r3 = planner.plan(start_xy, goal_xy, cm, 0.6, &tg);
+  ASSERT_TRUE(r3.rerouted_around_block);
+  ASSERT_EQ(r3.status, "REROUTED_BLOCKED");
+  ASSERT_TRUE(isUpperRoute(r3.path));
+
+  // t=0.8: upper pinch reappears (0.8 - 0.2 = 0.60s since stale t=0.2!). Because t=0.6 cleared the stale
+  // pending candidate, t=0.8 must NOT switch prematurely; it needs a fresh 0.60s confirmation window.
+  cm.update(0.8, Eigen::Isometry3d::Identity(), T_og, 0.0, buildWideUpperPinchWithCenterBlock(), &tg, true, false, true);
+  const PlanResult r4 = planner.plan(start_xy, goal_xy, cm, 0.8, &tg);
+  EXPECT_TRUE(isUpperRoute(r4.path))
+      << "Stale pending candidate before confirmed_blocked switch must not trigger premature reroute!";
+}
+
+// Finding 3: clock rewind / replay loop must reset distinct_switch_count_ and pending confirmation state
+// so cooldown restarts from its initial backoff rather than remaining ratcheted.
+TEST(NavEngineTest, ClockRewindResetsDistinctSwitchBackoffToInitialCooldown) {
+  TerrainGrid tg;
+  tg.createSynthetic(320, 240, 0.05f, 0.0f, 0.0f);  // 16m x 12m
+  tg.setRect(4.6f, 2.6f, 11.4f, 6.8f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 0.0f, 16.0f, 0.8f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 8.6f, 16.0f, 12.0f, TERRAIN_OBSTACLE);
+
+  CostmapConfig ccfg;
+  ccfg.arena_length_m = 16.0f;
+  ccfg.arena_width_m = 12.0f;
+  ccfg.gimbal_height_m = 0.05f;
+  ccfg.obstacle_ttl_s = 0.45f;
+
+  LocalCostmap cm;
+  cm.configure(ccfg);
+  AlwaysPlanAStar planner;
+
+  const Eigen::Vector2f start_xy(3.0f, 7.7f);
+  const Eigen::Vector2f goal_xy(13.0f, 5.8f);
+  const Eigen::Isometry3d T_og = pose2d(start_xy.x(), start_xy.y(), 0.0, 0.05);
+
+  auto isUpperRoute = [](const std::vector<Eigen::Vector2f>& path) -> bool {
+    for (const auto& p : path) {
+      if (p.x() > 5.0f && p.x() < 11.0f && p.y() > 6.5f) return true;
+    }
+    return false;
+  };
+  auto buildUpperClutterCloud = [&]() {
+    std::vector<Eigen::Vector3f> pts;
+    for (float wx = 4.8f; wx <= 8.8f; wx += 0.10f) {
+      for (float wy : {7.25f, 7.30f, 8.10f, 8.15f}) {
+        for (int rep = 0; rep < 3; ++rep) {
+          pts.emplace_back(wx - start_xy.x(), wy - start_xy.y(), 0.10f);
+        }
+      }
+    }
+    return pts;
+  };
+
+  // Run 1: switch Upper -> Lower at t=0.8 (count=1), then wait 4.0s cooldown + 0.6s confirm -> Lower -> Upper at t=5.6 (count=2, 8.0s ratcheted cooldown).
+  cm.update(0.0, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+  ASSERT_TRUE(isUpperRoute(planner.plan(start_xy, goal_xy, cm, 0.0, &tg).path));
+
+  for (double t = 0.2; t <= 0.81; t += 0.2) {
+    cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, buildUpperClutterCloud(), &tg, true, false, true);
+    planner.plan(start_xy, goal_xy, cm, t, &tg);
+  }
+  ASSERT_FALSE(isUpperRoute(planner.plan(start_xy, goal_xy, cm, 0.8, &tg).path));
+
+  for (double t = 1.4; t <= 5.61; t += 0.2) {
+    cm.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+    planner.plan(start_xy, goal_xy, cm, t, &tg);
+  }
+  ASSERT_TRUE(isUpperRoute(planner.plan(start_xy, goal_xy, cm, 5.6, &tg).path));
+
+  // Clock rewind back to t=0.0 (replay loop): must reset distinct_switch_count_ back to 0.
+  LocalCostmap cm2;
+  cm2.configure(ccfg);
+  cm2.update(0.0, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+  ASSERT_TRUE(isUpperRoute(planner.plan(start_xy, goal_xy, cm2, 0.0, &tg).path));
+
+  // Switch Upper -> Lower at t=0.8 again (cooldown should be initial 4.0s, NOT ratcheted 8.0s).
+  for (double t = 0.2; t <= 0.81; t += 0.2) {
+    cm2.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, buildUpperClutterCloud(), &tg, true, false, true);
+    planner.plan(start_xy, goal_xy, cm2, t, &tg);
+  }
+  ASSERT_FALSE(isUpperRoute(planner.plan(start_xy, goal_xy, cm2, 0.8, &tg).path));
+
+  // Clear upper corridor past initial 4.0s cooldown + 0.6s confirm (by t=5.6 < 0.8+8.0=8.8s):
+  // proves cooldown restarted from 4.0s rather than remaining ratcheted at 8.0s!
+  bool switched_back_upper = false;
+  for (double t = 1.4; t <= 5.81; t += 0.2) {
+    cm2.update(t, Eigen::Isometry3d::Identity(), T_og, 0.0, {}, &tg, true, false, false);
+    const PlanResult r = planner.plan(start_xy, goal_xy, cm2, t, &tg);
+    if (isUpperRoute(r.path)) {
+      switched_back_upper = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(switched_back_upper)
+      << "Clock rewind must reset distinct_switch_count_ so cooldown restarts from initial 4.0s!";
+}
+
+// Finding 4: tracked default config and NavEngine::loadConfigYaml wire the three anti-oscillation planner settings.
+TEST(NavEngineTest, LoadConfigYamlWiresPlannerAntiOscillationSettings) {
+  const std::filesystem::path tmp_yaml =
+      std::filesystem::temp_directory_path() / "test_sentry_nav_planner_policy.yaml";
+  {
+    std::ofstream ofs(tmp_yaml);
+    ASSERT_TRUE(ofs.is_open());
+    ofs << "planner:\n"
+        << "  replan_rate_hz: 5.0\n"
+        << "  reroute_hysteresis_ratio: 0.20\n"
+        << "  block_confirm_s: 0.35\n"
+        << "  distinct_route_deviation_m: 2.25\n"
+        << "  distinct_reroute_confirm_s: 0.95\n"
+        << "  reroute_cooldown_s: 6.5\n";
+  }
+
+  NavEngine eng;
+  std::string err;
+  ASSERT_TRUE(eng.loadConfigYaml(tmp_yaml.string(), &err)) << err;
+  std::filesystem::remove(tmp_yaml);
+
+  EXPECT_FLOAT_EQ(eng.config().planner.reroute_hysteresis_ratio, 0.20f);
+  EXPECT_FLOAT_EQ(eng.config().planner.block_confirm_s, 0.35f);
+  EXPECT_FLOAT_EQ(eng.config().planner.distinct_route_deviation_m, 2.25f);
+  EXPECT_FLOAT_EQ(eng.config().planner.distinct_reroute_confirm_s, 0.95f);
+  EXPECT_FLOAT_EQ(eng.config().planner.reroute_cooldown_s, 6.5f);
+}
+
+// Regression for t=71-73s impact velocity divergence:
+// Anomalous/large reverse velocity estimate (e.g. -2.9 m/s spike after impact) must NOT lock MPPI step-0
+// into driving opposite to the path and slamming into the rear wall.
+TEST(NavEngineTest, AnomalousLargeReverseVelocityDoesNotLockMppiDriveCommand) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 10.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 10.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(200, 200, 0.05f, 0.0f, 0.0f);
+
+  // 1. Cruise northward (+Y) first so last_vel_cmd_ is established northward
+  NavStepInput in;
+  in.T_odom_gimbal = pose2d(5.0, 4.5, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(5.0f, 9.0f);
+  in.has_new_cloud = false;
+  for (int i = 0; i < 10; ++i) {
+    in.now_s = 1.0 + i * 0.02;
+    const NavStepOutput out = eng.step(in);
+    in.vel_map = Eigen::Vector2f(out.vx_gimbal, out.vy_gimbal);
+  }
+  ASSERT_GT(in.vel_map.y(), 0.8f);
+
+  // 2. Inject severe post-impact negative velocity spike (-2.9 m/s southward while path is +Y):
+  //    drive command must stay northward (+Y), never locked to -2.2 m/s, then recover smoothly!
+  for (int i = 0; i < 10; ++i) {
+    in.now_s = 1.2 + i * 0.02;
+    in.vel_map = Eigen::Vector2f(-0.4f, -2.9f);
+    const NavStepOutput out = eng.step(in);
+    EXPECT_GT(out.vy_gimbal, 0.5f) << "Tick " << i << ": anomalous -2.9 m/s spike locked MPPI backward!";
+  }
+  for (int i = 0; i < 8; ++i) {
+    in.now_s = 1.4 + i * 0.02;
+    const NavStepOutput out = eng.step(in);
+    in.vel_map = Eigen::Vector2f(out.vx_gimbal, out.vy_gimbal);
+    EXPECT_GT(out.vy_gimbal, 0.35f);
+  }
+  EXPECT_GT(in.vel_map.y(), 1.2f) << "Failed to recover cruise speed after spike cleared!";
+
+  // 3. Blocked-at-wall sequence: real measured velocity is 0.0 for several ticks (must NOT latch
+  //    last_vel_cmd_ forever!), then goal turns sideways (+X) -> must cleanly accelerate +X from 0!
+  for (int i = 0; i < 8; ++i) {
+    in.now_s = 1.6 + i * 0.02;
+    in.vel_map = Eigen::Vector2f::Zero();
+    eng.step(in);
+  }
+  in.goal_xy = Eigen::Vector2f(9.0f, 4.5f);
+  NavStepOutput side_out;
+  for (int i = 0; i < 8; ++i) {
+    in.now_s = 1.8 + i * 0.02;
+    side_out = eng.step(in);
+    in.vel_map = Eigen::Vector2f(side_out.vx_gimbal, side_out.vy_gimbal);
+  }
+  EXPECT_GT(side_out.vx_gimbal, 0.6f) << "Blocked-at-wall latched anchor instead of recovering from physical 0 vel!";
+  EXPECT_LT(std::abs(side_out.vy_gimbal), 0.25f);
+
+  // 4. Trusted/corrupted opposing velocities (-0.70 m/s and -1.80 m/s):
+  //    - Neither leaves sustained reverse drive (vy < 0) across ticks
+  //    - Large opposing speed (-1.80 m/s) must NOT allow a huge sideways/forward vmax jump on step 0!
+  //    - Recovers back to +Y cruise once velocity recovers.
+  auto checkOpposingSequence = [&](float v_opp) {
+    NavEngine eng_opp;
+    eng_opp.configure(cfg);
+    eng_opp.terrain().createSynthetic(200, 200, 0.05f, 0.0f, 0.0f);
+    NavStepInput op_in;
+    op_in.T_odom_gimbal = pose2d(5.0, 4.5, 0.0);
+    op_in.has_goal = true;
+    op_in.goal_xy = Eigen::Vector2f(5.0f, 9.0f);
+    op_in.has_new_cloud = false;
+    for (int i = 0; i < 6; ++i) {
+      op_in.now_s = 1.0 + i * 0.02;
+      op_in.vel_map = Eigen::Vector2f(0.0f, v_opp);
+      const NavStepOutput out = eng_opp.step(op_in);
+      EXPECT_GE(out.vy_gimbal, -0.05f) << "v_opp=" << v_opp << " tick=" << i << " stayed in reverse!";
+      EXPECT_LE(out.vy_gimbal, 0.30f) << "v_opp=" << v_opp << " tick=" << i << " made huge jump above brake cap!";
+      EXPECT_LE(std::abs(out.vx_gimbal), 0.25f) << "Huge sideways jump from opposing step0!";
+    }
+    NavStepOutput rec_out;
+    for (int i = 0; i < 10; ++i) {
+      op_in.now_s = 1.2 + i * 0.02;
+      rec_out = eng_opp.step(op_in);
+      op_in.vel_map = Eigen::Vector2f(rec_out.vx_gimbal, rec_out.vy_gimbal);
+    }
+    EXPECT_GT(rec_out.vy_gimbal, 0.9f) << "Failed to recover cruise speed after opposing sequence v_opp=" << v_opp;
+  };
+  checkOpposingSequence(-0.70f);
+  checkOpposingSequence(-1.80f);
+}
+
+// Regression for field border / exterior unknown / vertical cliff hard safety:
+// - Exterior TERRAIN_UNKNOWN & out-of-arena bounds must enforce hard safety even when goal is outside arena.
+// - Interior TERRAIN_UNKNOWN islands must stay optimistically passable (soft unknown cost).
+// - Real RMUC north edge (15.8, 14.3) must stay bounded inside arena even under out-of-bounds goal.
+TEST(NavEngineTest, FieldBorderAndExteriorUnknownEnforceHardSafetyWhileInteriorUnknownStaysPassable) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 6.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+
+  eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+  // Exterior unknown band along east edge (x >= 9.0) + interior unknown island (x in [4.0, 5.0], y in [2.5, 3.5])
+  eng.terrain().setRect(9.0f, 0.0f, 10.0f, 6.0f, TERRAIN_UNKNOWN);
+  eng.terrain().setRect(4.0f, 2.5f, 5.0f, 3.5f, TERRAIN_UNKNOWN);
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(2.0, 3.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(7.5f, 3.0f);
+  in.has_new_cloud = false;
+  eng.step(in);
+
+  int ci = 0, ri = 0, ce = 0, re = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(4.5f, 3.0f, ci, ri));
+  ASSERT_TRUE(eng.costmap().worldToCell(9.5f, 3.0f, ce, re));
+  EXPECT_FALSE(eng.costmap().isCellHardSafetyOccupied(ci, ri))
+      << "Interior TERRAIN_UNKNOWN island must remain optimistically passable!";
+  EXPECT_FALSE(eng.costmap().isCellOccupied(ci, ri, false));
+  EXPECT_TRUE(eng.costmap().isCellHardSafetyOccupied(ce, re))
+      << "Exterior TERRAIN_UNKNOWN connected to arena edge must be hard safety boundary!";
+  EXPECT_LT(eng.costmap().hardSafetySignedDistance(11.0f, 3.0f), -1.0f)
+      << "Out-of-map ESDF must decrease linearly instead of clamping positive!";
+
+  // Command an out-of-arena goal (11.5, 3.0) from (8.0, 3.0): must NOT abort and must NOT cross x = 9.0!
+  Eigen::Vector2f pos(8.0f, 3.0f);
+  Eigen::Vector2f vel(0.0f, 0.0f);
+  in.goal_xy = Eigen::Vector2f(11.5f, 3.0f);
+  for (int i = 0; i < 80; ++i) {
+    in.now_s = 2.0 + i * 0.02;
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0);
+    in.vel_map = vel;
+    const NavStepOutput out = eng.step(in);
+    EXPECT_NE(out.nav_state, "ABORT");
+    vel = 0.7f * vel + 0.3f * Eigen::Vector2f(out.vx_gimbal, out.vy_gimbal);
+    pos += vel * 0.02f;
+  }
+  EXPECT_LT(pos.x(), 8.80f) << "Robot must stop safely inside exterior unknown border (x < 9.0)!";
+  EXPECT_GE(eng.costmap().hardSafetyClearance(pos.x(), pos.y(), 0.0f, 1.57f), -0.02f);
+
+  // Also verify RMUC north step edge near (15.8, 14.3): out-of-bounds goal (15.8, 15.8) never drives off edge!
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (std::filesystem::exists(terrain_bin)) {
+    NavEngine rmuc_eng;
+    NavEngineConfig rcfg;
+    rcfg.arena_length_m = 28.1f;
+    rcfg.arena_width_m = 16.1f;
+    rcfg.costmap.arena_length_m = 28.1f;
+    rcfg.costmap.arena_width_m = 16.1f;
+    rcfg.costmap.gimbal_height_m = 0.05f;
+    rmuc_eng.configure(rcfg);
+    std::string err;
+    ASSERT_TRUE(rmuc_eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+    Eigen::Vector2f rpos(15.8f, 14.0f);
+    Eigen::Vector2f rvel(0.0f, 0.0f);
+    NavStepInput rin;
+    rin.has_goal = true;
+    rin.goal_xy = Eigen::Vector2f(15.8f, 15.8f);
+    rin.has_new_cloud = false;
+    for (int i = 0; i < 80; ++i) {
+      rin.now_s = 1.0 + i * 0.02;
+      rin.T_odom_gimbal = pose2d(rpos.x(), rpos.y(), 0.0, 0.36);
+      rin.vel_map = rvel;
+      const NavStepOutput out = rmuc_eng.step(rin);
+      rvel = 0.7f * rvel + 0.3f * Eigen::Vector2f(out.vx_gimbal, out.vy_gimbal);
+      rpos += rvel * 0.02f;
+    }
+    EXPECT_LT(rpos.y(), 14.50f) << "Robot must stay safely inside RMUC north edge (y < 14.70)!";
+  }
+}
+
+// Regression for t=96-104s ESCAPE_STUCK blind open-loop pulse:
+// If clearance worsens or approaches a wall/hard safety border during ESCAPE_STUCK, the pulse
+// must cancel immediately on that tick and re-solve safely via MPPI.
+TEST(NavEngineTest, EscapeStuckAbortsImmediatelyWhenClearanceWorsensAndResolvesViaMppi) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 6.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  cfg.stuck_check_window_s = 1.5f;
+  cfg.stuck_escape_duration_s = 0.9f;
+  eng.configure(cfg);
+
+  eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(0.0f, 4.5f, 10.0f, 6.0f, TERRAIN_OBSTACLE);
+
+  NavStepInput in;
+  in.T_odom_gimbal = pose2d(5.0, 3.8, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(5.0f, 1.0f);
+  in.has_new_cloud = false;
+
+  // Hold fixed past stuck_check_window_s to trigger ESCAPE_STUCK
+  NavStepOutput esc_out;
+  for (int i = 0; i <= 80; ++i) {
+    in.now_s = 1.0 + i * 0.02;
+    esc_out = eng.step(in);
+    if (esc_out.nav_state == "ESCAPE_STUCK") break;
+  }
+  ASSERT_EQ(esc_out.nav_state, "ESCAPE_STUCK");
+
+  // Now simulate robot suddenly placed right against/inside the north obstacle (y = 4.18, cl < -0.02):
+  // ESCAPE_STUCK must cancel IMMEDIATELY on this very tick (instead of finishing 0.9s blind pulse)!
+  in.now_s += 0.02;
+  in.T_odom_gimbal = pose2d(5.0, 4.18, 0.0);
+  const NavStepOutput abort_out = eng.step(in);
+  EXPECT_EQ(abort_out.nav_state, "NAVIGATING")
+      << "Worsened/negative clearance during ESCAPE_STUCK must cancel pulse immediately and re-solve!";
+  EXPECT_LT(abort_out.vy_gimbal, 0.0f) << "Re-solved MPPI command must steer southward away from north wall!";
+}
+
+TEST(NavEngineTest, ClimbableStepsAndSoftStepHighAreNotHardSafetyDropsWhileFlatCliffIsHard) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 6.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+
+  eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+  // 1. Climbable steps STEP_L1 / STEP_L2 with >= 16cm drops must NEVER trigger hard safety!
+  eng.terrain().setRect(1.0f, 1.0f, 3.0f, 2.0f, TERRAIN_FLAT, 0.60f);
+  eng.terrain().setRect(1.0f, 2.0f, 3.0f, 3.0f, TERRAIN_STEP_L1, 0.35f);
+  eng.terrain().setRect(1.0f, 3.0f, 3.0f, 4.0f, TERRAIN_STEP_L2, 0.15f);
+  // 2. Soft-nogo STEP_HIGH must remain soft nogo, NOT hard safety!
+  eng.terrain().setRect(4.0f, 2.0f, 5.5f, 3.5f, TERRAIN_STEP_HIGH, 0.60f);
+  // 3. Unguarded sheer FLAT -> FLAT cliff (>= 0.16m drop) MUST become hard safety!
+  eng.terrain().setRect(6.5f, 1.5f, 8.5f, 3.0f, TERRAIN_FLAT, 0.45f);
+  eng.terrain().setRect(6.5f, 3.0f, 8.5f, 4.5f, TERRAIN_FLAT, 0.10f);
+  // 4. Exterior UNKNOWN north border (simulating RMUC north rim) MUST be hard safety!
+  eng.terrain().setRect(0.0f, 5.5f, 10.0f, 6.0f, TERRAIN_UNKNOWN, 0.0f);
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(2.0, 1.5, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(8.0f, 4.0f);
+  in.has_new_cloud = false;
+  eng.step(in);
+
+  auto checkHard = [&](float wx, float wy) -> bool {
+    int c = 0, r = 0;
+    EXPECT_TRUE(eng.costmap().worldToCell(wx, wy, c, r));
+    return eng.costmap().isCellHardSafetyOccupied(c, r);
+  };
+  // Climbable L1/L2 step transitions (y=2.025 and y=3.025) & STEP_HIGH borders: NOT hard unsafe
+  EXPECT_FALSE(checkHard(2.0f, 2.025f)) << "TERRAIN_STEP_L1 drop misclassified as hard safety!";
+  EXPECT_FALSE(checkHard(2.0f, 3.025f)) << "TERRAIN_STEP_L2 drop misclassified as hard safety!";
+  EXPECT_FALSE(checkHard(4.75f, 2.025f)) << "TERRAIN_STEP_HIGH drop misclassified as hard safety!";
+  int cs = 0, rs = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(4.75f, 2.75f, cs, rs));
+  EXPECT_TRUE(eng.costmap().isCellSoftNoGo(cs, rs));
+
+  // Unguarded FLAT->FLAT cliff & north exterior border: MUST be hard unsafe!
+  EXPECT_TRUE(checkHard(7.5f, 3.025f)) << "Unguarded FLAT->FLAT cliff missing from hard safety!";
+  EXPECT_TRUE(checkHard(5.0f, 5.75f)) << "North exterior unknown edge missing from hard safety!";
+}
+
+TEST(NavEngineTest, SampleEsdfArenaBoundaryIsContinuousAndConservativeAtEdgesAndCorners) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  // Use odd-aligned dimensions (like 1123*0.025=28.075m) so grid cells don't center on boundary
+  cfg.arena_length_m = 10.025f;
+  cfg.arena_width_m = 6.025f;
+  cfg.costmap.arena_length_m = 10.025f;
+  cfg.costmap.arena_width_m = 6.025f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(401, 241, 0.025f, 0.0f, 0.0f);  // span [0, 10.025] x [0, 6.025]
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(5.0, 3.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(8.0f, 3.0f);
+  in.has_new_cloud = false;
+  eng.step(in);
+
+  // Sweep across east boundary x = 10.025m and verify continuity + monotonicity + <= 0 at/outside border!
+  const float xmax = 10.025f;
+  const float ymax = 6.025f;
+  const float xs[] = {xmax - 0.10f, xmax - 0.02f, xmax - 0.002f, xmax, xmax + 0.002f, xmax + 0.02f, xmax + 0.30f};
+  float prev_sd = 1e9f;
+  float prev_hsd = 1e9f;
+  for (float x : xs) {
+    const float sd = eng.costmap().signedDistance(x, 3.0f);
+    const float hsd = eng.costmap().hardSafetySignedDistance(x, 3.0f);
+    EXPECT_LE(sd, prev_sd + 1e-4f) << "Non-monotonic boundary signedDistance at x=" << x;
+    EXPECT_LE(hsd, prev_hsd + 1e-4f) << "Non-monotonic boundary hardSafetySignedDistance at x=" << x;
+    if (x >= xmax - 1e-6f) {
+      EXPECT_LE(sd, 1e-5f) << "Positive signedDistance on/outside boundary x=" << x;
+      EXPECT_LE(hsd, 1e-5f) << "Positive hardSafetySignedDistance on/outside boundary x=" << x;
+    }
+    prev_sd = sd;
+    prev_hsd = hsd;
+  }
+  EXPECT_LT(std::abs(eng.costmap().signedDistance(xmax - 0.002f, 3.0f) -
+                     eng.costmap().signedDistance(xmax + 0.002f, 3.0f)), 0.01f)
+      << "Discontinuity crossing east arena edge!";
+  EXPECT_LT(std::abs(eng.costmap().hardSafetySignedDistance(xmax - 0.002f, 3.0f) -
+                     eng.costmap().hardSafetySignedDistance(xmax + 0.002f, 3.0f)), 0.01f);
+
+  // Corner continuity & conservative Euclidean exterior falloff
+  EXPECT_LE(eng.costmap().hardSafetySignedDistance(xmax, ymax), 1e-5f);
+  EXPECT_LT(std::abs(eng.costmap().hardSafetySignedDistance(xmax - 0.002f, ymax - 0.002f) -
+                     eng.costmap().hardSafetySignedDistance(xmax + 0.002f, ymax + 0.002f)), 0.01f);
+  const float corner_sd = eng.costmap().hardSafetySignedDistance(xmax + 0.30f, ymax + 0.40f);
+  EXPECT_LE(corner_sd, -0.50f + 1e-4f);
+  EXPECT_GE(corner_sd, -0.58f);
+}
+
+TEST(NavEngineTest, EscapeStuckMatchesResidualSpinFootprintAndChecksHardMinProgress) {
+  // 1. Residual spin sweep in SLOPE_ALIGN must inflate footprint just like MPPI
+  {
+    NavEngine eng;
+    NavEngineConfig cfg;
+    cfg.arena_length_m = 10.0f;
+    cfg.arena_width_m = 6.0f;
+    cfg.costmap.arena_length_m = 10.0f;
+    cfg.costmap.arena_width_m = 6.0f;
+    cfg.costmap.gimbal_height_m = 0.05f;
+    cfg.stuck_check_window_s = 1.5f;
+    eng.configure(cfg);
+    eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+    // Slope band enters SLOPE_ALIGN; wall is at y >= 4.00 (0.36m from y=3.64: > 0.297m square, < 0.420m spin circle)
+    eng.terrain().setRect(0.0f, 2.0f, 10.0f, 4.0f, TERRAIN_SLOPE, 0.0f, 1e6f, 0.0f);
+    eng.terrain().setRect(0.0f, 4.0f, 10.0f, 6.0f, TERRAIN_OBSTACLE);
+
+    NavStepInput in;
+    in.T_odom_gimbal = pose2d(5.0, 3.64, 0.0);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(8.0f, 2.50f);
+    in.spin_rate_radps = 12.5f;  // High residual spin -> spin_sweep = pi/2 (R_circ = 0.420m)
+    in.has_new_cloud = false;
+    NavStepOutput esc_out;
+    for (int i = 0; i <= 80; ++i) {
+      in.now_s = 1.0 + i * 0.02;
+      esc_out = eng.step(in);
+      if (esc_out.nav_state == "ESCAPE_STUCK") break;
+    }
+    ASSERT_EQ(esc_out.nav_state, "ESCAPE_STUCK");
+    EXPECT_EQ(esc_out.passage_mode, PassageMode::SLOPE_ALIGN);
+    EXPECT_LT(esc_out.min_clearance_m, 0.0f)
+        << "ESCAPE_STUCK ignored residual spin sweep in 3-DOF mode (used 0 instead of MPPI sweep)!";
+  }
+
+  // 2. Starting in hard safety collision: candidate crossing a hard cliff ridge whose endpoint improves
+  //    must STILL be rejected if intermediate hard_min worsens; only genuine monotonic progress is picked!
+  {
+    NavEngine eng;
+    NavEngineConfig cfg;
+    cfg.arena_length_m = 10.0f;
+    cfg.arena_width_m = 6.0f;
+    cfg.costmap.arena_length_m = 10.0f;
+    cfg.costmap.arena_width_m = 6.0f;
+    cfg.costmap.gimbal_height_m = 0.05f;
+    cfg.stuck_check_window_s = 1.5f;
+    cfg.stuck_escape_duration_s = 0.9f;
+    eng.configure(cfg);
+    eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+    // Flat->Flat cliff edge spanning y >= 3.10 -> hard_safety_occ_ strip at y in [3.10, 3.15],
+    // wait: north is elevated shelf (0.45m) vs south (0.0m): crossing north crosses the cliff edge!
+    // Create a thin elevated terrace [3.10, 3.15] that drops back to 0.0m, OR put a narrow ridge at y in [3.10, 3.25]:
+    // Wait: drop detector requires 2 sustained cells (>= 0.10m) on both sides -> ridge y in [3.10, 3.30] (0.45m)
+    // drops onto [2.80, 3.10] (0.0m) AND [3.30, 3.60] (0.0m), placing hard_safety_occ_ rows at y=3.075 and y=3.325,
+    // wait: for 0.15m thin barrier only edge cell y=3.075 is hard -> at (5.0, 2.92):
+    //   North +Y (0.48m -> 3.40): intermediate crosses y=3.075 (hard_min = -0.42 < cur -0.25), end 3.40 recovers!
+    //   South -Y (0.48m -> 2.44): hard_min > cur_hard_cl!
+    eng.terrain().setRect(0.0f, 3.10f, 10.0f, 3.25f, TERRAIN_FLAT, 0.45f);
+    eng.terrain().setRect(0.0f, 3.25f, 10.0f, 6.0f, TERRAIN_FLAT, 0.0f);
+
+    NavStepInput in;
+    in.T_odom_gimbal = pose2d(5.0, 2.90, 0.0);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(5.0f, 5.0f);  // Goal is North (crosses cliff!)
+    in.has_new_cloud = false;
+
+    NavStepOutput esc_out;
+    for (int i = 0; i <= 80; ++i) {
+      in.now_s = 1.0 + i * 0.02;
+      esc_out = eng.step(in);
+      if (esc_out.nav_state == "ESCAPE_STUCK") break;
+    }
+    ASSERT_EQ(esc_out.nav_state, "ESCAPE_STUCK");
+    EXPECT_LT(esc_out.vy_gimbal, -0.2f)
+        << "ESCAPE_STUCK must reject crossing through cliff where intermediate hard_min worsens and escape southward!";
+
+    // 3. During active southward ESCAPE_STUCK, if sudden drift puts robot north of the hard cliff
+    //    where southward intermediate sweep moves deeper toward cliff center, abort IMMEDIATELY!
+    in.now_s += 0.02;
+    in.T_odom_gimbal = pose2d(5.0, 3.40, 0.0);
+    const NavStepOutput abort_out = eng.step(in);
+    EXPECT_EQ(abort_out.nav_state, "NAVIGATING")
+        << "Intermediate hard_cl regression during active ESCAPE_STUCK must cancel immediately!";
+  }
 }

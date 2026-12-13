@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "pnav_localization/pcd_io.hpp"
+#include "pnav_localization/terrain_elevation.hpp"
 
 namespace pnav_localization {
 
@@ -62,31 +63,47 @@ public:
 
   void setConfig(const MatcherConfig& cfg);
   const MatcherConfig& config() const { return cfg_; }
+  /// Optional terrain elevation grid for multi-elevation floor exclusion & local height banding.
+  void setTerrainElevation(const TerrainElevation* terrain);
 
   /// Load prior point cloud (already in self_field frame), crop to low band, build KD-tree + normals.
-  bool loadPriorCloud(const PointList& raw_prior);
-  bool loadPriorFile(const std::string& pcd_path, std::string* error = nullptr);
+  bool loadPriorCloud(const PointList& raw_prior, float z_min_override_m = -100.0f,
+                      float z_max_override_m = -100.0f);
+  bool loadPriorFile(const std::string& pcd_path, std::string* error = nullptr,
+                     float z_min_override_m = -100.0f, float z_max_override_m = -100.0f);
   bool hasPrior() const;
   size_t priorPointCount() const;
   bool priorBoundsXY(float& xmin, float& xmax, float& ymin, float& ymax) const;
   std::vector<Eigen::Vector2f> priorPreview2D(size_t max_points = 3000) const;
 
   /// Filter source cloud (in leveled sensor/body frame with sensor height z_sensor) to field low band ONLY for matching.
-  PointList filterSourceLowBand(const PointList& source_leveled, float sensor_z_m) const;
+  PointList filterSourceLowBand(const PointList& source_leveled, float sensor_z_m,
+                                float z_min_override_m = -100.0f,
+                                float z_max_override_m = -100.0f) const;
 
   /// Local refinement around initial_pose (4-DOF x, y, z, yaw with Partial-Rank 4x4 Hessian truncation).
   /// Never fails/locks; always returns best pose + quality metrics + 2D overlay.
   MatchResult refineLocal(const PointList& source_leveled,
                           const Eigen::Isometry3d& initial_pose,
-                          double max_corr_override_m = -1.0) const;
+                          double max_corr_override_m = -1.0,
+                          float z_min_override_m = -100.0f,
+                          float z_max_override_m = -100.0f) const;
 
   /// Startup / manual multi-hypothesis match around hint_pose within search_radius_m and full/partial yaw sweep.
   /// Never fails/locks; always returns best candidate + confidence lamp + 2D overlay.
   MatchResult matchAroundHint(const PointList& source_leveled,
                               const Eigen::Isometry3d& hint_pose,
-                              bool full_yaw_sweep = true) const;
+                              bool full_yaw_sweep = true,
+                              float z_min_override_m = -100.0f,
+                              float z_max_override_m = -100.0f) const;
 
 private:
+  void resolveZBand(float z_min_override_m, float z_max_override_m,
+                    float& z_min_out, float& z_max_out) const;
+  PointList rejectTerrainFloors(const PointList& src_leveled, const Eigen::Isometry3d& pose_map) const;
+  MatchResult refineLocalFiltered(const PointList& src,
+                                  const Eigen::Isometry3d& initial_pose,
+                                  double max_corr_override_m) const;
   struct Impl;
   MatcherConfig cfg_;
   std::unique_ptr<Impl> impl_;

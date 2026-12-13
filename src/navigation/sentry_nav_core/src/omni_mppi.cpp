@@ -105,10 +105,19 @@ OmniMppiController::OmniMppiController() : rng_(20270303u) {
 void OmniMppiController::configure(const MppiConfig& cfg) {
   cfg_ = cfg;
   warm_u_.assign(std::max(1, cfg_.horizon_steps), Eigen::Vector3f::Zero());
+  vel_est_.setZero();
+  has_vel_est_ = false;
+  last_vel_cmd_.setZero();
+  has_last_vel_cmd_ = false;
+  last_wr_cmd_ = 0.0f;
 }
 
 void OmniMppiController::resetWarmStart() {
   std::fill(warm_u_.begin(), warm_u_.end(), Eigen::Vector3f::Zero());
+  vel_est_.setZero();
+  has_vel_est_ = false;
+  last_vel_cmd_.setZero();
+  has_last_vel_cmd_ = false;
   last_wr_cmd_ = 0.0f;
 }
 
@@ -133,14 +142,8 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     vmax = cfg_.slope_max_vel_mps;
   }
 
-  // Compute spin sweep angle for swept-square ESDF envelope:
-  // - FREE_CRUISE (uncontrolled spin): full pi/2 circumscribed circle.
-  // - 3-DOF controlled modes (TUNNEL_DUCK / SLOPE_ALIGN): yaw(t) is explicitly integrated across the rollout,
-  //   so only add residual sweep while braking down from high-speed uncontrolled spin (> max_wr_radps).
-  const float excess_spin = std::max(0.0f, std::abs(in.spin_rate_radps) - cfg_.max_wr_radps);
-  const float spin_sweep = (in.mode == PassageMode::FREE_CRUISE)
-                               ? 1.5707963f
-                               : std::min(1.5707963f, excess_spin * cfg_.brake_window_s);
+  // Compute spin sweep angle for swept-square ESDF envelope (shared with NavEngine active escape)
+  const float spin_sweep = effectiveSpinSweepRad(in.mode, in.spin_rate_radps, cfg_);
 
   // Find closest path index & build lookahead goal for deterministic Pure-Pursuit seed
   size_t closest_i = 0;
@@ -165,18 +168,85 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
   const float ram_radius = ram_active ? in.goal_ram_radius_m : 0.0f;
   const bool robot_in_ram_zone = ram_active && (dist_to_goal <= ram_radius);
   const float base_max_dv = cfg_.max_acc_xy_mps2 * dt;
-  const float step0_max_dv = robot_in_ram_zone ? std::max(base_max_dv, 0.85f) : base_max_dv;
 
-  // Shift previous warm-start by 1 step
+  // Guard step-0 rollout initialization against corrupted estimates and physical wall-block / rebound states:
+  // - Track a slew-bounded physical velocity anchor vel_est_ toward plausible measurements (<= 1.10 * phys_cap)
+  //   so blocked-at-wall (v_meas=0) or real rebounds converge within a few ticks without ever latching last_vel_cmd_.
+  // - Reject non-finite or >phys_cap post-impact spikes by decaying vel_est_ instead of trusting bogus speeds.
+  // - At step 0, allow braking any opposing velocity smoothly back toward 0 (+base_max_dv) while keeping
+  //   orthogonal/lateral acceleration bounded to base_max_dv (no vmax jump and no sustained reverse command).
+  const Eigen::Vector2f path_look = findLookahead(in.pos_map, closest_i, std::min(dist_to_goal, 0.65f));
+  const Eigen::Vector2f desired_dir_raw = path_look - in.pos_map;
+  const Eigen::Vector2f desired_dir =
+      (desired_dir_raw.norm() > 1e-3f) ? Eigen::Vector2f(desired_dir_raw.normalized()) : Eigen::Vector2f::Zero();
+
+  auto clampSpeed = [](Eigen::Vector2f v, float lim) -> Eigen::Vector2f {
+    if (!v.allFinite()) return Eigen::Vector2f::Zero();
+    const float n = v.norm();
+    return (n > lim && n > 1e-6f) ? Eigen::Vector2f(v * (lim / n)) : v;
+  };
+
+  const float phys_cap = std::max(vmax, cfg_.max_vel_xy_mps);
+  const bool vel_finite = in.vel_map.allFinite();
+  const bool vel_corrupted = !vel_finite || (in.vel_map.norm() > 1.10f * phys_cap);
+  if (vel_corrupted) {
+    const Eigen::Vector2f fallback =
+        has_vel_est_ ? (0.85f * vel_est_)
+                     : (has_last_vel_cmd_ ? clampSpeed(last_vel_cmd_, vmax) : Eigen::Vector2f::Zero());
+    vel_est_ = clampSpeed(fallback, vmax);
+    has_vel_est_ = true;
+  } else {
+    const Eigen::Vector2f v_meas = clampSpeed(in.vel_map, vmax);
+    if (!has_vel_est_) {
+      vel_est_ = v_meas;
+      has_vel_est_ = true;
+    } else {
+      const Eigen::Vector2f dv_meas = v_meas - vel_est_;
+      const float dn = dv_meas.norm();
+      const float max_obs_step = std::max(0.45f, 2.5f * base_max_dv);
+      vel_est_ = (dn > max_obs_step) ? Eigen::Vector2f(vel_est_ + dv_meas * (max_obs_step / dn)) : v_meas;
+    }
+  }
+  const Eigen::Vector2f v_anchor = vel_est_;
+
+  auto clampStep0Velocity = [&](Eigen::Vector2f v_cand, const Eigen::Vector2f& anchor) -> Eigen::Vector2f {
+    if (!v_cand.allFinite()) v_cand = anchor;
+    if (robot_in_ram_zone || desired_dir.squaredNorm() < 0.5f) {
+      const float lim = robot_in_ram_zone ? std::max(base_max_dv, 0.85f) : base_max_dv;
+      Eigen::Vector2f dv = v_cand - anchor;
+      if (dv.norm() > lim) dv = dv.normalized() * lim;
+      return clampSpeed(anchor + dv, vmax);
+    }
+    const float v0_par = anchor.dot(desired_dir);
+    const Eigen::Vector2f v0_perp = anchor - v0_par * desired_dir;
+    const float vc_par = v_cand.dot(desired_dir);
+    const Eigen::Vector2f vc_perp = v_cand - vc_par * desired_dir;
+
+    Eigen::Vector2f dv_perp = vc_perp - v0_perp;
+    if (dv_perp.norm() > base_max_dv) dv_perp = dv_perp.normalized() * base_max_dv;
+
+    const float par_hi = std::max(0.0f, v0_par) + base_max_dv;
+    const float par_lo = v0_par - base_max_dv;
+    const float res_par = std::clamp(vc_par, par_lo, par_hi);
+
+    return clampSpeed(res_par * desired_dir + (v0_perp + dv_perp), vmax);
+  };
+
+  // Shift previous warm-start by 1 step (reset if corrupted measurements or warm-start pulled opposite to path)
   if (static_cast<int>(warm_u_.size()) != H) warm_u_.assign(H, Eigen::Vector3f::Zero());
-  for (int t = 0; t + 1 < H; ++t) warm_u_[t] = warm_u_[t + 1];
-  warm_u_[H - 1] = warm_u_[std::max(0, H - 2)];
+  if (desired_dir.squaredNorm() > 0.5f && warm_u_[0].head<2>().dot(desired_dir) < -0.25f &&
+      (vel_corrupted || v_anchor.dot(desired_dir) >= -0.05f || in.vel_map.dot(desired_dir) < -0.35f)) {
+    std::fill(warm_u_.begin(), warm_u_.end(), Eigen::Vector3f::Zero());
+  } else {
+    for (int t = 0; t + 1 < H; ++t) warm_u_[t] = warm_u_[t + 1];
+    warm_u_[H - 1] = warm_u_[std::max(0, H - 2)];
+  }
 
   // Build 1 deterministic Pure-Pursuit (+ symmetric yaw P-control) seed sequence
   std::vector<Eigen::Vector3f> seed_u(H, Eigen::Vector3f::Zero());
   {
     Eigen::Vector2f sp = in.pos_map;
-    Eigen::Vector2f sv = in.vel_map;
+    Eigen::Vector2f sv = v_anchor;
     float syaw = in.yaw_base_map;
     size_t seed_idx = closest_i;
     const size_t path_last = path.size() - 1;
@@ -223,13 +293,32 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
           }
         }
       }
+      // Independent hard safety protection (arena outer perimeter / exterior unknown / vertical cliffs):
+      // NEVER suppressed even when ramming into an occupied goal!
+      if (costmap.hasHardSafety()) {
+        const float hard_cl = costmap.hardSafetyClearance(sp.x(), sp.y(), syaw, spin_sweep);
+        if (hard_cl < 0.04f) {
+          const Eigen::Vector2f hgrad = costmap.hardSafetyGradient(sp.x(), sp.y());
+          if (hgrad.norm() > 0.05f) {
+            const Eigen::Vector2f gdir = hgrad.normalized();
+            const float vn = v_des.dot(gdir);
+            if (vn < 0.0f) v_des -= vn * gdir;
+            if (hard_cl < 0.0f) {
+              v_des += gdir * std::min(vmax, 0.35f + 4.0f * (-hard_cl));
+            }
+            if (v_des.norm() > vmax) v_des = v_des.normalized() * vmax;
+          }
+        }
+      }
 
       // Apply world-frame acceleration limit
-      Eigen::Vector2f dv = v_des - sv;
-      const float max_dv = (t == 0) ? step0_max_dv : base_max_dv;
-      if (dv.norm() > max_dv) dv = dv.normalized() * max_dv;
-      sv += dv;
-      if (sv.norm() > vmax) sv = sv.normalized() * vmax;
+      if (t == 0) {
+        sv = clampStep0Velocity(v_des, sv);
+      } else {
+        Eigen::Vector2f dv = v_des - sv;
+        if (dv.norm() > base_max_dv) dv = dv.normalized() * base_max_dv;
+        sv = clampSpeed(sv + dv, vmax);
+      }
 
       float wr = 0.0f;
       if (opt_yaw && in.use_axis_prior) {
@@ -263,17 +352,17 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     }
 
     const double T = std::clamp(
-        optimalCubicShotTime(in.pos_map.cast<double>(), in.vel_map.cast<double>(),
+        optimalCubicShotTime(in.pos_map.cast<double>(), v_anchor.cast<double>(),
                              p1.cast<double>(), v1.cast<double>(), static_cast<double>(vmax)),
         static_cast<double>(dt * 3.0f), static_cast<double>(horizon_s * 1.5f));
     const Eigen::Vector2d dp = (p1 - in.pos_map).cast<double>();
-    const Eigen::Vector2d v0d = in.vel_map.cast<double>();
+    const Eigen::Vector2d v0d = v_anchor.cast<double>();
     const Eigen::Vector2d dv = v1.cast<double>() - v0d;
     const Eigen::Vector2d c1 = v0d;
     const Eigen::Vector2d c2 = 3.0 * (dp - v0d * T) / (T * T) - dv / T;
     const Eigen::Vector2d c3 = -2.0 * (dp - v0d * T) / (T * T * T) + dv / (T * T);
 
-    Eigen::Vector2f prev_v = in.vel_map;
+    Eigen::Vector2f prev_v = v_anchor;
     float syaw = in.yaw_base_map;
     for (int t = 0; t < H; ++t) {
       const double tau = std::min(T, static_cast<double>(t + 1) * static_cast<double>(dt));
@@ -281,11 +370,14 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
                                   ? Eigen::Vector2f(0.f, 0.f)
                                   : Eigen::Vector2f(((3.0 * c3 * tau + 2.0 * c2) * tau + c1).cast<float>());
       if (!v_des.allFinite()) v_des = seed_u[t].head<2>();
-      Eigen::Vector2f dvv = v_des - prev_v;
-      const float max_dv = cfg_.max_acc_xy_mps2 * dt;
-      if (dvv.norm() > max_dv) dvv = dvv.normalized() * max_dv;
-      Eigen::Vector2f v = prev_v + dvv;
-      if (v.norm() > vmax) v = v.normalized() * vmax;
+      Eigen::Vector2f v;
+      if (t == 0) {
+        v = clampStep0Velocity(v_des, prev_v);
+      } else {
+        Eigen::Vector2f dvv = v_des - prev_v;
+        if (dvv.norm() > base_max_dv) dvv = dvv.normalized() * base_max_dv;
+        v = clampSpeed(prev_v + dvv, vmax);
+      }
 
       float wr = 0.0f;
       if (opt_yaw && in.use_axis_prior) {
@@ -349,7 +441,7 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     const int sample_i = k - num_seeds;
     const bool around_seed = (sample_i < K / 4);
     const bool around_shot = use_shot_seed && !around_seed && (sample_i < (3 * K) / 8);
-    Eigen::Vector2f prev_v = in.vel_map;
+    Eigen::Vector2f prev_v = v_anchor;
     float prev_w = init_w;
     for (int t = 0; t < H; ++t) {
       const Eigen::Vector3f base = around_seed ? seed_u[t] : (around_shot ? shot_seed_u[t] : warm_u_[t]);
@@ -364,11 +456,13 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
         v.y() = base.y() + cfg_.noise_std_vy * norm(rng_);
       }
       // Fixed-world acceleration clamp
-      Eigen::Vector2f dv = v - prev_v;
-      const float max_dv = (t == 0) ? step0_max_dv : base_max_dv;
-      if (dv.norm() > max_dv) dv = dv.normalized() * max_dv;
-      v = prev_v + dv;
-      if (v.norm() > vmax) v = v.normalized() * vmax;
+      if (t == 0) {
+        v = clampStep0Velocity(v, prev_v);
+      } else {
+        Eigen::Vector2f dv = v - prev_v;
+        if (dv.norm() > base_max_dv) dv = dv.normalized() * base_max_dv;
+        v = clampSpeed(prev_v + dv, vmax);
+      }
 
       float w = 0.0f;
       if (opt_yaw) {
@@ -407,7 +501,7 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
   for (int k = 0; k < total_rollouts; ++k) {
     Eigen::Vector2f p = in.pos_map;
     float yaw = in.yaw_base_map;
-    Eigen::Vector2f prev_v = in.vel_map;
+    Eigen::Vector2f prev_v = v_anchor;
     float prev_w = init_w;
     float J = 0.0f;
     size_t local_idx = closest_i;
@@ -437,6 +531,27 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       // so the robot rams directly into the goal until reached!
       const bool in_ram_zone = ram_active && ((p - goal_xy).norm() <= ram_radius);
       const float cl = costmap.sweptSquareClearance(p.x(), p.y(), yaw, spin_sweep);
+      if (in_ram_zone && costmap.hasHardSafety()) {
+        // Hard arena border / exterior unknown / vertical cliff protection ALWAYS applies even inside goal ramming zone!
+        const float hard_cl = costmap.hardSafetyClearance(p.x(), p.y(), yaw, spin_sweep);
+        const float hard_margin = 0.05f;
+        if (hard_cl < 0.0f) {
+          const float deep = -hard_cl;
+          J += cfg_.weight_obstacle * (0.25f + 220.0f * deep + 2400.0f * deep * deep) * dt;
+        } else if (hard_cl < hard_margin) {
+          const float pen = (hard_margin - hard_cl) / hard_margin;
+          J += cfg_.weight_obstacle * 0.25f * (pen * pen) * dt;
+          const Eigen::Vector2f hgrad = costmap.hardSafetyGradient(p.x(), p.y());
+          const float gn = hgrad.norm();
+          if (gn > 0.05f) {
+            const float v_into = std::max(0.0f, -u.head<2>().dot(hgrad / gn));
+            const float allowed_v_into = vmax * std::clamp(hard_cl / hard_margin, 0.10f, 1.0f);
+            if (v_into > allowed_v_into) {
+              J += 16.0f * (v_into - allowed_v_into) * (v_into - allowed_v_into) * dt;
+            }
+          }
+        }
+      }
       if (!in_ram_zone) {
         const float margin_scale = (in.mode == PassageMode::TUNNEL_DUCK) ? 0.16f : 0.25f;
         const float hard_thresh = -graze_tol;
@@ -554,6 +669,8 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
   // Extract output command & rollout preview trajectory
   out.vel_world = warm_u_[0].head<2>();
   out.wr_radps = opt_yaw ? warm_u_[0].z() : 0.0f;
+  last_vel_cmd_ = out.vel_world;
+  has_last_vel_cmd_ = true;
   last_wr_cmd_ = out.wr_radps;
 
   out.best_trajectory.clear();

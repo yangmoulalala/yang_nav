@@ -83,6 +83,12 @@ public:
   float signedDistance(float x, float y) const;
   /// Immutable prior-static Signed ESDF (NEVER altered by near-field LiDAR ray-clearing).
   float staticSignedDistance(float x, float y) const;
+  /// Independent hard safety ESDF (arena outer perimeter, exterior unknown, bare vertical cliffs).
+  /// Never suppressed by goal-in-obstacle ramming or near-field ray-clearing.
+  bool hasHardSafety() const { return has_hard_safety_; }
+  float hardSafetySignedDistance(float x, float y) const;
+  Eigen::Vector2f hardSafetyGradient(float x, float y) const;
+  float hardSafetyClearance(float x, float y, float yaw_base, float spin_sweep_rad) const;
   /// Conservative Signed ESDF for global planning: fuses immutable static prior with live dynamic ESDF.
   float planningSignedDistance(float x, float y, bool ignore_dynamic = false) const;
   /// Smooth outward gradient of Signed ESDF (valid even deep inside obstacles!).
@@ -98,6 +104,7 @@ public:
   bool isCellOccupied(int col, int row, bool ignore_dynamic = false) const;
   /// Immutable prior static obstacle / forbidden-zone occupancy (NEVER erased by near-field rays).
   bool isCellStaticBaseOccupied(int col, int row) const;
+  bool isCellHardSafetyOccupied(int col, int row) const;
   bool isCellDynamicOccupied(int col, int row) const;
   bool isCellTunnel(int col, int row) const;
   /// True iff cell belongs to the actual TERRAIN_TUNNEL interior (not the 1.0m trigger ring).
@@ -130,6 +137,8 @@ private:
   void computeDualSignedEdt(const std::vector<uint8_t>& occ, std::vector<float>& out_signed);
   void rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, bool use_prior);
   void updateMovingObstacleTracks(double now_s, const Eigen::Vector2f& robot_xy);
+  float sampleEsdf(const std::vector<float>& esdf, float x, float y, bool apply_exterior_penalty) const;
+  float evalSweptSquare(float x, float y, float yaw_base, float spin_sweep_rad, bool hard_safety_only) const;
 
   CostmapConfig cfg_;
   int width_ = 0;
@@ -165,7 +174,9 @@ private:
   float cached_terrain_res_ = 0.0f;
   bool cached_use_prior_ = false;
   bool static_cache_valid_ = false;
+  bool has_hard_safety_ = false;
   std::vector<uint8_t> static_base_occ_;
+  std::vector<uint8_t> hard_safety_occ_;
   // Only flat tunnel-jamb OBS cells within ~0.55m of TERRAIN_TUNNEL (never vertical cliffs or general forbidden zones)
   // are eligible for near-field ray-clearing drift override when ducked.
   std::vector<uint8_t> tunnel_override_allowed_;
@@ -180,6 +191,7 @@ private:
   std::vector<uint8_t> tunnel_body_mask_;
   std::vector<float> signed_esdf_;
   std::vector<float> static_signed_esdf_;
+  std::vector<float> hard_safety_esdf_;
   std::vector<uint8_t> prev_fused_occ_;
   bool esdf_cache_valid_ = false;
   bool last_edt_skipped_ = false;

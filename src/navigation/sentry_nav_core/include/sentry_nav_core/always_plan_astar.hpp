@@ -11,6 +11,9 @@ namespace sentry_nav_core {
 struct PlannerConfig {
   float reroute_hysteresis_ratio = 0.15f;
   float block_confirm_s = 0.30f;
+  float distinct_route_deviation_m = 1.5f;
+  float distinct_reroute_confirm_s = 0.60f;
+  float reroute_cooldown_s = 4.0f;
   float goal_project_max_radius_m = 4.0f;
 
   // Enhancements inspired by tdt-nav-kit (toggleable for clean ablation testing)
@@ -86,6 +89,10 @@ public:
   double active_path_cost_ = 1e9;
   Eigen::Vector2f last_goal_{1e9f, 1e9f};
   double blocked_since_s_ = -1.0;
+  std::vector<Eigen::Vector2f> pending_cand_path_;
+  double cand_better_since_s_ = -1.0;
+  double last_distinct_switch_s_ = -1.0;
+  int distinct_switch_count_ = 0;
 
   // Reusable O(1)-reset generation-stamped search buffers
   mutable std::vector<float> g_score_buf_;

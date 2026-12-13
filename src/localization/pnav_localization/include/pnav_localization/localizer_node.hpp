@@ -23,6 +23,7 @@
 
 #include "pnav_localization/auto_mapper.hpp"
 #include "pnav_localization/lowband_matcher.hpp"
+#include "pnav_localization/terrain_elevation.hpp"
 
 namespace pnav_localization {
 
@@ -47,14 +48,20 @@ private:
   void onTriggerMatch(const std_srvs::srv::Trigger::Request::SharedPtr req,
                       std_srvs::srv::Trigger::Response::SharedPtr res);
 
-  void publishPoseAndTf(const nav_msgs::msg::Odometry& odom_msg,
-                        const Eigen::Isometry3d& T_odom_sensor);
+  bool publishPoseAndTf(uint64_t instance_id,
+                        uint64_t epoch,
+                        const nav_msgs::msg::Odometry& odom_msg,
+                        const Eigen::Isometry3d& T_odom_sensor,
+                        bool& allow_frame_processing);
   void publishStatusJson();
   PointList buildAccumulatedLeveledCloud(const Eigen::Isometry3d& T_odom_body_latest,
                                          double latest_stamp_s) const;
   void launchAsyncMatch(double hint_x, double hint_y, double hint_yaw, bool auto_apply);
   void runStartupOrManualMatch(double hint_x, double hint_y, double hint_yaw, bool auto_apply);
-  void applyMapBodyPose(double x, double y, double yaw, bool anchor_z = true);
+  void applyMapBodyPose(double x, double y, double yaw, bool anchor_z = true,
+                        const Eigen::Isometry3d* ref_T_odom_body = nullptr);
+  double targetAnchorZ(double x, double y) const;
+  void computeLocalMatchBand(double x, double y, float& z_min_out, float& z_max_out) const;
 
   // Configuration
   std::string config_path_;
@@ -69,6 +76,9 @@ private:
   bool continuous_match_correction_ = true;
   double spawn_x_ = 1.25, spawn_y_ = 1.25, spawn_yaw_ = 1.5708;
   double body_height_m_ = 0.05;  // True URDF gimbal_nav height above floor (m)
+  TerrainElevation terrain_elev_;
+  double min_terrain_z_ = 0.0;
+  double max_terrain_z_ = 0.0;
   double accum_window_s_ = 0.35;
   int max_accum_frames_ = 4;
   double continuous_period_s_ = 0.5;
@@ -90,6 +100,11 @@ private:
   Eigen::Isometry3d last_T_odom_body_ = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d last_T_map_body_ = Eigen::Isometry3d::Identity();
   bool has_odom_ = false;
+  bool has_published_stamp_ = false;
+  int64_t last_published_stamp_ns_ = 0;
+  double last_accum_stamp_s_ = -1e9;
+  uint64_t current_instance_id_ = 0;
+  bool has_instance_ = false;
   uint64_t current_epoch_ = 0;
   bool has_epoch_ = false;
   bool pending_epoch_reanchor_ = false;

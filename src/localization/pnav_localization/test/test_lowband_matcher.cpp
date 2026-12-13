@@ -8,6 +8,7 @@
 #include "pnav_localization/auto_mapper.hpp"
 #include "pnav_localization/lowband_matcher.hpp"
 #include "pnav_localization/pcd_io.hpp"
+#include "pnav_localization/terrain_elevation.hpp"
 
 using namespace pnav_localization;
 
@@ -260,4 +261,157 @@ TEST(PcdIoTest, CorruptHeadersRejectCleanlyWithoutCrash) {
   EXPECT_FALSE(readPcdFile(p_oom.string(), pts, &err));
   std::filesystem::remove(p_neg);
   std::filesystem::remove(p_oom);
+}
+
+TEST(LowBandMatcherTest, TerrainElevationAndHighlandZOverrideMatchOnElevatedDeck) {
+  // Elevated deck at z_ground = 0.55m with 0.45m walls (z in [0.55, 1.00]m), even when config match_z_max_m = 0.50m
+  PointList prior = makeSyntheticArenaWalls();
+  for (auto& p : prior) {
+    p.z() += 0.55f;
+  }
+  LowBandMatcher matcher;
+  MatcherConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.match_z_min_m = 0.08f;
+  cfg.match_z_max_m = 0.50f;
+  matcher.setConfig(cfg);
+  // With dynamic [z_min, z_max] = [0.63, 1.05]m matching band, highland floor (0.55m) is rejected,
+  // highland walls are retained, and 6m stadium ceiling stays rejected!
+  ASSERT_TRUE(matcher.loadPriorCloud(prior, 0.63f, 1.05f));
+
+  const double true_x = 2.5, true_y = 3.0, true_z = 0.60, true_yaw = 0.25;
+  Eigen::Isometry3d T_true = Eigen::Isometry3d::Identity();
+  T_true.linear() = Eigen::AngleAxisd(true_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  T_true.translation() = Eigen::Vector3d(true_x, true_y, true_z);
+  const Eigen::Isometry3d T_inv = T_true.inverse();
+
+  PointList scan;
+  for (const auto& pw : prior) {
+    if ((pw.head<2>() - Eigen::Vector2f(true_x, true_y)).norm() < 7.0f) {
+      scan.push_back((T_inv * pw.cast<double>()).cast<float>());
+    }
+  }
+  // Add dense horizontal deck floor points at z_field = 0.55m and stadium ceiling at z = 6m
+  for (int i = 0; i < 300; ++i) {
+    scan.emplace_back(-1.5f + 0.01f * i, 0.5f, 0.55f - static_cast<float>(true_z));
+    scan.emplace_back(-1.5f + 0.01f * i, 1.0f, 5.5f);
+  }
+  const PointList src_kept = matcher.filterSourceLowBand(scan, static_cast<float>(true_z), 0.63f, 1.05f);
+  for (const auto& sp : src_kept) {
+    const float zf = sp.z() + static_cast<float>(true_z);
+    EXPECT_GE(zf, 0.63f - 1e-4f) << "Elevated deck floor point (0.55m) leaked into low-band ICP!";
+    EXPECT_LE(zf, 1.05f + 1e-4f);
+  }
+
+  Eigen::Isometry3d init = T_true;
+  init.translation().x() += 0.12;
+  init.translation().y() -= 0.10;
+  const MatchResult res = matcher.refineLocal(scan, init, -1.0, 0.63f, 1.05f);
+  EXPECT_EQ(res.confidence, MatchConfidence::GREEN);
+  EXPECT_GT(res.inlier_ratio, 0.90);
+  EXPECT_LT((res.pose_map.translation().head<2>() - Eigen::Vector2d(true_x, true_y)).norm(), 0.05);
+
+  // Verify multi-elevation PNAVTRN2 floor exclusion & elevated walls ABOVE 1.25m (e.g. deck at z=1.50m, walls 1.58..2.00m)
+  const auto tmp_bin = std::filesystem::temp_directory_path() / "pnav_test_multilevel_terrain.bin";
+  {
+    const uint32_t w = 160, h = 100;
+    const float res_m = 0.10f;
+    std::vector<uint8_t> labels(static_cast<size_t>(w) * h, 0);
+    std::vector<uint8_t> triggers(static_cast<size_t>(w) * h, 0);
+    std::vector<float> z_ground(static_cast<size_t>(w) * h, 0.45f);
+    for (uint32_t r = 0; r < h; ++r) {
+      for (uint32_t c = 0; c < w; ++c) {
+        if (c >= w / 2) z_ground[static_cast<size_t>(r) * w + c] = 1.50f;
+      }
+    }
+    std::ofstream ofs(tmp_bin, std::ios::binary);
+    ofs.write("PNAVTRN2", 8);
+    const uint32_t ver = 2;
+    ofs.write(reinterpret_cast<const char*>(&ver), 4);
+    ofs.write(reinterpret_cast<const char*>(&w), 4);
+    ofs.write(reinterpret_cast<const char*>(&h), 4);
+    ofs.write(reinterpret_cast<const char*>(&res_m), 4);
+    const float ox = 0.0f, oy = 0.0f, tm = 1.0f;
+    ofs.write(reinterpret_cast<const char*>(&ox), 4);
+    ofs.write(reinterpret_cast<const char*>(&oy), 4);
+    ofs.write(reinterpret_cast<const char*>(&tm), 4);
+    ofs.write(reinterpret_cast<const char*>(labels.data()), static_cast<std::streamsize>(labels.size()));
+    ofs.write(reinterpret_cast<const char*>(triggers.data()), static_cast<std::streamsize>(triggers.size()));
+    ofs.write(reinterpret_cast<const char*>(z_ground.data()),
+              static_cast<std::streamsize>(z_ground.size() * sizeof(float)));
+  }
+
+  TerrainElevation multi_elev;
+  std::string terr_err;
+  ASSERT_TRUE(multi_elev.loadBin(tmp_bin.string(), &terr_err)) << terr_err;
+  EXPECT_NEAR(multi_elev.minPassableZ(), 0.45, 1e-4);
+  EXPECT_NEAR(multi_elev.maxPassableZ(), 1.50, 1e-4);
+
+  PointList multi_prior;
+  // Upper deck at x in [8, 15], y in [1, 8], z_ground = 1.50m, walls z in [1.62, 1.95] (> 1.25m!)
+  for (float x = 8.5f; x <= 15.0f; x += 0.08f) {
+    for (float z = 1.62f; z <= 1.95f; z += 0.08f) {
+      multi_prior.emplace_back(x, 1.5f, z);
+      multi_prior.emplace_back(x, 7.5f, z);
+    }
+  }
+  for (float y = 1.5f; y <= 7.5f; y += 0.08f) {
+    for (float z = 1.62f; z <= 1.95f; z += 0.08f) {
+      multi_prior.emplace_back(8.5f, y, z);
+      multi_prior.emplace_back(15.0f, y, z);
+    }
+  }
+  // Inject flat floor sheets on BOTH decks (0.45m and 1.50m) into raw prior -> must be stripped!
+  for (float x = 1.0f; x <= 14.5f; x += 0.25f) {
+    for (float y = 2.0f; y <= 7.0f; y += 0.25f) {
+      multi_prior.emplace_back(x, y, (x < 8.0f) ? 0.45f : 1.50f);
+    }
+  }
+
+  LowBandMatcher multi_matcher;
+  multi_matcher.setConfig(cfg);
+  multi_matcher.setTerrainElevation(&multi_elev);
+  ASSERT_TRUE(multi_matcher.loadPriorCloud(multi_prior, 0.53f, 2.00f));
+  const auto preview = multi_matcher.priorPreview2D(10000);
+  EXPECT_GT(preview.size(), 50u);
+  for (const auto& pp : preview) {
+    EXPECT_GE(pp.x(), 8.3f) << "Lower-deck floor (0.45m) was NOT excluded from prior!";
+  }
+
+  const Eigen::Isometry3d deck2_true = [&]() {
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.linear() = Eigen::AngleAxisd(0.20, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    T.translation() = Eigen::Vector3d(11.5, 4.5, 1.55);
+    return T;
+  }();
+  PointList deck2_scan;
+  const Eigen::Isometry3d deck2_inv = deck2_true.inverse();
+  for (const auto& pw : multi_prior) {
+    if (pw.z() > 1.58f && pw.x() > 8.0f) {
+      deck2_scan.push_back((deck2_inv * pw.cast<double>()).cast<float>());
+    }
+  }
+  // Inject 1.50m deck floor points into scan -> must reject floor while retaining >1.25m walls!
+  for (int i = 0; i < 200; ++i) {
+    deck2_scan.emplace_back(-1.0f + 0.01f * i, 0.2f, 1.50f - 1.55f);
+  }
+  Eigen::Isometry3d deck2_init = deck2_true;
+  deck2_init.translation().x() -= 0.14;
+  deck2_init.translation().y() += 0.11;
+  const MatchResult mres = multi_matcher.refineLocal(deck2_scan, deck2_init, -1.0, 1.58f, 2.00f);
+  EXPECT_EQ(mres.confidence, MatchConfidence::GREEN);
+  EXPECT_GT(mres.inlier_ratio, 0.90);
+  EXPECT_LT((mres.pose_map.translation().head<2>() - deck2_true.translation().head<2>()).norm(), 0.05);
+  std::filesystem::remove(tmp_bin);
+
+  // Verify real RMUC terrain.bin elevation query if present in workspace
+  const std::string rmuc_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (std::filesystem::exists(rmuc_bin)) {
+    TerrainElevation elev;
+    std::string err;
+    ASSERT_TRUE(elev.loadBin(rmuc_bin, &err)) << err;
+    EXPECT_NEAR(elev.groundZAt(4.44, 7.37, 0.0), 0.30, 0.04);
+    EXPECT_GT(elev.maxPassableZ(), 0.50);
+  }
 }
