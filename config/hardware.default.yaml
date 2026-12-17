@@ -31,5 +31,4 @@ chassis:
   tx_rate_hz: 100.0               # 下行频率 (Hz)
   rx_timeout_s: 0.2               # 上行编码器/目标失联判定阈值 (s)
   reconnect_interval_s: 1.0       # 断线重连间隔 (s)
-  encoder_yaw_offset_rad: 0.0     # 实车标定编码器零位偏置 (rad, CCW 为正)
-  encoder_yaw_sign: 1.0           # +1.0 (CCW 为正) | -1.0
+  encoder_yaw_sign: 1.0           # 云台 yaw 编码器正方向（电控端已校准零位）：+1.0 (CCW 为正) | -1.0

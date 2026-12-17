@@ -38,7 +38,6 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
       if (transport_.empty()) transport_ = ch["transport"].as<std::string>("sim");
       if (serial_port_.empty()) serial_port_ = ch["serial_port"].as<std::string>("/dev/pnav_mcu");
       serial_baud_ = ch["serial_baud"].as<int>(921600);
-      encoder_offset_rad_ = ch["encoder_yaw_offset_rad"].as<double>(0.0);
       encoder_sign_ = ch["encoder_yaw_sign"].as<double>(1.0);
     }
   }
@@ -210,9 +209,10 @@ void ChassisCommNode::onRxTimer() {
     frames = parser_.feed(buf, static_cast<size_t>(n));
   }
   for (auto fb : frames) {
+    // MCU feeds back zero-calibrated gimbal yaw encoder; apply sign convention and normalize to [-pi, pi].
     fb.yaw_enc_rad = static_cast<float>(
-        std::atan2(std::sin(encoder_sign_ * fb.yaw_enc_rad + encoder_offset_rad_),
-                   std::cos(encoder_sign_ * fb.yaw_enc_rad + encoder_offset_rad_)));
+        std::atan2(std::sin(encoder_sign_ * fb.yaw_enc_rad),
+                   std::cos(encoder_sign_ * fb.yaw_enc_rad)));
     {
       std::lock_guard<std::mutex> lk(mtx_);
       latest_fb_ = fb;

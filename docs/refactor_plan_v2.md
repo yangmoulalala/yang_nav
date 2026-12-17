@@ -146,7 +146,7 @@
    - 物理插件改为接收 `gimbal_nav (vx, vy) + wr + yaw_mode`：当 `yaw_mode == 0` 时模拟 120 RPM 自由小陀螺并在插件内部高频投影四轮；当 `yaw_mode == 1` 或 `2` 时切换底盘按 `wr` 闭环旋转（`yaw_mode == 2` 时同步模拟压低高度变化）；持续 200Hz 回传真实 `yaw_enc`（`/chassis/big_yaw`）。
 3. **真车协议对接 TODO（写入 `docs/mcu_protocol_todo.md`）**：
    - `[TODO-MCU-1]` 与电控最终敲定 STM32H723 USB-CDC 帧头、字段字节序与 CRC 细节（仅需修改 `protocol_v2.cpp` 一处）；
-   - `[TODO-MCU-2]` 实车核对 `yaw_enc` 零位偏置与正方向（CCW），并使用 Web 通信页一键写入 `/etc/udev/rules.d/` 固定别名 `/dev/pnav_mcu` 防止与 `pvision` 串号；
+   - `[TODO-MCU-2]` 云台 yaw 编码器零位已在电控端校准（上位机无零点偏置配置）；实车核对 `yaw_enc` 正方向（CCW），并配置 `/etc/udev/rules.d/99-pnav-mcu.rules` 固定别名 `/dev/pnav_mcu` 防止与 `pvision` 串号；
    - `[TODO-MCU-3]` 实测压低变形真实耗时与下位机小陀螺切换响应，微调提前触发裕量。
 
 ---

@@ -32,7 +32,7 @@ struct DownlinkCmd {
 /// Uplink A4 (16 bytes): SOF(1) + goal_valid(1) + yaw_enc,goal_x,goal_y(12) + CRC16(2)
 struct UplinkFeedback {
   uint8_t goal_valid = 1;
-  float yaw_enc_rad = 0.0f;  // base_link +X -> gimbal_nav +X (CCW positive)
+  float yaw_enc_rad = 0.0f;  // zero-calibrated gimbal yaw encoder: base_link +X -> gimbal_nav +X (CCW positive)
   float goal_x = 0.0f;
   float goal_y = 0.0f;
 };
