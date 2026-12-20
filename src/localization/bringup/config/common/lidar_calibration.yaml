@@ -2,7 +2,7 @@
 # 真车 lidar_calibration 参数（bringup calibration.launch.py platform:=real 使用）。算法取值同仿真。
 # 全部参数必填；键集合须与模块 config/example.yaml 完全一致（tools/check_bringup_params.py 检查）。
 # output_file、use_sim_time 与话题由 launch 给出，不写在这里。
-# 需先启动驱动、URDF TF 与前端（如 real.launch.py lidar:=dual），否则没有 TF 与 /odometry。
+# 需先启动驱动、URDF TF 与前端（如 nav_bringup navigation.launch.py mode:=real lidar:=dual），否则没有 TF 与 /odometry。
 
 calibrate:
   ros__parameters:

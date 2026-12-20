@@ -1,5 +1,5 @@
 # 真车和仿真共用的完整参数；平台差异见 ../sim/overrides.yaml，单雷达差异见 ../single_lidar.yaml。
-# 真车 ZLIO 前端参数（bringup real/sim.launch.py 共用）。
+# 真车 ZLIO 前端参数（nav_bringup navigation.launch.py 共用）。
 # 输入为 lidar_fusion 合并点云（mid360_link 系）；IMU 为 MID-360 内置 IMU，外参来自 URDF 的 mid360_imu_link。
 # 全部参数必填；键集合须与模块 config/example.yaml 完全一致（tools/check_bringup_params.py 检查）。
 

@@ -37,7 +37,7 @@ base_link
 
 ## 真车用法
 
-`bringup/launch/real.launch.py` 调用 `gimbal_description.py` 从上述同一份 URDF 提取刚性云台子树：
+`nav_bringup/launch/navigation.launch.py`（`mode:=real`）调用 `gimbal_description.py` 从上述同一份 URDF 提取刚性云台子树：
 
 ```
 gimbal_nav -> yaw_link -> mid360_link -> mid360_imu_link

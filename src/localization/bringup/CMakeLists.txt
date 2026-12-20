@@ -1,4 +1,4 @@
-# 安装前后端统一启动入口。
+# 安装传感器/前端公共配置及双雷达标定入口（统一导航启动见 nav_bringup）。
 cmake_minimum_required(VERSION 3.16)
 project(bringup)
 

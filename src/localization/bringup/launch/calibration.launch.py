@@ -1,7 +1,7 @@
 """双雷达外参标定入口：按平台选择参数文件与话题，include lidar_calibration/calibrate.launch.py。
 
-    ros2 launch bringup calibration.launch.py platform:=sim     # 仿真（需已运行 sentry_gazebo 与 bringup sim.launch.py lidar:=dual）
-    ros2 launch bringup calibration.launch.py platform:=real    # 真车（需已运行 real.launch.py lidar:=dual）
+    ros2 launch bringup calibration.launch.py platform:=sim     # 仿真（需已运行 nav_bringup navigation.launch.py mode:=gazebo lidar:=dual）
+    ros2 launch bringup calibration.launch.py platform:=real    # 真车（需已运行 nav_bringup navigation.launch.py mode:=real lidar:=dual 及雷达驱动）
     ros2 launch bringup calibration.launch.py platform:=real primary_topic:=/livox/lidar output_file:=/abs/out.yaml
 
 节点参数来自 config/common/lidar_calibration.yaml 与平台差异。

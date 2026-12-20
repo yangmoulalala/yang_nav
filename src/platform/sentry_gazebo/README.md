@@ -5,14 +5,17 @@ Gazebo Harmonic 的 RMUL / RMUC 场地与车辆数据源。真车和仿真共用
 ## 启动
 
 ```bash
+# 一键启动 Gazebo + 统一单进程导航栈（推荐）：
+bash cli.sh run-gazebo arena:=rmuc
+
+# 或仅单独启动 Gazebo 物理仿真与键盘遥控：
 source /opt/ros/jazzy/setup.bash
 source install/setup.bash
 ros2 launch sentry_gazebo sim.launch.py arena:=rmuc   # 终端 1；gui:=true 打开 GUI
-ros2 launch bringup sim.launch.py lidar:=single      # 终端 2，建图
-ros2 run sentry_gazebo teleop                        # 终端 3
+ros2 run sentry_gazebo teleop                        # 终端 2
 ```
 
-已有与当前安装外参匹配的先验地图时，定位使用 `mode:=localization prior_map:=/abs/map`，导航使用 `bash tools/start_navigation.sh profile:=sim terrain_dir:=maps/sim/terrain`。外参改变后需重新生成仿真地图；旧地图和录包不会被自动覆盖。
+导航与先验定位参数统一在 `config/navigation.yaml` 中配置；外参改变后需重新生成仿真地图，旧地图和录包不会被自动覆盖。
 
 | 参数 | 默认 | 用途 |
 | --- | --- | --- |

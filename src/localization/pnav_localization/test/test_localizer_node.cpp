@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <localization_interfaces/msg/frontend_frame.hpp>
@@ -8,7 +9,9 @@
 #include <localization_interfaces/msg/frontend_session.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
+#include <thread>
 #include <vector>
 
 #include "pnav_localization/localizer_node.hpp"
@@ -287,6 +290,88 @@ TEST(LocalizerNodeTest, RmucSpawnInitializesMapZFromTerrainGroundPlusGimbalHeigh
   // RMUC spawn ground z (~0.30m) + gimbal_height_m (0.05m) => ~0.35m (must NOT be 0.05m!)
   EXPECT_NEAR(last_odom.pose.pose.position.z, 0.35, 0.04);
 
+  std::filesystem::remove(cfg_path);
+  std::filesystem::remove_all(session_dir);
+}
+
+TEST(LocalizerNodeTest, AutoMapSavePeriodIsLoadedFromYamlAndFlushesPeriodically) {
+  RclcppGuard guard;
+  const auto session_dir = std::filesystem::temp_directory_path() / "pnav_test_loc_automap_period";
+  std::filesystem::remove_all(session_dir);
+  const std::string cfg_path = writeTempNavConfig(
+      "pnav_test_loc_automap_period.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: false\n"
+      "  match_on_startup: false\n"
+      "  continuous_match_correction: false\n"
+      "arena:\n"
+      "  spawn_pose_self: [1.0, 2.0, 0.0]\n"
+      "  gimbal_height_m: 0.05\n"
+      "matcher:\n"
+      "  match_z_min_m: 0.08\n"
+      "  match_z_max_m: 1.00\n"
+      "  auto_map_save_period_s: 1.0\n");
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto loc_node = std::make_shared<pnav_localization::LocalizerNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("localizer_automap_period_tester");
+
+  std::string last_status;
+  auto status_sub = tester->create_subscription<std_msgs::msg::String>(
+      "/localization/status_json", 10, [&](const std_msgs::msg::String::SharedPtr m) { last_status = m->data; });
+  auto frame_pub = tester->create_publisher<localization_interfaces::msg::FrontendFrame>("/frontend/frame", 10);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(loc_node);
+  exec.add_node(tester);
+
+  // Build a minimal PointCloud2 with two points inside [0.08, 1.00]m z-band.
+  localization_interfaces::msg::FrontendFrame frame_msg;
+  frame_msg.epoch = 1;
+  frame_msg.odometry.header.stamp = makeStamp(1, 0);
+  frame_msg.odometry.pose.pose.orientation.w = 1.0;
+  frame_msg.cloud.height = 1;
+  frame_msg.cloud.width = 2;
+  frame_msg.cloud.point_step = 12;
+  frame_msg.cloud.row_step = 24;
+  frame_msg.cloud.is_dense = true;
+  const char* names[3] = {"x", "y", "z"};
+  for (int i = 0; i < 3; ++i) {
+    sensor_msgs::msg::PointField f;
+    f.name = names[i];
+    f.offset = static_cast<uint32_t>(i * 4);
+    f.datatype = sensor_msgs::msg::PointField::FLOAT32;
+    f.count = 1;
+    frame_msg.cloud.fields.push_back(f);
+  }
+  const float pts[6] = {1.0f, 0.0f, 0.30f, 1.0f, 0.0f, 0.30f};
+  frame_msg.cloud.data.resize(sizeof(pts));
+  std::memcpy(frame_msg.cloud.data.data(), pts, sizeof(pts));
+
+  frame_pub->publish(frame_msg);
+
+  const auto expected_pcd = session_dir / "auto_map" / "prior_low.pcd";
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2200);
+  while (std::chrono::steady_clock::now() < deadline) {
+    exec.spin_some();
+    if (std::filesystem::exists(expected_pcd) &&
+        last_status.find("\"auto_map_save_period_s\":1.000") != std::string::npos &&
+        last_status.find("\"auto_map_flushes\":1") != std::string::npos) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+
+  EXPECT_NE(last_status.find("\"auto_map_save_period_s\":1.000"), std::string::npos) << last_status;
+  EXPECT_TRUE(std::filesystem::exists(expected_pcd))
+      << "AutoMapper did not flush within configured 1.0s period; status=" << last_status;
+
+  exec.remove_node(loc_node);
+  exec.remove_node(tester);
+  loc_node.reset();
+  tester.reset();
   std::filesystem::remove(cfg_path);
   std::filesystem::remove_all(session_dir);
 }

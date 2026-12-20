@@ -84,6 +84,7 @@ private:
   double continuous_period_s_ = 0.5;
   double soft_max_trans_step_m_ = 0.03;
   double soft_max_rot_step_rad_ = 1.5 * M_PI / 180.0;
+  double auto_map_save_period_s_ = 10.0;
 
   // Extrinsic sensor <- body (guarded by state_mtx_)
   Eigen::Isometry3d T_sensor_body_ = Eigen::Isometry3d::Identity();

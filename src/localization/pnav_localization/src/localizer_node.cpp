@@ -159,7 +159,7 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& options)
   am_cfg.arena_width_m = matcher_.config().arena_width_m;
   am_cfg.use_explicit_roi = matcher_.priorBoundsXY(
       am_cfg.roi_xmin_m, am_cfg.roi_xmax_m, am_cfg.roi_ymin_m, am_cfg.roi_ymax_m);
-  am_cfg.save_period_s = 10.0;
+  am_cfg.save_period_s = auto_map_save_period_s_;
   am_cfg.output_pcd_path = (std::filesystem::path(session_dir) / "auto_map" / "prior_low.pcd").string();
   auto_mapper_.configure(am_cfg);
   auto_mapper_.start();
@@ -286,6 +286,16 @@ void LocalizerNode::loadNavigationConfig(const std::string& path) {
     soft_max_trans_step_m_ = mt["soft_max_trans_step_m"].as<double>(0.03);
     soft_max_rot_step_rad_ = mt["soft_max_rot_step_deg"].as<double>(1.5) * M_PI / 180.0;
     mc.degeneracy_eigen_ratio = mt["degeneracy_eigen_ratio"].as<float>(0.05f);
+    if (mt["auto_map_save_period_s"]) {
+      const double save_period = mt["auto_map_save_period_s"].as<double>(auto_map_save_period_s_);
+      if (std::isfinite(save_period) && save_period > 0.0) {
+        auto_map_save_period_s_ = std::max(1.0, save_period);
+      } else {
+        RCLCPP_WARN(get_logger(),
+                    "Ignoring invalid matcher.auto_map_save_period_s=%.3f; keeping %.1fs",
+                    save_period, auto_map_save_period_s_);
+      }
+    }
   }
   matcher_.setConfig(mc);
   matcher_.setTerrainElevation(terrain_elev_.valid() ? &terrain_elev_ : nullptr);
@@ -873,6 +883,7 @@ void LocalizerNode::publishStatusJson() {
      << "\"match_z_max_m\":" << match_z_max_m << ","
      << "\"auto_map_voxels\":" << auto_mapper_.voxelCount() << ","
      << "\"auto_map_flushes\":" << auto_mapper_.flushCount() << ","
+     << "\"auto_map_save_period_s\":" << auto_map_save_period_s_ << ","
      << "\"auto_map_path\":\"" << jsonEscape(auto_mapper_.outputPath()) << "\","
      << "\"match\":{"
      << "\"confidence\":\"" << confidenceName(last_match_.confidence) << "\","

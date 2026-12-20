@@ -1,9 +1,9 @@
 <?xml version="1.0"?>
-<!-- 定位启动入口：sim.launch.py（Gazebo）与 real.launch.py（真车）。 -->
+<!-- 定位与传感器公共配置解析包，以及双雷达标定入口 calibration.launch.py。 -->
 <package format="3">
   <name>bringup</name>
   <version>0.1.0</version>
-  <description>Z-Localization 仿真与真车启动入口（单/双雷达）。</description>
+  <description>定位与雷达融合共用参数配置包及双雷达外参标定入口（统一导航启动入口见 nav_bringup/launch/navigation.launch.py）。</description>
   <maintainer email="zhujunheng2005@gmail.com">mozihe</maintainer>
   <author email="zhujunheng2005@gmail.com">mozihe</author>
   <license>GPL-2.0-only</license>

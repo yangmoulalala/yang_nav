@@ -23,7 +23,8 @@ MID-360 内置 IMU ────────────────────�
 | `livox_ros_driver2` | 上游 | 真车 MID-360 驱动 |
 | `lidar_fusion` | 新增 | 单/双雷达合并为一路带 `offset_time` 的 PointCloud2 |
 | `lidar_calibration` | 新增，核心移植自 navi_minco_bit | L2 → MID-360 外参标定（PCL GICP） |
-| `bringup` | 重写 | `localization.launch.py`（共用管线：融合 + 前端 + 后端）、`sim.launch.py` / `real.launch.py`（数据源、真车底盘通信）与 `config/{sim,real}/` |
+| `pnav_localization` | 自研 v2 | 场内低空对称先验匹配（`pnav_localizer`）与后台断电安全自动建图（`AutoMapper`，周期由 `config/navigation.yaml` 的 `matcher.auto_map_save_period_s` 控制） |
+| `bringup` | 配置与标定 | `bringup.configuration` 参数合并工具、`config/{common,sim,real}/` 公共参数与双雷达标定入口 `calibration.launch.py`（旧版独立 `localization/sim/real.launch.py` 已移除，统一由 `nav_bringup/launch/navigation.launch.py` 启动） |
 
 ## 依赖与编译（Ubuntu 24.04 / ROS 2 Jazzy）
 
@@ -43,23 +44,22 @@ export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA       # 让 gpu_lidar 用独显，
 # /etc/sysctl.d/60-ros2-dds.conf：net.core.rmem_max/wmem_max=67108864，rmem/wmem_default=8388608
 ```
 
-## 仿真
+## 统一启动入口（v2）
+
+旧版独立定位入口 `bringup` 下的 `localization.launch.py` / `sim.launch.py` / `real.launch.py` 已清理，仿真与真车统一使用 `nav_bringup/launch/navigation.launch.py`（或 `cli.sh`）：
 
 ```bash
-ros2 launch sentry_gazebo sim.launch.py              # 终端 1（gui:=true 可看画面）
-ros2 launch bringup sim.launch.py lidar:=dual        # 终端 2；lidar:=single 只用 MID-360
-ros2 run sentry_gazebo teleop                        # 终端 3，键盘开车
+# 仿真（自动拉起 Gazebo 3D 物理世界 + lidar_fusion + zlio + pnav_localizer + sentry_nav_core）
+bash cli.sh run-gazebo
+# 或显式指定单/双雷达与场地：
+ros2 launch nav_bringup navigation.launch.py mode:=gazebo launch_gazebo:=true gui:=true lidar:=single arena:=rmul
+
+# 真车（robot_state_publisher + lidar_fusion + zlio + pnav_localizer + sentry_nav_core + chassis_comm）
+bash cli.sh run-nav mode:=real
 ```
 
-| 参数 | 默认 | 说明 |
-| --- | --- | --- |
-| `lidar` | `single` | `single` / `dual` |
-| `mode` | `mapping` | `mapping` / `localization` |
-| `prior_map` | 空 | 先验地图目录；`localization` 时留空则用 `map_dir` |
-| `map_dir` | `<工作空间>/maps/sim`（真车 `maps/real`） | `~/save_map` 的保存目录，已加入 `.gitignore` |
-| `rviz` | `false` | 后端 RViz |
-
-配置在 `bringup/config/common/` 共用；`config/sim/overrides.yaml` 仅保存 Gazebo 差异，`config/single_lidar.yaml` 保存单雷达差异。启动时合成为完整参数，详见[参数规则](#参数规则)。
+- 后台低空自动建图 `AutoMapper` 在运行期持续增量构建静态墙体点云，并按 `config/navigation.yaml` 的 `matcher.auto_map_save_period_s` 周期原子落盘至 `logs/<session>/auto_map/prior_low.pcd`。
+- 前端与融合公共参数仍在 `bringup/config/common/` 维护；`config/sim/overrides.yaml` 仅保存 Gazebo 差异，详见[参数规则](#参数规则)。
 
 ### 单雷达操作
 
@@ -100,16 +100,9 @@ LIO 里程计系为 `lio_odom`。真车与仿真统一使用 `map → lio_odom �
 零偏角时，新外参与旧 yaw_joint=0 的外参完全相同，因此此修复不会凭空消除原先速度方向残差。
 UWB 天线固定于底盘时，缺少关节反馈也无法用固定云台杆臂推算天线位置；当前真车 UWB 保持关闭。
 
-## 真车
+## 真车配置核对
 
-```bash
-ros2 launch bringup real.launch.py lidar:=single
-ros2 launch bringup real.launch.py lidar:=dual driver_l2:=true l2_launch:=/abs/path/to/unilidar_sdk2/launch/xxx.launch.py
-ros2 launch bringup real.launch.py mode:=localization                 # 加载 ~/yang_nav/maps/real
-ros2 launch bringup real.launch.py mode:=localization prior_map:=/abs/map
-```
-
-真车入口默认启动 `chassis_comm`。默认使用固定串口 `/dev/nav`、波特率 `115200`，启动命令无需传入串口参数；需要临时调整时可用 `chassis_port`、`chassis_baud_rate` 覆盖。底盘默认 100 Hz、`yaw_mode=action_angle`：普通导航使用云台方向参考的 X/Y 速度，动作上升沿使用显式底盘机体系相对 yaw 角度，参数详见[底盘接口](../platform/chassis_comm/README.md)。
+真车通过 `bash cli.sh run-nav mode:=real`（即 `nav_bringup/launch/navigation.launch.py mode:=real`）启动 `robot_state_publisher`、`lidar_fusion`、`zlio`、`pnav_localizer`、`sentry_nav_core` 与 `chassis_comm`（参数见 `config/hardware.yaml` 与 `config/navigation.yaml`）。
 
 - MID-360：`livox_ros_driver2`，参数在 `bringup/config/real/livox_driver.yaml`（`xfer_format=0` PointCloud2，`frame_id: mid360_link`，无需别名 TF）。
   **雷达与主机 IP 改 `bringup/config/real/MID360_config.json`**，不要改驱动包里的那份。
@@ -146,9 +139,9 @@ ros2 launch bringup real.launch.py mode:=localization prior_map:=/abs/map
 ## 双雷达外参标定
 
 ```bash
-# 仿真：先启动 sentry_gazebo sim.launch.py 与 bringup sim.launch.py lidar:=dual（提供 TF 与 /odometry）
+# 仿真：先启动 nav_bringup navigation.launch.py mode:=gazebo lidar:=dual（提供 TF 与 /odometry）
 ros2 launch bringup calibration.launch.py platform:=sim
-# 真车：驱动、URDF TF 与前端须已在运行（如 real.launch.py lidar:=dual driver_l2:=true ...）
+# 真车：驱动、URDF TF 与前端须已在运行（如 nav_bringup navigation.launch.py mode:=real lidar:=dual）
 ros2 launch bringup calibration.launch.py platform:=real output_file:=/abs/lidar_extrinsic.yaml
 ```
 

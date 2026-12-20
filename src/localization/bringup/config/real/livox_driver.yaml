@@ -1,4 +1,4 @@
-# 真车 MID-360 驱动参数（livox_ros_driver2，bringup real.launch.py 使用）。
+# 真车 MID-360 驱动参数（livox_ros_driver2 使用）。
 # 这是驱动节点参数的唯一来源；user_config_path 依赖安装路径，由 launch 指向
 # bringup/config/real/MID360_config.json（车上雷达与主机 IP 在那份 json 里改）。
 
