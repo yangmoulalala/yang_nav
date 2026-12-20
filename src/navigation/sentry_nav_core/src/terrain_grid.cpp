@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <queue>
 
 namespace sentry_nav_core {
 
@@ -226,6 +227,171 @@ bool TerrainGrid::bodyCompletelyOutsideTunnel(float x, float y, float extra_marg
     }
   }
   return true;
+}
+
+bool TerrainGrid::collectTunnelComponentPoints(float seed_x, float seed_y,
+                                               float search_radius_m,
+                                               float dilate_margin_m,
+                                               std::vector<Eigen::Vector2f>& out_points) const {
+  out_points.clear();
+  if (empty() || !std::isfinite(seed_x) || !std::isfinite(seed_y)) return false;
+
+  int c0 = 0, r0 = 0;
+  worldToCell(seed_x, seed_y, c0, r0);
+  c0 = std::clamp(c0, 0, width_ - 1);
+  r0 = std::clamp(r0, 0, height_ - 1);
+
+  // 1. Find nearest TERRAIN_TUNNEL cell within search_radius_m
+  const float r_search = std::max(0.0f, search_radius_m);
+  const int rad = std::max(0, static_cast<int>(std::ceil(r_search / resolution_)));
+  const float r2_max = r_search * r_search;
+  int seed_c = -1, seed_r = -1;
+  float best_d2 = std::numeric_limits<float>::infinity();
+  for (int dr = -rad; dr <= rad; ++dr) {
+    const int nr = r0 + dr;
+    if (nr < 0 || nr >= height_) continue;
+    const float wy = origin_y_ + (static_cast<float>(nr) + 0.5f) * resolution_;
+    const float dy = wy - seed_y;
+    for (int dc = -rad; dc <= rad; ++dc) {
+      const int nc = c0 + dc;
+      if (nc < 0 || nc >= width_) continue;
+      if (label_[static_cast<size_t>(nr) * width_ + nc] != TERRAIN_TUNNEL) continue;
+      const float wx = origin_x_ + (static_cast<float>(nc) + 0.5f) * resolution_;
+      const float dx = wx - seed_x;
+      const float d2 = dx * dx + dy * dy;
+      if (d2 <= r2_max + 1e-6f && d2 < best_d2) {
+        best_d2 = d2;
+        seed_c = nc;
+        seed_r = nr;
+      }
+    }
+  }
+  if (seed_c < 0) return false;
+
+  // 2. 8-connected BFS to extract ONLY this single tunnel's TERRAIN_TUNNEL connected component
+  const size_t n = static_cast<size_t>(width_) * height_;
+  std::vector<uint8_t> comp_vis(n, 0);
+  std::vector<std::pair<int, int>> comp_cells;
+  std::queue<std::pair<int, int>> q;
+  q.emplace(seed_c, seed_r);
+  comp_vis[static_cast<size_t>(seed_r) * width_ + seed_c] = 1;
+
+  while (!q.empty()) {
+    const auto [cc, cr] = q.front();
+    q.pop();
+    comp_cells.emplace_back(cc, cr);
+    for (int dr = -1; dr <= 1; ++dr) {
+      const int nr = cr + dr;
+      if (nr < 0 || nr >= height_) continue;
+      for (int dc = -1; dc <= 1; ++dc) {
+        if (dr == 0 && dc == 0) continue;
+        const int nc = cc + dc;
+        if (nc < 0 || nc >= width_) continue;
+        const size_t nidx = static_cast<size_t>(nr) * width_ + nc;
+        if (comp_vis[nidx] || label_[nidx] != TERRAIN_TUNNEL) continue;
+        comp_vis[nidx] = 1;
+        q.emplace(nc, nr);
+      }
+    }
+  }
+
+  // 3. Dilate this single component by dilate_margin_m and deduplicate world cell centers
+  const float eff_dilate = std::max(0.0f, dilate_margin_m);
+  const int d_rad = std::max(0, static_cast<int>(std::ceil(eff_dilate / resolution_)));
+  const float d_r2_max = eff_dilate * eff_dilate;
+  std::vector<uint8_t> dilated(n, 0);
+  out_points.reserve(comp_cells.size() * 4);
+  for (const auto& [cc, cr] : comp_cells) {
+    for (int dr = -d_rad; dr <= d_rad; ++dr) {
+      const int nr = cr + dr;
+      if (nr < 0 || nr >= height_) continue;
+      for (int dc = -d_rad; dc <= d_rad; ++dc) {
+        const int nc = cc + dc;
+        if (nc < 0 || nc >= width_) continue;
+        const float d2 = static_cast<float>(dr * dr + dc * dc) * resolution_ * resolution_;
+        if (d2 > d_r2_max + 1e-6f) continue;
+        const size_t idx = static_cast<size_t>(nr) * width_ + nc;
+        if (!dilated[idx]) {
+          dilated[idx] = 1;
+          out_points.emplace_back(origin_x_ + (static_cast<float>(nc) + 0.5f) * resolution_,
+                                  origin_y_ + (static_cast<float>(nr) + 0.5f) * resolution_);
+        }
+      }
+    }
+  }
+  return !out_points.empty();
+}
+
+bool TerrainGrid::findNearestSafeOutsideTunnel(float from_x, float from_y,
+                                               float extra_margin_m,
+                                               float max_search_radius_m,
+                                               Eigen::Vector2f& out_xy,
+                                               const Eigen::Vector2f* avoid_xy,
+                                               float avoid_radius_m) const {
+  if (empty() || !std::isfinite(from_x) || !std::isfinite(from_y)) return false;
+
+  int sc = 0, sr = 0;
+  worldToCell(from_x, from_y, sc, sr);
+  sc = std::clamp(sc, 0, width_ - 1);
+  sr = std::clamp(sr, 0, height_ - 1);
+
+  const float max_r = std::max(0.5f, max_search_radius_m);
+  const float max_r2 = max_r * max_r;
+  const float avoid_r2 = (avoid_xy && avoid_radius_m > 0.0f) ? (avoid_radius_m * avoid_radius_m) : 0.0f;
+
+  auto isTraversable = [this](int c, int r) -> bool {
+    const uint8_t lab = label_[static_cast<size_t>(r) * width_ + c];
+    return lab != TERRAIN_OBSTACLE && lab != TERRAIN_UNKNOWN;
+  };
+  auto isSafeOutside = [&](int c, int r, float wx, float wy) -> bool {
+    if (!isTraversable(c, r)) return false;
+    if (!bodyCompletelyOutsideTunnel(wx, wy, extra_margin_m)) return false;
+    if (avoid_xy && avoid_r2 > 0.0f) {
+      const float adx = wx - avoid_xy->x();
+      const float ady = wy - avoid_xy->y();
+      if (adx * adx + ady * ady < avoid_r2) return false;
+    }
+    return true;
+  };
+
+  const size_t n = static_cast<size_t>(width_) * height_;
+  std::vector<uint8_t> vis(n, 0);
+  std::queue<std::pair<int, int>> q;
+  q.emplace(sc, sr);
+  vis[static_cast<size_t>(sr) * width_ + sc] = 1;
+
+  static constexpr int kDc[4] = {1, -1, 0, 0};
+  static constexpr int kDr[4] = {0, 0, 1, -1};
+
+  while (!q.empty()) {
+    const auto [cc, cr] = q.front();
+    q.pop();
+    const float wx = origin_x_ + (static_cast<float>(cc) + 0.5f) * resolution_;
+    const float wy = origin_y_ + (static_cast<float>(cr) + 0.5f) * resolution_;
+    if (isSafeOutside(cc, cr, wx, wy)) {
+      out_xy = Eigen::Vector2f(wx, wy);
+      return true;
+    }
+    const bool start_cell = (cc == sc && cr == sr);
+    for (int k = 0; k < 4; ++k) {
+      const int nc = cc + kDc[k];
+      const int nr = cr + kDr[k];
+      if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) continue;
+      const size_t nidx = static_cast<size_t>(nr) * width_ + nc;
+      if (vis[nidx]) continue;
+      const float nwx = origin_x_ + (static_cast<float>(nc) + 0.5f) * resolution_;
+      const float nwy = origin_y_ + (static_cast<float>(nr) + 0.5f) * resolution_;
+      const float dx = nwx - from_x;
+      const float dy = nwy - from_y;
+      if (dx * dx + dy * dy > max_r2) continue;
+      // Allow stepping out from start cell even if robot pose drifted onto a wall edge,
+      // otherwise strictly follow passable terrain so we never pick a point behind a wall!
+      if (!isTraversable(nc, nr) && !(start_cell && (dx * dx + dy * dy) <= 0.25f * 0.25f)) continue;
+      vis[nidx] = 1;
+      q.emplace(nc, nr);
+    }
+  }
+  return false;
 }
 
 bool TerrainGrid::inSlopeRegion(float x, float y, float margin_m) const {

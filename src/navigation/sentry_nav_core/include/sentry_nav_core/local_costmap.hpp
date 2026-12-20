@@ -117,6 +117,8 @@ public:
                          float radius_m, double now_s, double ttl_s = 3.0, float soft_cost = 40.0f);
   bool setTacticalPolygon(const std::string& name, const std::vector<Eigen::Vector2f>& poly_world,
                           double now_s, double ttl_s = 0.0, float soft_cost = 40.0f);
+  bool setTacticalPoints(const std::string& name, const std::vector<Eigen::Vector2f>& points_world,
+                         float point_radius_m, double now_s, double ttl_s = 30.0, float soft_cost = 60.0f);
   bool clearTacticalZone(const std::string& name);
   void clearAllTacticalZones();
   const TacticalBitMask& tacticalMask() const { return tactical_mask_; }

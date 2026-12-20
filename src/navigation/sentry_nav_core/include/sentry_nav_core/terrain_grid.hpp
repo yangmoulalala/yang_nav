@@ -55,6 +55,20 @@ public:
   bool inTunnelDuck(float x, float y) const;
   /// Check if full chassis footprint envelope (half_extent) is completely outside tunnel duck zone + extra hysteresis.
   bool bodyCompletelyOutsideTunnel(float x, float y, float extra_margin_m) const;
+  /// Collect world-space cell centers of the single TERRAIN_TUNNEL connected component nearest to (seed_x, seed_y)
+  /// within search_radius_m, dilated by dilate_margin_m (never touches other distinct tunnels).
+  bool collectTunnelComponentPoints(float seed_x, float seed_y,
+                                    float search_radius_m,
+                                    float dilate_margin_m,
+                                    std::vector<Eigen::Vector2f>& out_points) const;
+  /// BFS over passable terrain cells from (from_x, from_y) to find the nearest connected world point
+  /// satisfying bodyCompletelyOutsideTunnel(..., extra_margin_m). Optionally avoids a blocked exit point.
+  bool findNearestSafeOutsideTunnel(float from_x, float from_y,
+                                    float extra_margin_m,
+                                    float max_search_radius_m,
+                                    Eigen::Vector2f& out_xy,
+                                    const Eigen::Vector2f* avoid_xy = nullptr,
+                                    float avoid_radius_m = 0.0f) const;
   /// Strictly TERRAIN_SLOPE only (steps/fly_slope/undulation do not require chassis yaw alignment).
   bool inSlopeRegion(float x, float y, float margin_m = 0.0f) const;
   /// Fetch dir_rad of the nearest TERRAIN_SLOPE cell within margin_m (returns false if none found).

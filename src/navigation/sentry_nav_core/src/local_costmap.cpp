@@ -1202,6 +1202,11 @@ bool LocalCostmap::setTacticalPolygon(const std::string& name, const std::vector
   return tactical_mask_.setPolygonLayer(name, poly_world, now_s, ttl_s, soft_cost);
 }
 
+bool LocalCostmap::setTacticalPoints(const std::string& name, const std::vector<Eigen::Vector2f>& points_world,
+                                     float point_radius_m, double now_s, double ttl_s, float soft_cost) {
+  return tactical_mask_.setWorldPointsLayer(name, points_world, point_radius_m, now_s, ttl_s, soft_cost);
+}
+
 bool LocalCostmap::clearTacticalZone(const std::string& name) {
   return tactical_mask_.clearLayer(name);
 }

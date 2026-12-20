@@ -60,6 +60,7 @@ const NAV_STATE_ZH = {
   NAVIGATING: '导航行驶中',
   HOLDING_GOAL: '已到达（原位保持）',
   AT_GOAL: '已到达目标点',
+  TUNNEL_RETREAT: '过洞超时·回退换路',
   ESCAPE_STUCK: '脱困激励中',
   EMERGENCY_LOCKED: '操控已锁定',
 };

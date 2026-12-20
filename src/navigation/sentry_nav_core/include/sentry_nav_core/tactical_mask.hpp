@@ -150,6 +150,59 @@ class TacticalBitMask {
     return true;
   }
 
+  /// Add or update a soft tactical zone from an arbitrary set of world-space points (e.g. a single failed tunnel
+  /// connected component). Each point stamps cells within point_radius_m (or its single cell when radius <= 0).
+  bool setWorldPointsLayer(const std::string& name,
+                           const std::vector<Eigen::Vector2f>& points_world,
+                           float point_radius_m,
+                           double now_s,
+                           double ttl_s = 30.0,
+                           float soft_cost = 60.0f) {
+    if (width_ <= 0 || height_ <= 0 || points_world.empty()) return false;
+    const int layer_idx = acquireLayer(name, now_s, ttl_s, soft_cost);
+    const size_t word_idx = static_cast<size_t>(layer_idx / 64);
+    const uint64_t bit = 1ULL << (layer_idx % 64);
+    clearLayerBits(layer_idx);
+
+    const float r_eff = std::max(0.0f, point_radius_m);
+    const float r2 = r_eff * r_eff;
+    bool stamped_any = false;
+    for (const auto& p : points_world) {
+      if (!p.allFinite()) continue;
+      if (r_eff <= 1e-4f) {
+        const int c = static_cast<int>(std::floor((p.x() - origin_x_) / res_));
+        const int r = static_cast<int>(std::floor((p.y() - origin_y_) / res_));
+        if (c >= 0 && c < width_ && r >= 0 && r < height_) {
+          data_[(static_cast<size_t>(r) * width_ + static_cast<size_t>(c)) * num_words_ + word_idx] |= bit;
+          stamped_any = true;
+        }
+        continue;
+      }
+      const int c0 = std::clamp(static_cast<int>(std::floor((p.x() - r_eff - origin_x_) / res_)), 0, width_ - 1);
+      const int c1 = std::clamp(static_cast<int>(std::ceil((p.x() + r_eff - origin_x_) / res_)), 0, width_ - 1);
+      const int r0 = std::clamp(static_cast<int>(std::floor((p.y() - r_eff - origin_y_) / res_)), 0, height_ - 1);
+      const int r1 = std::clamp(static_cast<int>(std::ceil((p.y() + r_eff - origin_y_) / res_)), 0, height_ - 1);
+      for (int r = r0; r <= r1; ++r) {
+        const float wy = origin_y_ + (static_cast<float>(r) + 0.5f) * res_;
+        const float dy = wy - p.y();
+        const size_t row_off = static_cast<size_t>(r) * width_;
+        for (int c = c0; c <= c1; ++c) {
+          const float wx = origin_x_ + (static_cast<float>(c) + 0.5f) * res_;
+          const float dx = wx - p.x();
+          if (dx * dx + dy * dy <= r2 + 1e-6f) {
+            data_[(row_off + static_cast<size_t>(c)) * num_words_ + word_idx] |= bit;
+            stamped_any = true;
+          }
+        }
+      }
+    }
+    if (!stamped_any) {
+      clearLayerByIndex(layer_idx);
+      return false;
+    }
+    return true;
+  }
+
   /// Fast-path O(1) query: returns 0.0 immediately when no tactical layers are active or no bit is set.
   inline float cellSoftCost(int col, int row) const {
     if (active_count_ == 0 || col < 0 || col >= width_ || row < 0 || row >= height_) return 0.0f;

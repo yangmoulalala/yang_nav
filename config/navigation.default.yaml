@@ -72,6 +72,10 @@ passage:
   tunnel_trigger_margin_m: 1.0    # 隧道走廊局部代价/漂移擦除框外扩距离 (m)
   tunnel_duck_margin_m: 0.45      # 隧道缩头判定区域外扩距离 (m)（缩小缩头判定范围，避免路过隧道旁误缩头）
   tunnel_exit_hysteresis_m: 0.25  # 离开隧道缩头框后的额外空间迟滞 (m)
+  tunnel_timeout_s: 15.0          # 单次连续折叠过洞最大允许时长 (s)；超时即判定失败，先回退再封禁该隧道并重规划另一条路径
+  tunnel_ban_duration_s: 30.0     # 失败隧道临时封禁时长 (s)，防止立刻折返再次钻入同一失败隧道
+  tunnel_ban_cost: 60.0           # 失败隧道逐格软代价（确保有替代路时优先绕行，同时远低于静态实墙 5000）
+  tunnel_retreat_timeout_s: 8.0   # 过洞超时回退原入口的等待上限 (s)；若入口亦被堵死则自动切换搜索其他洞外安全出口
   slope_exit_hysteresis_m: 0.30   # 离开斜坡区域后的额外空间迟滞 (m)
 
 # ---- 全局 Always-Plan A* ----

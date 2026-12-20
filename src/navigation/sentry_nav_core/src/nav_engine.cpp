@@ -53,6 +53,22 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
     c.tunnel_duck_margin_m = ps["tunnel_duck_margin_m"].as<float>(0.45f);
     c.tunnel_exit_hysteresis_m = ps["tunnel_exit_hysteresis_m"].as<float>(0.25f);
     c.slope_exit_hysteresis_m = ps["slope_exit_hysteresis_m"].as<float>(0.30f);
+    if (ps["tunnel_timeout_s"]) {
+      const float v = ps["tunnel_timeout_s"].as<float>(c.tunnel_timeout_s);
+      if (std::isfinite(v) && v > 0.0f) c.tunnel_timeout_s = v;
+    }
+    if (ps["tunnel_ban_duration_s"]) {
+      const float v = ps["tunnel_ban_duration_s"].as<float>(c.tunnel_ban_duration_s);
+      if (std::isfinite(v) && v > 0.0f) c.tunnel_ban_duration_s = v;
+    }
+    if (ps["tunnel_ban_cost"]) {
+      const float v = ps["tunnel_ban_cost"].as<float>(c.tunnel_ban_cost);
+      if (std::isfinite(v) && v > 0.0f) c.tunnel_ban_cost = v;
+    }
+    if (ps["tunnel_retreat_timeout_s"]) {
+      const float v = ps["tunnel_retreat_timeout_s"].as<float>(c.tunnel_retreat_timeout_s);
+      if (std::isfinite(v) && v > 0.0f) c.tunnel_retreat_timeout_s = v;
+    }
   }
   if (const auto pl = root["planner"]) {
     const float hz = pl["replan_rate_hz"].as<float>(5.0f);
@@ -122,7 +138,8 @@ bool NavEngine::loadTerrainBin(const std::string& bin_path, std::string* error) 
   return true;
 }
 
-PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float speed_mps, double now_s) {
+PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float speed_mps, double now_s,
+                                         bool allow_immediate_tunnel_exit) {
   if (!cfg_.use_prior_terrain_map || terrain_.empty()) {
     // Pure no-prior mode: never blindly duck, treat 250mm tunnel lintel as solid wall and go around!
     on_slope_context_ = false;
@@ -308,6 +325,11 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
     const bool body_out = terrain_.bodyCompletelyOutsideTunnel(pos_xy.x(), pos_xy.y(), full_margin);
     const double exit_confirm_s = std::min(0.25, static_cast<double>(cfg_.overhead_confirm_s));
     if (!entering_tunnel && body_out) {
+      if (allow_immediate_tunnel_exit) {
+        overhead_clear_since_s_ = -1.0;
+        has_tunnel_anchor_ = false;
+        return (entering_slope || entering_narrow) ? PassageMode::SLOPE_ALIGN : PassageMode::FREE_CRUISE;
+      }
       if (overhead_clear_since_s_ < 0.0) overhead_clear_since_s_ = now_s;
       if (now_s - overhead_clear_since_s_ >= exit_confirm_s) {
         overhead_clear_since_s_ = -1.0;
@@ -342,6 +364,43 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
   return PassageMode::FREE_CRUISE;
 }
 
+void NavEngine::onEnterTunnelDuck(double now_s) {
+  tunnel_duck_elapsed_s_ = 0.0;
+  last_tunnel_tick_s_ = now_s;
+  has_tunnel_entry_safe_ = has_last_outside_tunnel_;
+  tunnel_entry_safe_xy_ = last_outside_tunnel_xy_;
+}
+
+void NavEngine::resetTunnelTimeoutState(bool clear_retreat) {
+  tunnel_duck_elapsed_s_ = 0.0;
+  last_tunnel_tick_s_ = -1.0;
+  if (clear_retreat) {
+    tunnel_retreating_ = false;
+    tunnel_retreat_started_s_ = -1.0;
+    tunnel_retreat_tried_alt_ = false;
+    has_pending_ban_seed_ = false;
+    has_tunnel_entry_safe_ = false;
+  }
+}
+
+bool NavEngine::banTunnelNear(const Eigen::Vector2f& seed_xy, double now_s) {
+  if (!seed_xy.allFinite()) return false;
+  const std::string layer_name = "tunnel_ban_" + std::to_string(++tunnel_ban_seq_);
+  const float search_r = std::max(1.5f, cfg_.tunnel_duck_margin_m + 1.5f);
+  const float dilate_m = std::max(0.25f, cfg_.tunnel_duck_margin_m);
+  std::vector<Eigen::Vector2f> pts;
+  if (cfg_.use_prior_terrain_map && !terrain_.empty() &&
+      terrain_.collectTunnelComponentPoints(seed_xy.x(), seed_xy.y(), search_r, dilate_m, pts)) {
+    const float stamp_r = std::max(0.03f, 0.6f * terrain_.resolution());
+    return costmap_.setTacticalPoints(layer_name, pts, stamp_r, now_s,
+                                      static_cast<double>(cfg_.tunnel_ban_duration_s),
+                                      cfg_.tunnel_ban_cost);
+  }
+  return costmap_.setTacticalCircle(layer_name, seed_xy, dilate_m + 0.5f, now_s,
+                                    static_cast<double>(cfg_.tunnel_ban_duration_s),
+                                    cfg_.tunnel_ban_cost);
+}
+
 void NavEngine::resetStuckState() {
   stuck_anchor_s_ = -1.0;
   escape_until_s_ = -1.0;
@@ -354,13 +413,29 @@ void NavEngine::resetStuckState() {
 NavStepOutput NavEngine::step(const NavStepInput& in) {
   NavStepOutput out;
 
+  auto syncPassageOutputs = [&](PassageMode m) {
+    out.passage_mode = m;
+    const bool duck_m = (m == PassageMode::TUNNEL_DUCK);
+    out.pause_match_update = duck_m;  // Gate A: pause background ICP corrections during tunnel traversal
+    out.is_through_hole = duck_m ? 1 : 0;
+    out.yaw_mode = duck_m ? YAW_TUNNEL_DUCK
+                          : ((m == PassageMode::SLOPE_ALIGN) ? YAW_NAV_WR : YAW_FREE_SPIN);
+  };
+  auto syncTunnelTelemetry = [&]() {
+    out.tunnel_duck_elapsed_s = static_cast<float>(tunnel_duck_elapsed_s_);
+    out.tunnel_retreating = tunnel_retreating_;
+    out.tunnel_timeout_count = tunnel_timeout_count_;
+  };
+
   // 0. Manual WebUI Emergency Control Lock (ONLY reason to pause TX!)
   if (in.emergency_locked) {
     out.pause_tx_for_lock = true;
     out.nav_state = "EMERGENCY_LOCKED";
     out.detail = "WebUI control lock active";
     out.passage_mode = passage_mode_;
+    last_tunnel_tick_s_ = -1.0;
     resetStuckState();
+    syncTunnelTelemetry();
     return out;
   }
 
@@ -382,7 +457,9 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     mppi_.resetWarmStart();
     last_plan_.path.clear();
     last_replan_s_ = -1e9;
+    last_tunnel_tick_s_ = -1.0;
     resetStuckState();
+    syncTunnelTelemetry();
     return out;
   }
 
@@ -391,15 +468,38 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   const float yaw_gimbal = yawOf(T_map_gimbal.linear());
   const float yaw_base = yaw_gimbal - in.yaw_enc_rad;
 
+  const bool has_prior_terrain = (cfg_.use_prior_terrain_map && !terrain_.empty());
+  const float full_exit_margin = 0.5f * cfg_.costmap.chassis_width_m + cfg_.tunnel_exit_hysteresis_m;
+  if (!has_prior_terrain) {
+    resetTunnelTimeoutState(true);
+    has_last_outside_tunnel_ = false;
+  }
+
+  // Track the latest safe pose strictly outside any tunnel duck+hysteresis zone as the retreat anchor.
+  if (has_prior_terrain && passage_mode_ != PassageMode::TUNNEL_DUCK && !tunnel_retreating_) {
+    const TerrainLabel pos_lab = terrain_.labelAt(pos_xy.x(), pos_xy.y());
+    if (pos_lab != TERRAIN_OBSTACLE && pos_lab != TERRAIN_UNKNOWN &&
+        terrain_.bodyCompletelyOutsideTunnel(pos_xy.x(), pos_xy.y(), full_exit_margin + 0.15f)) {
+      last_outside_tunnel_xy_ = pos_xy;
+      has_last_outside_tunnel_ = true;
+    }
+  }
+
   // 1. Update single top-level hysteretic passage mode
-  passage_mode_ = updatePassageMode(pos_xy, in.vel_map.norm(), in.now_s);
+  const PassageMode prev_passage_mode = passage_mode_;
+  if (tunnel_retreating_ && has_prior_terrain) {
+    // Stay ducked & 3-DOF aligned while backing out of the failed tunnel so we never stand up under the lintel!
+    passage_mode_ = PassageMode::TUNNEL_DUCK;
+  } else {
+    passage_mode_ = updatePassageMode(pos_xy, in.vel_map.norm(), in.now_s);
+  }
+  if (prev_passage_mode != PassageMode::TUNNEL_DUCK && passage_mode_ == PassageMode::TUNNEL_DUCK) {
+    onEnterTunnelDuck(in.now_s);
+  } else if (prev_passage_mode == PassageMode::TUNNEL_DUCK && passage_mode_ != PassageMode::TUNNEL_DUCK) {
+    resetTunnelTimeoutState(true);
+  }
   const bool duck = (passage_mode_ == PassageMode::TUNNEL_DUCK);
-  out.passage_mode = passage_mode_;
-  out.pause_match_update = duck;  // Gate A: pause background ICP corrections during ~2s tunnel traversal
-  out.is_through_hole = duck ? 1 : 0;
-  out.yaw_mode = (passage_mode_ == PassageMode::TUNNEL_DUCK)
-                     ? YAW_TUNNEL_DUCK
-                     : ((passage_mode_ == PassageMode::SLOPE_ALIGN) ? YAW_NAV_WR : YAW_FREE_SPIN);
+  syncPassageOutputs(passage_mode_);
 
   // 2. Update fused costmap + true Signed ESDF (height limit drops 0.45m -> 0.21m when ducked!)
   // Only ingests cloud when has_new_cloud==true using its exact capture-time pose (zero turret-sweep ghosting!)
@@ -417,8 +517,10 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     holding_goal_ = false;
     has_last_raw_goal_ = false;
     resetStuckState();
+    resetTunnelTimeoutState(true);
     out.nav_state = "IDLE";
     out.detail = !in.has_goal ? "waiting for goal_xy" : "ignoring non-finite goal_xy";
+    syncTunnelTelemetry();
     return out;
   }
 
@@ -433,57 +535,169 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     resetStuckState();
   }
 
-  // 4. Periodic 5-10Hz Always-Plan A* global planning.
-  const bool need_plan = last_plan_.path.empty() || goal_changed ||
+  // Evaluate raw goal hold (only when NOT actively backing out of a failed tunnel)
+  const float raw_dist_goal = (in.goal_xy - pos_xy).norm();
+  out.dist_to_goal_m = raw_dist_goal;
+  if (!tunnel_retreating_) {
+    if (holding_goal_) {
+      if (raw_dist_goal > cfg_.reacquire_distance_m) {
+        holding_goal_ = false;  // Bumped away! Immediately re-engage navigation!
+        mppi_.resetWarmStart();
+        last_replan_s_ = -1e9;
+      }
+    } else if (raw_dist_goal <= cfg_.xy_goal_tolerance_m) {
+      holding_goal_ = true;
+    }
+
+    if (holding_goal_) {
+      out.plan = last_plan_;
+      out.nav_state = "HOLDING_GOAL";
+      out.detail = "at goal (free spin; auto-reacquire if bumped > " +
+                   std::to_string(cfg_.reacquire_distance_m).substr(0, 4) + "m)";
+      mppi_.resetWarmStart();
+      resetStuckState();
+      last_tunnel_tick_s_ = -1.0;
+      syncTunnelTelemetry();
+      return out;
+    }
+  }
+
+  // 3b. Tunnel timeout watchdog & safe retreat-then-reroute supervisor:
+  // Never stay folded in TUNNEL_DUCK indefinitely; if traversal fails past tunnel_timeout_s (default 15s),
+  // back out clear of the tunnel (keeping ducked while under the lintel), soft-ban ONLY this failed tunnel
+  // component in TacticalBitMask, and immediately replan an alternate route.
+  bool just_finished_tunnel_retreat = false;
+  if (has_prior_terrain) {
+    const bool body_out = terrain_.bodyCompletelyOutsideTunnel(pos_xy.x(), pos_xy.y(), full_exit_margin);
+    if (tunnel_retreating_) {
+      if (body_out) {
+        // Safely cleared the failed tunnel: activate soft ban now, exit retreat, and replan alternate route!
+        const Eigen::Vector2f ban_seed = has_pending_ban_seed_ ? pending_ban_seed_xy_ : pos_xy;
+        banTunnelNear(ban_seed, in.now_s);
+        resetTunnelTimeoutState(true);
+        resetStuckState();
+        mppi_.resetWarmStart();
+        planner_.resetRerouteState();
+        last_replan_s_ = -1e9;
+        just_finished_tunnel_retreat = true;
+      } else if (!tunnel_retreat_tried_alt_ && cfg_.tunnel_retreat_timeout_s > 0.0f &&
+                 tunnel_retreat_started_s_ >= 0.0 &&
+                 (in.now_s - tunnel_retreat_started_s_) >= static_cast<double>(cfg_.tunnel_retreat_timeout_s)) {
+        // Entry mouth is also blocked during retreat: look for any other connected safe tunnel exit to avoid deadlock.
+        Eigen::Vector2f alt_xy;
+        if (terrain_.findNearestSafeOutsideTunnel(pos_xy.x(), pos_xy.y(), full_exit_margin + 0.15f, 8.0f,
+                                                  alt_xy, &tunnel_retreat_xy_, 1.2f)) {
+          tunnel_retreat_xy_ = alt_xy;
+          tunnel_retreat_tried_alt_ = true;
+          resetStuckState();
+          mppi_.resetWarmStart();
+          planner_.resetRerouteState();
+          last_replan_s_ = -1e9;
+        }
+      }
+    } else if (passage_mode_ == PassageMode::TUNNEL_DUCK) {
+      if (last_tunnel_tick_s_ >= 0.0 && in.now_s >= last_tunnel_tick_s_) {
+        tunnel_duck_elapsed_s_ += (in.now_s - last_tunnel_tick_s_);
+      }
+      last_tunnel_tick_s_ = in.now_s;
+
+      if (cfg_.tunnel_timeout_s > 0.0f &&
+          tunnel_duck_elapsed_s_ + 1e-6 >= static_cast<double>(cfg_.tunnel_timeout_s)) {
+        ++tunnel_timeout_count_;
+        const Eigen::Vector2f ban_seed =
+            (terrain_.labelAt(pos_xy.x(), pos_xy.y()) == TERRAIN_TUNNEL)
+                ? pos_xy
+                : (has_tunnel_anchor_ ? tunnel_anchor_xy_ : pos_xy);
+        if (body_out) {
+          // Already clear of the tunnel mouth (e.g. stalled in path-lookahead approach zone):
+          // ban this tunnel immediately and replan an alternate route without extra backing up.
+          banTunnelNear(ban_seed, in.now_s);
+          resetTunnelTimeoutState(true);
+          resetStuckState();
+          mppi_.resetWarmStart();
+          planner_.resetRerouteState();
+          last_replan_s_ = -1e9;
+          just_finished_tunnel_retreat = true;
+        } else {
+          // Still inside tunnel/duck zone: back out to the pre-entry safe point while staying ducked,
+          // then ban this tunnel once clear so A* cannot choose to push forward through the failed tunnel!
+          Eigen::Vector2f retreat_xy;
+          bool have_retreat = false;
+          if (has_tunnel_entry_safe_ && tunnel_entry_safe_xy_.allFinite() &&
+              (tunnel_entry_safe_xy_ - pos_xy).norm() <= 6.0f &&
+              terrain_.bodyCompletelyOutsideTunnel(tunnel_entry_safe_xy_.x(), tunnel_entry_safe_xy_.y(),
+                                                   full_exit_margin)) {
+            const TerrainLabel rlab = terrain_.labelAt(tunnel_entry_safe_xy_.x(), tunnel_entry_safe_xy_.y());
+            if (rlab != TERRAIN_OBSTACLE && rlab != TERRAIN_UNKNOWN) {
+              retreat_xy = tunnel_entry_safe_xy_;
+              have_retreat = true;
+            }
+          }
+          if (!have_retreat) {
+            have_retreat = terrain_.findNearestSafeOutsideTunnel(
+                pos_xy.x(), pos_xy.y(), full_exit_margin + 0.15f, 8.0f, retreat_xy);
+          }
+          if (!have_retreat) {
+            const float ax = terrain_.axisAt(pos_xy.x(), pos_xy.y());
+            retreat_xy = pos_xy - Eigen::Vector2f(std::cos(ax), std::sin(ax)) * 1.5f;
+          }
+          tunnel_retreating_ = true;
+          tunnel_retreat_started_s_ = in.now_s;
+          tunnel_retreat_tried_alt_ = false;
+          tunnel_retreat_xy_ = retreat_xy;
+          pending_ban_seed_xy_ = ban_seed;
+          has_pending_ban_seed_ = true;
+          tunnel_duck_elapsed_s_ = 0.0;
+          last_tunnel_tick_s_ = -1.0;
+          resetStuckState();
+          mppi_.resetWarmStart();
+          planner_.resetRerouteState();
+          last_replan_s_ = -1e9;
+        }
+      }
+    }
+  }
+
+  // 4. Periodic 5-10Hz Always-Plan A* global planning (to retreat exit during TUNNEL_RETREAT, else raw goal).
+  const Eigen::Vector2f active_goal_xy = tunnel_retreating_ ? tunnel_retreat_xy_ : in.goal_xy;
+  const bool need_plan = last_plan_.path.empty() || goal_changed || just_finished_tunnel_retreat ||
                          (!holding_goal_ && (in.now_s - last_replan_s_) >= cfg_.replan_period_s);
   if (need_plan) {
-    const TerrainGrid* tptr = (cfg_.use_prior_terrain_map && !terrain_.empty()) ? &terrain_ : nullptr;
-    last_plan_ = planner_.plan(pos_xy, in.goal_xy, costmap_, in.now_s, tptr);
+    const TerrainGrid* tptr = has_prior_terrain ? &terrain_ : nullptr;
+    last_plan_ = planner_.plan(pos_xy, active_goal_xy, costmap_, in.now_s, tptr);
     last_replan_s_ = in.now_s;
-    // Immediately reflect path-lookahead entry on a fresh plan so first-tick alignment has zero 20ms lag
-    if (passage_mode_ == PassageMode::FREE_CRUISE) {
-      const PassageMode updated = updatePassageMode(pos_xy, in.vel_map.norm(), in.now_s);
-      if (updated != passage_mode_) {
+    // Immediately reflect path-lookahead entry on a fresh plan (zero 20ms lag) or immediate safe stand-up
+    // right after tunnel timeout/retreat replans onto an alternate non-tunnel route.
+    if (!tunnel_retreating_ &&
+        (passage_mode_ == PassageMode::FREE_CRUISE ||
+         (just_finished_tunnel_retreat && passage_mode_ == PassageMode::TUNNEL_DUCK))) {
+      const PassageMode before_refresh = passage_mode_;
+      const PassageMode updated = updatePassageMode(pos_xy, in.vel_map.norm(), in.now_s,
+                                                    /*allow_immediate_tunnel_exit=*/just_finished_tunnel_retreat);
+      if (updated != before_refresh) {
         passage_mode_ = updated;
-        const bool duck_now = (passage_mode_ == PassageMode::TUNNEL_DUCK);
-        out.passage_mode = passage_mode_;
-        out.pause_match_update = duck_now;
-        out.is_through_hole = duck_now ? 1 : 0;
-        out.yaw_mode = duck_now ? YAW_TUNNEL_DUCK : YAW_NAV_WR;
+        if (before_refresh != PassageMode::TUNNEL_DUCK && passage_mode_ == PassageMode::TUNNEL_DUCK) {
+          onEnterTunnelDuck(in.now_s);
+        } else if (before_refresh == PassageMode::TUNNEL_DUCK && passage_mode_ != PassageMode::TUNNEL_DUCK) {
+          resetTunnelTimeoutState(true);
+        }
+        syncPassageOutputs(passage_mode_);
       }
     }
   }
   out.plan = last_plan_;
 
-  // Always evaluate goal hold against the raw goal (never stop early at a projected proxy point!)
-  const Eigen::Vector2f eff_goal = last_plan_.effective_goal.allFinite() ? last_plan_.effective_goal : in.goal_xy;
-  const float dist_goal = (eff_goal - pos_xy).norm();
-  out.dist_to_goal_m = dist_goal;
-
-  // Hysteretic goal hold: stop translating inside xy_goal_tolerance; auto-reacquire if bumped > reacquire_distance!
-  if (holding_goal_) {
-    if (dist_goal > cfg_.reacquire_distance_m) {
-      holding_goal_ = false;  // Bumped away! Immediately re-engage navigation!
-      mppi_.resetWarmStart();
-      last_replan_s_ = -1e9;
-    }
-  } else if (dist_goal <= cfg_.xy_goal_tolerance_m) {
-    holding_goal_ = true;
+  // Active target distance for stuck watchdog & goal-ramming (keep out.dist_to_goal_m relative to raw goal!)
+  const Eigen::Vector2f eff_goal = last_plan_.effective_goal.allFinite() ? last_plan_.effective_goal : active_goal_xy;
+  const float dist_active_goal = (eff_goal - pos_xy).norm();
+  if (!tunnel_retreating_) {
+    out.dist_to_goal_m = dist_active_goal;
   }
 
-  if (holding_goal_) {
-    out.nav_state = "HOLDING_GOAL";
-    out.detail = "at goal (free spin; auto-reacquire if bumped > " +
-                 std::to_string(cfg_.reacquire_distance_m).substr(0, 4) + "m)";
-    mppi_.resetWarmStart();
-    resetStuckState();
-    return out;
-  }
-
-  // Compute goal-ramming radius when goal itself lies inside/on an obstacle:
+  // Compute goal-ramming radius when goal itself lies inside/on an obstacle (never ram during tunnel retreat):
   // covers both obstacle depth around goal and the terminal obstacle-penetration segment of the planned path.
   float goal_ram_radius = 0.0f;
-  if (last_plan_.goal_in_obstacle) {
+  if (!tunnel_retreating_ && last_plan_.goal_in_obstacle) {
     const float goal_sd = costmap_.signedDistance(eff_goal.x(), eff_goal.y());
     const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
     const float clear_thresh = r_circ + 0.14f;
@@ -498,11 +712,12 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     }
     goal_ram_radius = std::max(std::max(0.0f, -goal_sd) + clear_thresh + 0.25f, entry_dist + 0.25f);
   }
-  const bool ramming_goal = last_plan_.goal_in_obstacle && (dist_goal <= goal_ram_radius);
+  const bool ramming_goal = !tunnel_retreating_ && last_plan_.goal_in_obstacle && (dist_active_goal <= goal_ram_radius);
 
-  // 5. Stuck watchdog: if making < 5cm progress for 1.5s while > 0.35m from goal (and NOT intentionally ramming goal),
+  // 5. Stuck watchdog: if making < 5cm progress for 1.5s while > 0.35m from active target (or anytime during
+  // TUNNEL_RETREAT before clearing the tunnel, and NOT intentionally ramming goal),
   // inject swept-footprint-checked escape pulse with failed-direction rotation & mild speed escalation.
-  if (dist_goal < 0.35f || ramming_goal) {
+  if ((!tunnel_retreating_ && dist_active_goal < 0.35f) || ramming_goal) {
     resetStuckState();
   } else {
     if (has_stuck_cluster_ &&
@@ -653,8 +868,8 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
       stuck_anchor_s_ = in.now_s;
       stuck_anchor_xy_ = pos_xy;
       mppi_.resetWarmStart();
-      const TerrainGrid* tptr = (cfg_.use_prior_terrain_map && !terrain_.empty()) ? &terrain_ : nullptr;
-      last_plan_ = planner_.plan(pos_xy, in.goal_xy, costmap_, in.now_s, tptr);
+      const TerrainGrid* tptr = has_prior_terrain ? &terrain_ : nullptr;
+      last_plan_ = planner_.plan(pos_xy, active_goal_xy, costmap_, in.now_s, tptr);
       last_replan_s_ = in.now_s;
       out.plan = last_plan_;
     }
@@ -666,7 +881,8 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   if (in.now_s <= escape_until_s_) {
     vel_world = escape_dir_ * escape_speed_mps_;
     out.nav_state = "ESCAPE_STUCK";
-    out.detail = "ESDF footprint escape pulse";
+    out.detail = tunnel_retreating_ ? "tunnel retreat ESDF footprint escape pulse"
+                                    : "ESDF footprint escape pulse";
     out.min_clearance_m = costmap_.sweptSquareClearance(pos_xy.x(), pos_xy.y(), yaw_base, active_escape_sweep);
   } else {
     // 6. 50Hz Standalone C++ Omni-MPPI (2-DOF in FREE_CRUISE, 3-DOF in TUNNEL_DUCK/SLOPE_ALIGN)
@@ -677,9 +893,9 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     mi.spin_rate_radps = in.spin_rate_radps;
     mi.mode = passage_mode_;
     mi.on_slope = on_slope_context_;
-    mi.allow_goal_ram = last_plan_.goal_in_obstacle;
+    mi.allow_goal_ram = !tunnel_retreating_ && last_plan_.goal_in_obstacle;
     mi.goal_ram_radius_m = goal_ram_radius;
-    if (passage_mode_ != PassageMode::FREE_CRUISE && cfg_.use_prior_terrain_map && !terrain_.empty()) {
+    if (passage_mode_ != PassageMode::FREE_CRUISE && has_prior_terrain) {
       if (passage_mode_ == PassageMode::TUNNEL_DUCK) {
         const Eigen::Vector2f axis_q =
             (!terrain_.inTunnelTrigger(pos_xy.x(), pos_xy.y()) && has_tunnel_anchor_) ? tunnel_anchor_xy_ : pos_xy;
@@ -709,9 +925,16 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     wr_cmd = out.mppi.wr_radps;
     out.min_clearance_m = out.mppi.min_predicted_clearance_m;
     out.mppi_ms = out.mppi.solve_time_ms;
-    out.nav_state = "NAVIGATING";
-    out.detail = std::string(passageModeName(passage_mode_)) + " | plan=" + last_plan_.status;
+    if (tunnel_retreating_) {
+      out.nav_state = "TUNNEL_RETREAT";
+      out.detail = "tunnel timeout; backing out before reroute | plan=" + last_plan_.status;
+    } else {
+      out.nav_state = "NAVIGATING";
+      out.detail = std::string(passageModeName(passage_mode_)) + " | plan=" + last_plan_.status;
+    }
   }
+
+  syncTunnelTelemetry();
 
   // 7. Convert world-frame velocity -> gimbal_nav frame (STM32 locally rotates to 4 wheels at 1kHz!)
   const float cg = std::cos(-yaw_gimbal);

@@ -30,6 +30,10 @@ struct NavEngineConfig {
   float tunnel_trigger_margin_m = 1.0f;
   float tunnel_duck_margin_m = 0.45f;
   float tunnel_exit_hysteresis_m = 0.25f;
+  float tunnel_timeout_s = 15.0f;          // Max continuous TUNNEL_DUCK traversal time before retreat + reroute
+  float tunnel_ban_duration_s = 30.0f;     // Soft-ban TTL on failed tunnel so A* takes an alternate route
+  float tunnel_ban_cost = 60.0f;           // Per-cell soft penalty (~60x detour ratio, strictly below static wall 5000)
+  float tunnel_retreat_timeout_s = 8.0f;   // Fallback switch to alternate safe exit if retreat mouth is also blocked
   float slope_exit_hysteresis_m = 0.30f;
   float xy_goal_tolerance_m = 0.15f;
   float reacquire_distance_m = 0.25f;
@@ -115,11 +119,14 @@ struct NavStepOutput {
 
   // Structured FSM state for WebUI visualization & flight blackbox
   PassageMode passage_mode = PassageMode::FREE_CRUISE;
-  std::string nav_state = "IDLE";   // IDLE | HOLDING_GOAL | NAVIGATING | ESCAPE_STUCK | EMERGENCY_LOCKED
+  std::string nav_state = "IDLE";   // IDLE | HOLDING_GOAL | NAVIGATING | TUNNEL_RETREAT | ESCAPE_STUCK | EMERGENCY_LOCKED
   std::string detail = "";
   float dist_to_goal_m = 0.f;
   float min_clearance_m = 10.f;
   double mppi_ms = 0.0;
+  float tunnel_duck_elapsed_s = 0.f;
+  bool tunnel_retreating = false;
+  int tunnel_timeout_count = 0;
 
   PlanResult plan;
   MppiOutput mppi;
@@ -149,7 +156,11 @@ public:
   NavStepOutput step(const NavStepInput& in);
 
 private:
-  PassageMode updatePassageMode(const Eigen::Vector2f& pos_xy, float speed_mps, double now_s);
+  PassageMode updatePassageMode(const Eigen::Vector2f& pos_xy, float speed_mps, double now_s,
+                                bool allow_immediate_tunnel_exit = false);
+  void onEnterTunnelDuck(double now_s);
+  void resetTunnelTimeoutState(bool clear_retreat = true);
+  bool banTunnelNear(const Eigen::Vector2f& seed_xy, double now_s);
   void resetStuckState();
 
   NavEngineConfig cfg_;
@@ -175,6 +186,22 @@ private:
 
   // Gate B overhead clearance persistence timer
   double overhead_clear_since_s_ = -1.0;
+
+  // Tunnel traversal timeout & retreat-then-reroute state
+  bool has_last_outside_tunnel_ = false;
+  Eigen::Vector2f last_outside_tunnel_xy_{0.f, 0.f};
+  bool has_tunnel_entry_safe_ = false;
+  Eigen::Vector2f tunnel_entry_safe_xy_{0.f, 0.f};
+  double tunnel_duck_elapsed_s_ = 0.0;
+  double last_tunnel_tick_s_ = -1.0;
+  bool tunnel_retreating_ = false;
+  double tunnel_retreat_started_s_ = -1.0;
+  bool tunnel_retreat_tried_alt_ = false;
+  Eigen::Vector2f tunnel_retreat_xy_{0.f, 0.f};
+  bool has_pending_ban_seed_ = false;
+  Eigen::Vector2f pending_ban_seed_xy_{0.f, 0.f};
+  int tunnel_ban_seq_ = 0;
+  int tunnel_timeout_count_ = 0;
 
   // Stuck watchdog state
   Eigen::Vector2f stuck_anchor_xy_{0.f, 0.f};

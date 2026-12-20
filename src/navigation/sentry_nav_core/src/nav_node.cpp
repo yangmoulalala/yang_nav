@@ -473,6 +473,7 @@ void NavNode::onTimer50Hz() {
        << ",\"yaw_mode\":" << static_cast<int>(out.yaw_mode)
        << ",\"mode\":\"" << passageModeName(out.passage_mode) << "\""
        << ",\"state\":\"" << out.nav_state << "\""
+       << ",\"td_s\":" << out.tunnel_duck_elapsed_s
        << ",\"cl\":" << out.min_clearance_m << ",\"ms\":" << out.mppi_ms << "}";
     blackbox_.enqueue(bb.str());
   }
@@ -512,6 +513,9 @@ void NavNode::publishTelemetry(const NavStepOutput& out, const Eigen::Vector2f& 
      << "\"detail\":\"" << out.detail << "\","
      << "\"yaw_mode\":" << static_cast<int>(out.yaw_mode) << ","
      << "\"is_through_hole\":" << static_cast<int>(out.is_through_hole) << ","
+     << "\"tunnel_duck_elapsed_s\":" << out.tunnel_duck_elapsed_s << ","
+     << "\"tunnel_retreating\":" << (out.tunnel_retreating ? "true" : "false") << ","
+     << "\"tunnel_timeout_count\":" << out.tunnel_timeout_count << ","
      << "\"emergency_locked\":" << (out.pause_tx_for_lock ? "true" : "false") << ","
      << "\"pause_match_update\":" << (out.pause_match_update ? "true" : "false") << ","
      << "\"pos\":{\"x\":" << pos_xy.x() << ",\"y\":" << pos_xy.y()

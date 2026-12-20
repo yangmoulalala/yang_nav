@@ -237,8 +237,9 @@
 - **状态转换与滞回**：
   - `FREE_CRUISE → TUNNEL_DUCK`：机器人进入 `tunnel_duck_margin_m`（默认 `0.45 m`）缩头框或路径前瞻 `≥ 0.75 m` 进入缩头框即刻置位，全程不停顿；
   - `TUNNEL_DUCK → FREE_CRUISE / SLOPE_ALIGN`：采用**乐观退出策略**（规避实车底盘自遮挡导致头顶检测误锁）——不再准备进洞且整车轮廓离开隧道缩头框 + `tunnel_exit_hysteresis_m`（默认 `0.25 m`）空间迟滞持续确认时间（`≤ 0.25 s`）即抬头；雷达头顶回波计数（`overhead_hits`）保留为诊断遥测；
+  - **过洞超时回退与换路保护（`TUNNEL_RETREAT`）**：在正常导航（非锁控、非里程计超时、非到点保持）下累计单次连续 `TUNNEL_DUCK` 耗时；若超过 `passage.tunnel_timeout_s`（默认 `15.0 s`）仍未通过，判定本次过洞失败——若车身仍在洞内/缩头区内，进入 `TUNNEL_RETREAT` 并**保持压低与 3-DOF 对齐**倒退至进洞前安全洞外点（若原入口亦被堵死超过 `tunnel_retreat_timeout_s = 8.0 s` 则 BFS 切换其他连通洞外安全出口）；一旦整车完全离开隧道缩头框 + 退出迟滞（或超时时本身即在洞外前瞻区），通过 `TerrainGrid` 连通分量提取**仅对当前失败隧道**写入 `TacticalBitMask` 临时软代价层（`tunnel_ban_duration_s = 30.0 s`、`tunnel_ban_cost = 60.0`，绝不误伤场内其他隧道且远低于静态实墙 `5000.0`），重置重规划防抖冷却并立即由 Always-Plan A* 规划另一条替代路线，随后立刻安全抬头恢复 `FREE_CRUISE / SLOPE_ALIGN`；
   - `FREE_CRUISE ↔ SLOPE_ALIGN`：沿路径前瞻 `≥ 0.85 m` 命中 `SLOPE` 或双侧窄廊道提前进入边走边对齐；退出带 `slope_exit_hysteresis_m`（`0.30 m`）空间与前瞻滞回（窄廊道宽度退出滞回至 `R_circ + 0.08 m`），离开后清除旧锚点，防止跨区域残留轴向角与边界抖动。
-- **状态遥测**：每帧发布结构化 `/nav/status_json`（当前通行态、定位态、规划/导航状态 `IDLE/NAVIGATING/HOLDING_GOAL/START_ESCAPE/GOAL_IN_OBSTACLE_RAM/REROUTED_BLOCKED/FALLBACK_STATIC/STRAIGHT_BREAKOUT/WATCHDOG_HOLD`、未动/降级精确原因与数值）供 WebUI 10Hz 绘制实时状态机图。
+- **状态遥测**：每帧发布结构化 `/nav/status_json`（当前通行态、定位态、规划/导航状态 `IDLE/NAVIGATING/HOLDING_GOAL/TUNNEL_RETREAT/ESCAPE_STUCK/EMERGENCY_LOCKED` 及 `tunnel_duck_elapsed_s/tunnel_retreating/tunnel_timeout_count`、未动/降级精确原因与数值）供 WebUI 10Hz 绘制实时状态机图。
 
 ### 2.6.2 2.5D 地形查表、动态障碍层与先验融合
 - **解决什么问题**：解决旧系统“雷达偏心把自家车角当敌车”、“斜坡被当成障碍墙”、“人走后鬼影不消”、“30cm 定位漂移造成先验墙与真实墙重影夹死通道”。

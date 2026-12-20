@@ -2471,3 +2471,352 @@ TEST(NavEngineTest, LoadConfigYamlReadsOdomTimeout) {
   EXPECT_NEAR(eng.config().odom_timeout_s, 0.35f, 1e-5f);
   std::filesystem::remove(path);
 }
+
+// Tunnel traversal > 15s while stuck inside a tunnel must:
+// 1) NOT stay folded forever,
+// 2) keep TUNNEL_DUCK safely while backing out of the tunnel mouth (never stand up under lintel!),
+// 3) once clear of the tunnel, soft-ban ONLY this failed tunnel, stand up (FREE_CRUISE), and replan an alternate route!
+TEST(NavEngineTest, TunnelTimeoutInsideTunnelRetreatsBansAndReroutesAlternatePath) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 10.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 10.0f;
+  cfg.tunnel_timeout_s = 15.0f;
+  cfg.tunnel_ban_duration_s = 30.0f;
+  cfg.tunnel_ban_cost = 60.0f;
+  eng.configure(cfg);
+
+  // Dividing wall at x in [5.0, 6.0] with:
+  // - South shortcut tunnel at y in [2.6, 3.4] (direct path from (2.5, 3.0) to (9.0, 3.0))
+  // - North open alternate corridor at y in [6.8, 9.2]
+  eng.terrain().createSynthetic(240, 200, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(5.0f, 0.0f, 6.0f, 2.55f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 3.45f, 6.0f, 6.75f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 2.60f, 6.0f, 3.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(9.0f, 3.0f);
+  in.has_new_cloud = false;
+
+  // 1. Start strictly outside the tunnel on the west side -> records pre-entry safe retreat anchor.
+  in.T_odom_gimbal = pose2d(3.2, 3.0, 0.0);
+  const NavStepOutput pre = eng.step(in);
+  EXPECT_EQ(pre.passage_mode, PassageMode::FREE_CRUISE);
+  EXPECT_FALSE(pre.tunnel_retreating);
+
+  // 2. Move inside the tunnel at (5.4, 3.0) and stall there.
+  in.now_s = 2.0;
+  in.T_odom_gimbal = pose2d(5.4, 3.0, 0.0);
+  NavStepOutput out = eng.step(in);
+  EXPECT_EQ(out.passage_mode, PassageMode::TUNNEL_DUCK);
+  EXPECT_FALSE(out.tunnel_retreating);
+  EXPECT_EQ(out.tunnel_timeout_count, 0);
+
+  // Advance 14.5s (below 15s threshold) -> must NOT yet trigger tunnel retreat.
+  for (int i = 0; i < 145; ++i) {
+    in.now_s += 0.1;
+    out = eng.step(in);
+  }
+  EXPECT_FALSE(out.tunnel_retreating);
+  EXPECT_EQ(out.tunnel_timeout_count, 0);
+  EXPECT_EQ(out.passage_mode, PassageMode::TUNNEL_DUCK);
+
+  // Advance past 15.0s -> must trigger TUNNEL_RETREAT while staying ducked and commanding -X back out!
+  for (int i = 0; i < 10; ++i) {
+    in.now_s += 0.1;
+    out = eng.step(in);
+    if (out.tunnel_retreating) break;
+  }
+  ASSERT_TRUE(out.tunnel_retreating);
+  EXPECT_EQ(out.tunnel_timeout_count, 1);
+  EXPECT_EQ(out.passage_mode, PassageMode::TUNNEL_DUCK)
+      << "Must stay ducked while still inside the tunnel during retreat!";
+  EXPECT_EQ(out.yaw_mode, YAW_TUNNEL_DUCK);
+  EXPECT_EQ(out.nav_state, "TUNNEL_RETREAT");
+  EXPECT_LT(out.vx_gimbal, -0.05f) << "Retreat must command backing out (-X) toward safe entrance!";
+
+  // 3. Simulate backing out to (3.8, 3.0), which is completely outside tunnel_duck + chassis + hysteresis.
+  in.now_s += 0.1;
+  in.T_odom_gimbal = pose2d(3.8, 3.0, 0.0);
+  in.vel_map = Eigen::Vector2f(-0.5f, 0.0f);
+  const NavStepOutput after_exit = eng.step(in);
+  EXPECT_FALSE(after_exit.tunnel_retreating);
+  EXPECT_EQ(after_exit.passage_mode, PassageMode::FREE_CRUISE)
+      << "Once clear of failed tunnel and rerouted onto open corridor, robot must stand up!";
+  EXPECT_EQ(after_exit.yaw_mode, YAW_FREE_SPIN);
+  EXPECT_EQ(after_exit.nav_state, "NAVIGATING");
+
+  // Verify the newly planned path takes the north open corridor (y > 6.5) and completely avoids TERRAIN_TUNNEL!
+  ASSERT_GE(after_exit.plan.path.size(), 2u);
+  float max_y = -1e9f;
+  int tunnel_pts = 0;
+  for (const auto& pt : after_exit.plan.path) {
+    max_y = std::max(max_y, pt.y());
+    if (eng.terrain().labelAt(pt.x(), pt.y()) == TERRAIN_TUNNEL) ++tunnel_pts;
+  }
+  EXPECT_EQ(tunnel_pts, 0) << "Rerouted path must avoid the banned failed tunnel!";
+  EXPECT_GT(max_y, 6.5f) << "Rerouted path must detour via the north open corridor!";
+}
+
+// Stalled outside the tunnel mouth in path-lookahead TUNNEL_DUCK (> 15s) should immediately ban the tunnel,
+// stand up, and reroute via the alternate corridor without unnecessary extra backing up.
+TEST(NavEngineTest, TunnelTimeoutOutsideMouthBansAndReroutesImmediately) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 10.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 10.0f;
+  cfg.tunnel_timeout_s = 15.0f;
+  eng.configure(cfg);
+
+  eng.terrain().createSynthetic(240, 200, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(5.0f, 0.0f, 6.0f, 2.55f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 3.45f, 6.0f, 6.75f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 2.60f, 6.0f, 3.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  // Place robot at x=3.95 (outside full exit margin 5.0 - 0.45 - 0.297 - 0.25 = 4.003, yet within 0.75m lookahead
+  // of tunnel_duck at x=4.55 so path-lookahead puts it into TUNNEL_DUCK!).
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(3.95, 3.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(9.0f, 3.0f);
+  in.has_new_cloud = false;
+
+  NavStepOutput out = eng.step(in);
+  ASSERT_EQ(out.passage_mode, PassageMode::TUNNEL_DUCK);
+  ASSERT_TRUE(eng.terrain().bodyCompletelyOutsideTunnel(
+      3.95f, 3.0f, 0.5f * cfg.costmap.chassis_width_m + cfg.tunnel_exit_hysteresis_m));
+
+  for (int i = 0; i < 155; ++i) {
+    in.now_s += 0.1;
+    out = eng.step(in);
+    if (out.tunnel_timeout_count > 0) break;
+  }
+  ASSERT_EQ(out.tunnel_timeout_count, 1);
+  EXPECT_FALSE(out.tunnel_retreating);
+  EXPECT_EQ(out.passage_mode, PassageMode::FREE_CRUISE);
+  float max_y = -1e9f;
+  for (const auto& pt : out.plan.path) {
+    max_y = std::max(max_y, pt.y());
+    EXPECT_NE(eng.terrain().labelAt(pt.x(), pt.y()), TERRAIN_TUNNEL);
+  }
+  EXPECT_GT(max_y, 6.5f);
+}
+
+// Connected-component tunnel ban must only penalize the single failed tunnel, leaving a second distinct
+// tunnel completely available as the alternate route!
+TEST(NavEngineTest, TunnelBanOnlyAffectsFailedTunnelNotOtherTunnel) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 10.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 10.0f;
+  cfg.tunnel_timeout_s = 15.0f;
+  eng.configure(cfg);
+
+  // Full dividing wall at x in [5.0, 6.0] with TWO separate tunnels:
+  // - South tunnel: y in [2.6, 3.4]
+  // - North tunnel: y in [6.6, 7.4]
+  eng.terrain().createSynthetic(240, 200, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(5.0f, 0.0f, 6.0f, 2.55f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 3.45f, 6.0f, 6.55f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 7.45f, 6.0f, 10.0f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 2.60f, 6.0f, 3.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().setRect(5.0f, 6.60f, 6.0f, 7.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(3.2, 3.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(9.0f, 3.0f);
+  in.has_new_cloud = false;
+  eng.step(in);
+
+  // Fail inside south tunnel (>15s) -> retreat -> exit south tunnel at (3.8, 3.0)
+  in.now_s = 2.0;
+  in.T_odom_gimbal = pose2d(5.4, 3.0, 0.0);
+  NavStepOutput out = eng.step(in);
+  for (int i = 0; i < 160; ++i) {
+    in.now_s += 0.1;
+    out = eng.step(in);
+    if (out.tunnel_retreating) break;
+  }
+  ASSERT_TRUE(out.tunnel_retreating);
+
+  in.now_s += 0.1;
+  in.T_odom_gimbal = pose2d(3.8, 3.0, 0.0);
+  const NavStepOutput rerouted = eng.step(in);
+  EXPECT_FALSE(rerouted.tunnel_retreating);
+  EXPECT_EQ(rerouted.passage_mode, PassageMode::FREE_CRUISE);
+
+  bool used_north_tunnel = false;
+  bool used_south_tunnel = false;
+  for (const auto& pt : rerouted.plan.path) {
+    if (eng.terrain().labelAt(pt.x(), pt.y()) == TERRAIN_TUNNEL) {
+      if (pt.y() > 5.0f) used_north_tunnel = true;
+      else used_south_tunnel = true;
+    }
+  }
+  EXPECT_FALSE(used_south_tunnel) << "Failed south tunnel must be avoided!";
+  EXPECT_TRUE(used_north_tunnel) << "Distinct north tunnel must remain open and be selected as alternate route!";
+}
+
+TEST(NavEngineTest, TunnelTimeoutPausesOnLockOrStaleOdomAndLoadsYamlConfig) {
+  const auto path = std::filesystem::temp_directory_path() / "sentry_nav_tunnel_timeout_cfg.yaml";
+  {
+    std::ofstream ofs(path);
+    ofs << "passage:\n"
+        << "  tunnel_timeout_s: 12.5\n"
+        << "  tunnel_ban_duration_s: 45.0\n"
+        << "  tunnel_ban_cost: 75.0\n"
+        << "  tunnel_retreat_timeout_s: 6.5\n";
+  }
+  NavEngine eng;
+  std::string err;
+  ASSERT_TRUE(eng.loadConfigYaml(path.string(), &err)) << err;
+  EXPECT_NEAR(eng.config().tunnel_timeout_s, 12.5f, 1e-5f);
+  EXPECT_NEAR(eng.config().tunnel_ban_duration_s, 45.0f, 1e-5f);
+  EXPECT_NEAR(eng.config().tunnel_ban_cost, 75.0f, 1e-5f);
+  EXPECT_NEAR(eng.config().tunnel_retreat_timeout_s, 6.5f, 1e-5f);
+  std::filesystem::remove(path);
+
+  // Verify lock / stale odom pauses the tunnel timeout accumulator
+  NavEngineConfig cfg = eng.config();
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 6.0f;
+  cfg.tunnel_timeout_s = 15.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(4.5f, 2.6f, 5.5f, 3.4f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(5.0, 3.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(8.5f, 3.0f);
+  in.has_new_cloud = false;
+  eng.step(in);
+
+  // Accumulate 2.0s normally
+  for (int i = 0; i < 20; ++i) {
+    in.now_s += 0.1;
+    eng.step(in);
+  }
+  // Lock for 20.0s -> must NOT advance tunnel_duck_elapsed_s or trigger timeout!
+  in.emergency_locked = true;
+  in.now_s += 20.0;
+  const NavStepOutput locked_out = eng.step(in);
+  EXPECT_EQ(locked_out.nav_state, "EMERGENCY_LOCKED");
+  EXPECT_LT(locked_out.tunnel_duck_elapsed_s, 3.0f);
+  EXPECT_EQ(locked_out.tunnel_timeout_count, 0);
+
+  // Unlock and step once -> elapsed must stay ~2.0s, NOT jump to 22.0s!
+  in.emergency_locked = false;
+  in.now_s += 0.1;
+  const NavStepOutput resumed = eng.step(in);
+  EXPECT_LT(resumed.tunnel_duck_elapsed_s, 3.0f);
+  EXPECT_FALSE(resumed.tunnel_retreating);
+  EXPECT_EQ(resumed.tunnel_timeout_count, 0);
+}
+
+// End-to-end 50Hz closed-loop kinematic verification:
+// Robot enters tunnel -> physically blocked inside for >15s -> triggers TUNNEL_RETREAT -> backs out under MPPI
+// control while staying ducked -> clears tunnel, bans it, stands up, detours via north corridor, and reaches goal!
+TEST(NavEngineTest, TunnelTimeoutClosedLoopRetreatAndDetourReachesGoal) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 10.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 10.0f;
+  cfg.tunnel_timeout_s = 15.0f;
+  cfg.tunnel_ban_duration_s = 30.0f;
+  cfg.tunnel_ban_cost = 60.0f;
+  eng.configure(cfg);
+
+  eng.terrain().createSynthetic(240, 200, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(5.0f, 0.0f, 6.0f, 2.55f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 3.45f, 6.0f, 6.75f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 2.60f, 6.0f, 3.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  Eigen::Vector2f pos(3.2f, 3.0f);
+  Eigen::Vector2f vel(0.0f, 0.0f);
+  float yaw_b = 0.0f;
+  const float dt = 0.02f;
+  double t = 0.0;
+
+  bool entered_retreat = false;
+  bool stood_up_after_retreat = false;
+  bool reached_goal = false;
+  float max_y_visited = 0.0f;
+  bool stood_up_while_inside_tunnel = false;
+
+  for (int step_i = 0; step_i < 1600; ++step_i) {
+    t += dt;
+    NavStepInput in;
+    in.now_s = t;
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0);
+    in.vel_map = vel;
+    in.yaw_enc_rad = -yaw_b;
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(9.0f, 3.0f);
+    in.has_new_cloud = false;
+
+    const NavStepOutput out = eng.step(in);
+    if (out.tunnel_retreating) entered_retreat = true;
+    if (entered_retreat && !out.tunnel_retreating && out.passage_mode == PassageMode::FREE_CRUISE) {
+      stood_up_after_retreat = true;
+    }
+    if (eng.terrain().labelAt(pos.x(), pos.y()) == TERRAIN_TUNNEL &&
+        out.passage_mode != PassageMode::TUNNEL_DUCK) {
+      stood_up_while_inside_tunnel = true;
+    }
+    if (out.nav_state == "HOLDING_GOAL") {
+      reached_goal = true;
+      break;
+    }
+
+    // Simulate physical blockage inside tunnel (x >= 5.35 blocked from advancing +X) until robot retreats!
+    Eigen::Vector2f cmd_v(out.vx_gimbal, out.vy_gimbal);
+    Eigen::Vector2f next_pos = pos + cmd_v * dt;
+    if (next_pos.y() > 2.4f && next_pos.y() < 3.6f && pos.x() < 5.45f && next_pos.x() > 5.35f) {
+      next_pos.x() = 5.35f;
+      cmd_v.x() = 0.0f;
+    }
+    // Enforce simple wall collision against prior static obstacles
+    if (eng.terrain().labelAt(next_pos.x(), next_pos.y()) != TERRAIN_OBSTACLE) {
+      pos = next_pos;
+      vel = cmd_v;
+    } else {
+      vel.setZero();
+    }
+    yaw_b += out.wr_radps * dt;
+    max_y_visited = std::max(max_y_visited, pos.y());
+  }
+
+  EXPECT_TRUE(entered_retreat) << "Blocked tunnel traversal > 15s must enter TUNNEL_RETREAT!";
+  EXPECT_FALSE(stood_up_while_inside_tunnel) << "Must never stand up while physically under tunnel lintel!";
+  EXPECT_TRUE(stood_up_after_retreat) << "Must stand up into FREE_CRUISE once clear of failed tunnel!";
+  EXPECT_GT(max_y_visited, 6.8f) << "Robot must detour through north alternate corridor after retreat!";
+  EXPECT_TRUE(reached_goal) << "Robot must reach final goal (9.0, 3.0) via alternate route; ended at ("
+                            << pos.x() << ", " << pos.y() << ")";
+}
