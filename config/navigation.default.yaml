@@ -77,6 +77,7 @@ passage:
   tunnel_ban_cost: 60.0           # 失败隧道逐格软代价（确保有替代路时优先绕行，同时远低于静态实墙 5000）
   tunnel_retreat_timeout_s: 8.0   # 过洞超时回退原入口的等待上限 (s)；若入口亦被堵死则自动切换搜索其他洞外安全出口
   slope_exit_hysteresis_m: 0.30   # 离开斜坡区域后的额外空间迟滞 (m)
+  slope_exit_confirm_s: 0.45      # 离开斜坡/窄道对齐前的最小净空驻留时长 (s)，抑制真实雷达单格边界抖动
 
 # ---- 全局 Always-Plan A* ----
 planner:

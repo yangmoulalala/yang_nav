@@ -53,6 +53,10 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
     c.tunnel_duck_margin_m = ps["tunnel_duck_margin_m"].as<float>(0.45f);
     c.tunnel_exit_hysteresis_m = ps["tunnel_exit_hysteresis_m"].as<float>(0.25f);
     c.slope_exit_hysteresis_m = ps["slope_exit_hysteresis_m"].as<float>(0.30f);
+    if (ps["slope_exit_confirm_s"]) {
+      const float v = ps["slope_exit_confirm_s"].as<float>(c.slope_exit_confirm_s);
+      if (std::isfinite(v) && v >= 0.0f) c.slope_exit_confirm_s = v;
+    }
     if (ps["tunnel_timeout_s"]) {
       const float v = ps["tunnel_timeout_s"].as<float>(c.tunnel_timeout_s);
       if (std::isfinite(v) && v > 0.0f) c.tunnel_timeout_s = v;
@@ -143,6 +147,7 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
   if (!cfg_.use_prior_terrain_map || terrain_.empty()) {
     // Pure no-prior mode: never blindly duck, treat 250mm tunnel lintel as solid wall and go around!
     on_slope_context_ = false;
+    slope_clear_since_s_ = -1.0;
     return PassageMode::FREE_CRUISE;
   }
 
@@ -157,7 +162,8 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
   const float eff_slope_lead = in_slope_align ? slope_stay_lead : slope_lead;
   const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
   const float narrow_enter_sd = r_circ + 0.04f;
-  const float narrow_exit_sd = r_circ + 0.08f;
+  // +0.10m half-width hysteresis (>= 2 ESDF cells @ 0.05m) prevents real-LiDAR 1-cell jitter & corridor-override feedback flicker.
+  const float narrow_exit_sd = r_circ + 0.14f;
   const float eff_narrow_sd = in_slope_align ? narrow_exit_sd : narrow_enter_sd;
   const float narrow_min_sd = 0.5f * cfg_.costmap.chassis_width_m - 0.05f;
   const bool costmap_ready = (costmap_.width() > 1 && costmap_.height() > 1);
@@ -319,6 +325,7 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
   }
 
   if (passage_mode_ == PassageMode::TUNNEL_DUCK) {
+    slope_clear_since_s_ = -1.0;
     // Optimistic exit policy (confirmed on real robot where chassis parts partially occlude MID-360):
     // stand up cleanly once NOT entering a tunnel and full chassis footprint has cleared the tunnel zone + hysteresis!
     const float full_margin = 0.5f * cfg_.costmap.chassis_width_m + cfg_.tunnel_exit_hysteresis_m;
@@ -330,7 +337,7 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
         has_tunnel_anchor_ = false;
         return (entering_slope || entering_narrow) ? PassageMode::SLOPE_ALIGN : PassageMode::FREE_CRUISE;
       }
-      if (overhead_clear_since_s_ < 0.0) overhead_clear_since_s_ = now_s;
+      if (overhead_clear_since_s_ < 0.0 || now_s < overhead_clear_since_s_) overhead_clear_since_s_ = now_s;
       if (now_s - overhead_clear_since_s_ >= exit_confirm_s) {
         overhead_clear_since_s_ = -1.0;
         has_tunnel_anchor_ = false;
@@ -344,18 +351,31 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
 
   overhead_clear_since_s_ = -1.0;
   if (entering_tunnel) {
+    slope_clear_since_s_ = -1.0;
     return PassageMode::TUNNEL_DUCK;
   }
   has_tunnel_anchor_ = false;
   if (passage_mode_ == PassageMode::SLOPE_ALIGN) {
     const bool still_narrow = entering_narrow || isTwoSidedNarrow(pos_xy, pos_normal, narrow_exit_sd);
     if (entering_slope || terrain_.inSlopeRegion(pos_xy.x(), pos_xy.y(), cfg_.slope_exit_hysteresis_m) || still_narrow) {
+      slope_clear_since_s_ = -1.0;
       return PassageMode::SLOPE_ALIGN;
     }
+    const double confirm_s = std::max(0.0, static_cast<double>(cfg_.slope_exit_confirm_s));
+    if (confirm_s > 0.0) {
+      if (slope_clear_since_s_ < 0.0 || now_s < slope_clear_since_s_) {
+        slope_clear_since_s_ = now_s;
+      }
+      if (now_s - slope_clear_since_s_ < confirm_s) {
+        return PassageMode::SLOPE_ALIGN;
+      }
+    }
+    slope_clear_since_s_ = -1.0;
     has_slope_anchor_ = false;
     has_narrow_corridor_ = false;
     return PassageMode::FREE_CRUISE;
   }
+  slope_clear_since_s_ = -1.0;
   if (entering_slope || entering_narrow) {
     return PassageMode::SLOPE_ALIGN;
   }
@@ -401,6 +421,60 @@ bool NavEngine::banTunnelNear(const Eigen::Vector2f& seed_xy, double now_s) {
                                     cfg_.tunnel_ban_cost);
 }
 
+bool NavEngine::isCostmapPointClear(float x, float y, float min_sd_m) const {
+  if (!std::isfinite(x) || !std::isfinite(y)) return false;
+  if (costmap_.width() <= 1 || costmap_.height() <= 1) return true;
+  int c = 0, r = 0;
+  if (!costmap_.worldToCell(x, y, c, r)) return false;
+  if (costmap_.isCellStaticBaseOccupied(c, r) || costmap_.isCellOccupied(c, r, false)) return false;
+  return costmap_.planningSignedDistance(x, y, false) >= min_sd_m;
+}
+
+bool NavEngine::isSafeTunnelRetreatAnchor(const Eigen::Vector2f& xy, float margin_m, float min_sd_m) const {
+  if (!xy.allFinite() || terrain_.empty()) return false;
+  const TerrainLabel lab = terrain_.labelAt(xy.x(), xy.y());
+  if (lab == TERRAIN_OBSTACLE || lab == TERRAIN_UNKNOWN) return false;
+  if (!terrain_.bodyCompletelyOutsideTunnel(xy.x(), xy.y(), margin_m)) return false;
+  return isCostmapPointClear(xy.x(), xy.y(), min_sd_m);
+}
+
+bool NavEngine::selectTunnelRetreatTarget(const Eigen::Vector2f& pos_xy,
+                                          float full_exit_margin,
+                                          Eigen::Vector2f& out_xy,
+                                          const Eigen::Vector2f* avoid_xy,
+                                          float avoid_radius_m) const {
+  const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
+  const float r_inscribed = 0.5f * cfg_.costmap.chassis_width_m;
+  const float spin_clear_sd = r_circ + 0.05f;
+  const float body_clear_sd = r_inscribed + 0.03f;
+
+  // Tier 1: Prefer the recorded pre-entry anchor when still spin-clear & unblocked in the live costmap.
+  if (!avoid_xy && has_tunnel_entry_safe_ && tunnel_entry_safe_xy_.allFinite() &&
+      (tunnel_entry_safe_xy_ - pos_xy).norm() <= 6.0f &&
+      isSafeTunnelRetreatAnchor(tunnel_entry_safe_xy_, full_exit_margin, r_circ + 0.03f)) {
+    out_xy = tunnel_entry_safe_xy_;
+    return true;
+  }
+
+  // Tier 2: Connected BFS to nearest outside-tunnel cell with full spin-clear ESDF margin (guarantees plan=OK).
+  if (terrain_.findNearestSafeOutsideTunnel(
+          pos_xy.x(), pos_xy.y(), full_exit_margin + 0.15f, 8.0f, out_xy, avoid_xy, avoid_radius_m,
+          [this, spin_clear_sd](float wx, float wy) { return isCostmapPointClear(wx, wy, spin_clear_sd); })) {
+    return true;
+  }
+
+  // Tier 3: Relax to inscribed-body clearance in tight corridors if no spin-clear cell exists within 8m.
+  if (terrain_.findNearestSafeOutsideTunnel(
+          pos_xy.x(), pos_xy.y(), full_exit_margin + 0.15f, 8.0f, out_xy, avoid_xy, avoid_radius_m,
+          [this, body_clear_sd](float wx, float wy) { return isCostmapPointClear(wx, wy, body_clear_sd); })) {
+    return true;
+  }
+
+  // Tier 4: Terrain-only BFS fallback.
+  return terrain_.findNearestSafeOutsideTunnel(
+      pos_xy.x(), pos_xy.y(), full_exit_margin + 0.15f, 8.0f, out_xy, avoid_xy, avoid_radius_m);
+}
+
 void NavEngine::resetStuckState() {
   stuck_anchor_s_ = -1.0;
   escape_until_s_ = -1.0;
@@ -434,6 +508,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     out.detail = "WebUI control lock active";
     out.passage_mode = passage_mode_;
     last_tunnel_tick_s_ = -1.0;
+    slope_clear_since_s_ = -1.0;
     resetStuckState();
     syncTunnelTelemetry();
     return out;
@@ -458,6 +533,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     last_plan_.path.clear();
     last_replan_s_ = -1e9;
     last_tunnel_tick_s_ = -1.0;
+    slope_clear_since_s_ = -1.0;
     resetStuckState();
     syncTunnelTelemetry();
     return out;
@@ -473,16 +549,6 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   if (!has_prior_terrain) {
     resetTunnelTimeoutState(true);
     has_last_outside_tunnel_ = false;
-  }
-
-  // Track the latest safe pose strictly outside any tunnel duck+hysteresis zone as the retreat anchor.
-  if (has_prior_terrain && passage_mode_ != PassageMode::TUNNEL_DUCK && !tunnel_retreating_) {
-    const TerrainLabel pos_lab = terrain_.labelAt(pos_xy.x(), pos_xy.y());
-    if (pos_lab != TERRAIN_OBSTACLE && pos_lab != TERRAIN_UNKNOWN &&
-        terrain_.bodyCompletelyOutsideTunnel(pos_xy.x(), pos_xy.y(), full_exit_margin + 0.15f)) {
-      last_outside_tunnel_xy_ = pos_xy;
-      has_last_outside_tunnel_ = true;
-    }
   }
 
   // 1. Update single top-level hysteretic passage mode
@@ -511,6 +577,15 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
                   in.cloud_in_gimbal, &terrain_, cfg_.use_prior_terrain_map, duck,
                   in.has_new_cloud, in.has_cloud_pose ? &in.T_odom_gimbal_cloud : nullptr,
                   in.sensor_origin_in_gimbal, allow_corridor_override);
+
+  // Track the latest spin-clear pose strictly outside any tunnel duck+hysteresis zone as the retreat anchor.
+  if (has_prior_terrain && passage_mode_ != PassageMode::TUNNEL_DUCK && !tunnel_retreating_) {
+    const float r_circ_anchor = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
+    if (isSafeTunnelRetreatAnchor(pos_xy, full_exit_margin + 0.15f, r_circ_anchor + 0.05f)) {
+      last_outside_tunnel_xy_ = pos_xy;
+      has_last_outside_tunnel_ = true;
+    }
+  }
 
   // 3. Continuous state-stream servoing: ALWAYS track latest finite goal_xy (including (0,0)!)
   if (!in.has_goal || !in.goal_xy.allFinite()) {
@@ -585,8 +660,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
                  (in.now_s - tunnel_retreat_started_s_) >= static_cast<double>(cfg_.tunnel_retreat_timeout_s)) {
         // Entry mouth is also blocked during retreat: look for any other connected safe tunnel exit to avoid deadlock.
         Eigen::Vector2f alt_xy;
-        if (terrain_.findNearestSafeOutsideTunnel(pos_xy.x(), pos_xy.y(), full_exit_margin + 0.15f, 8.0f,
-                                                  alt_xy, &tunnel_retreat_xy_, 1.2f)) {
+        if (selectTunnelRetreatTarget(pos_xy, full_exit_margin, alt_xy, &tunnel_retreat_xy_, 1.2f)) {
           tunnel_retreat_xy_ = alt_xy;
           tunnel_retreat_tried_alt_ = true;
           resetStuckState();
@@ -619,25 +693,10 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
           last_replan_s_ = -1e9;
           just_finished_tunnel_retreat = true;
         } else {
-          // Still inside tunnel/duck zone: back out to the pre-entry safe point while staying ducked,
+          // Still inside tunnel/duck zone: back out to a spin-clear safe point outside the tunnel while staying ducked,
           // then ban this tunnel once clear so A* cannot choose to push forward through the failed tunnel!
           Eigen::Vector2f retreat_xy;
-          bool have_retreat = false;
-          if (has_tunnel_entry_safe_ && tunnel_entry_safe_xy_.allFinite() &&
-              (tunnel_entry_safe_xy_ - pos_xy).norm() <= 6.0f &&
-              terrain_.bodyCompletelyOutsideTunnel(tunnel_entry_safe_xy_.x(), tunnel_entry_safe_xy_.y(),
-                                                   full_exit_margin)) {
-            const TerrainLabel rlab = terrain_.labelAt(tunnel_entry_safe_xy_.x(), tunnel_entry_safe_xy_.y());
-            if (rlab != TERRAIN_OBSTACLE && rlab != TERRAIN_UNKNOWN) {
-              retreat_xy = tunnel_entry_safe_xy_;
-              have_retreat = true;
-            }
-          }
-          if (!have_retreat) {
-            have_retreat = terrain_.findNearestSafeOutsideTunnel(
-                pos_xy.x(), pos_xy.y(), full_exit_margin + 0.15f, 8.0f, retreat_xy);
-          }
-          if (!have_retreat) {
+          if (!selectTunnelRetreatTarget(pos_xy, full_exit_margin, retreat_xy)) {
             const float ax = terrain_.axisAt(pos_xy.x(), pos_xy.y());
             retreat_xy = pos_xy - Eigen::Vector2f(std::cos(ax), std::sin(ax)) * 1.5f;
           }

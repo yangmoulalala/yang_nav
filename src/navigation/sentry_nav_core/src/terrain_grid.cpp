@@ -327,7 +327,8 @@ bool TerrainGrid::findNearestSafeOutsideTunnel(float from_x, float from_y,
                                                float max_search_radius_m,
                                                Eigen::Vector2f& out_xy,
                                                const Eigen::Vector2f* avoid_xy,
-                                               float avoid_radius_m) const {
+                                               float avoid_radius_m,
+                                               const std::function<bool(float, float)>& extra_accept) const {
   if (empty() || !std::isfinite(from_x) || !std::isfinite(from_y)) return false;
 
   int sc = 0, sr = 0;
@@ -351,6 +352,7 @@ bool TerrainGrid::findNearestSafeOutsideTunnel(float from_x, float from_y,
       const float ady = wy - avoid_xy->y();
       if (adx * adx + ady * ady < avoid_r2) return false;
     }
+    if (extra_accept && !extra_accept(wx, wy)) return false;
     return true;
   };
 

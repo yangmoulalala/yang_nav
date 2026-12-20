@@ -2,6 +2,7 @@
 
 #include <Eigen/Core>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -62,13 +63,15 @@ public:
                                     float dilate_margin_m,
                                     std::vector<Eigen::Vector2f>& out_points) const;
   /// BFS over passable terrain cells from (from_x, from_y) to find the nearest connected world point
-  /// satisfying bodyCompletelyOutsideTunnel(..., extra_margin_m). Optionally avoids a blocked exit point.
+  /// satisfying bodyCompletelyOutsideTunnel(..., extra_margin_m) and optional extra_accept(wx, wy).
+  /// Optionally avoids a blocked exit point.
   bool findNearestSafeOutsideTunnel(float from_x, float from_y,
                                     float extra_margin_m,
                                     float max_search_radius_m,
                                     Eigen::Vector2f& out_xy,
                                     const Eigen::Vector2f* avoid_xy = nullptr,
-                                    float avoid_radius_m = 0.0f) const;
+                                    float avoid_radius_m = 0.0f,
+                                    const std::function<bool(float, float)>& extra_accept = {}) const;
   /// Strictly TERRAIN_SLOPE only (steps/fly_slope/undulation do not require chassis yaw alignment).
   bool inSlopeRegion(float x, float y, float margin_m = 0.0f) const;
   /// Fetch dir_rad of the nearest TERRAIN_SLOPE cell within margin_m (returns false if none found).

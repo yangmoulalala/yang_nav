@@ -2820,3 +2820,122 @@ TEST(NavEngineTest, TunnelTimeoutClosedLoopRetreatAndDetourReachesGoal) {
   EXPECT_TRUE(reached_goal) << "Robot must reach final goal (9.0, 3.0) via alternate route; ended at ("
                             << pos.x() << ", " << pos.y() << ")";
 }
+
+// Regression from RMUL 3V3 real_car_bag replay:
+// 1) Two-sided narrow corridor hysteresis (+0.10m = 2 ESDF cells) + 0.45s exit dwell timer must eliminate
+//    10Hz real-LiDAR boundary chatter between SLOPE_ALIGN and FREE_CRUISE.
+TEST(NavEngineTest, NarrowCorridorHysteresisAndDwellRejectLidarJitter) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.slope_exit_confirm_s = 0.45f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(200, 160, 0.05f, 0.0f, 0.0f);
+  // Two-sided narrow chute spanning full arena width at x in [3.5, 5.5], y in [3.58, 4.42] (0.84m wide < 2*(0.42+0.04)=0.92m).
+  tg.setRect(3.5f, 0.0f, 5.5f, 3.58f, TERRAIN_OBSTACLE, 0.0f, 0.0f, 0.0f);
+  tg.setRect(3.5f, 4.42f, 5.5f, 8.0f, TERRAIN_OBSTACLE, 0.0f, 0.0f, 0.0f);
+
+  // 1. Approach mouth at x=2.90, y=4.00 with goal through chute -> must enter SLOPE_ALIGN
+  NavStepOutput out;
+  for (int i = 0; i < 6; ++i) {
+    NavStepInput in;
+    in.now_s = 1.0 + i * 0.05;
+    in.T_odom_gimbal = pose2d(2.90, 4.00, 0.0);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(7.0f, 4.0f);
+    in.has_new_cloud = false;
+    out = eng.step(in);
+  }
+  ASSERT_EQ(out.passage_mode, PassageMode::SLOPE_ALIGN);
+
+  // 2. Brief boundary jitter (e.g. 0.25s clear pulse < 0.45s confirm_s) must NOT flicker back to FREE_CRUISE
+  int flickers = 0;
+  for (int i = 0; i < 12; ++i) {
+    NavStepInput in;
+    in.now_s = 1.35 + i * 0.05;
+    // Oscillate around the lookahead boundary: 5 ticks clear (0.25s), then back inside
+    const float x = (i < 5) ? 1.50f : 2.90f;
+    in.T_odom_gimbal = pose2d(x, 4.00, 0.0);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(7.0f, 4.0f);
+    in.has_new_cloud = false;
+    out = eng.step(in);
+    if (out.passage_mode != PassageMode::SLOPE_ALIGN) ++flickers;
+  }
+  EXPECT_EQ(flickers, 0) << "Brief <0.45s clear glitches at narrow-chute mouth must not chatter SLOPE_ALIGN!";
+
+  // 3. Sustained open-space driving (>= 0.55s > 0.45s) must cleanly exit back to FREE_CRUISE
+  for (int i = 0; i < 12; ++i) {
+    NavStepInput in;
+    in.now_s = 2.00 + i * 0.05;
+    in.T_odom_gimbal = pose2d(1.20, 4.00, 0.0);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(1.20f, 1.0f);
+    in.has_new_cloud = false;
+    out = eng.step(in);
+  }
+  EXPECT_EQ(out.passage_mode, PassageMode::FREE_CRUISE)
+      << "Sustained open-space dwell (>0.45s) must exit SLOPE_ALIGN cleanly!";
+}
+
+// Regression from RMUL 3V3 real_car_bag Test 5:
+// If robot hugged an outer wall (sd < r_circ) right before entering a tunnel, TUNNEL_RETREAT must reject
+// that wall-hugging cell and pick a connected spin-clear outside-tunnel retreat point (plan.status == "OK").
+TEST(NavEngineTest, TunnelRetreatRejectsWallHuggingAnchorForSpinClearExit) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 8.0f;
+  cfg.arena_width_m = 12.0f;
+  cfg.costmap.arena_length_m = 8.0f;
+  cfg.costmap.arena_width_m = 12.0f;
+  cfg.tunnel_timeout_s = 5.0f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(160, 240, 0.05f, 0.0f, 0.0f);
+  // Outer left arena wall along x in [0.0, 0.25]
+  tg.setRect(0.0f, 0.0f, 0.25f, 12.0f, TERRAIN_OBSTACLE, 0.0f, 0.0f, 0.0f);
+  // Pillar to the right of Tunnel #1 at x in [1.10, 2.20], y in [3.10, 3.90]
+  tg.setRect(1.10f, 3.10f, 2.20f, 3.90f, TERRAIN_OBSTACLE, 0.0f, 0.0f, 0.0f);
+  // Tunnel #1 along x in [0.30, 1.05], y in [3.10, 3.90]
+  tg.setRect(0.30f, 3.10f, 1.05f, 3.90f, TERRAIN_TUNNEL, 0.0f, 0.25f, static_cast<float>(M_PI * 0.5));
+  tg.rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  tg.rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  // 1. Robot starts hugging left outer wall at (0.45, 5.20): only 0.20m from wall (sd=0.20 < r_circ=0.42m!)
+  for (int i = 0; i < 4; ++i) {
+    NavStepInput in;
+    in.now_s = 0.5 + i * 0.05;
+    in.T_odom_gimbal = pose2d(0.45, 5.20, 0.0);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(0.65f, 1.50f);
+    in.has_new_cloud = false;
+    eng.step(in);
+  }
+
+  // 2. Robot moves into Tunnel #1 at (0.65, 3.70) and stalls past tunnel_timeout_s (5.0s)
+  NavStepOutput out;
+  for (int i = 0; i <= 260; ++i) {
+    NavStepInput in;
+    in.now_s = 1.0 + i * 0.02;
+    in.T_odom_gimbal = pose2d(0.65, 3.70, 0.0);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(0.65f, 1.50f);
+    in.has_new_cloud = false;
+    out = eng.step(in);
+    if (out.tunnel_retreating) break;
+  }
+  ASSERT_TRUE(out.tunnel_retreating);
+  EXPECT_EQ(out.nav_state, "TUNNEL_RETREAT");
+  EXPECT_FALSE(out.plan.goal_in_obstacle)
+      << "Retreat target must not land in a wall-hugging obstacle-margin cell! status=" << out.plan.status
+      << " eff_goal=(" << out.plan.effective_goal.x() << ", " << out.plan.effective_goal.y() << ")";
+  EXPECT_EQ(out.plan.status, "OK");
+  EXPECT_GT(out.plan.effective_goal.x(), 0.65f)
+      << "Retreat target should step clear of the left wall (x<=0.25) with full spin clearance!";
+}

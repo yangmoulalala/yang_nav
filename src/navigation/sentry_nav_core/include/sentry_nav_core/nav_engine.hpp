@@ -35,6 +35,7 @@ struct NavEngineConfig {
   float tunnel_ban_cost = 60.0f;           // Per-cell soft penalty (~60x detour ratio, strictly below static wall 5000)
   float tunnel_retreat_timeout_s = 8.0f;   // Fallback switch to alternate safe exit if retreat mouth is also blocked
   float slope_exit_hysteresis_m = 0.30f;
+  float slope_exit_confirm_s = 0.45f;      // Minimum clear dwell time before exiting SLOPE_ALIGN (rejects real-LiDAR 1-cell jitter)
   float xy_goal_tolerance_m = 0.15f;
   float reacquire_distance_m = 0.25f;
   float replan_period_s = 0.20f;
@@ -161,6 +162,13 @@ private:
   void onEnterTunnelDuck(double now_s);
   void resetTunnelTimeoutState(bool clear_retreat = true);
   bool banTunnelNear(const Eigen::Vector2f& seed_xy, double now_s);
+  bool isCostmapPointClear(float x, float y, float min_sd_m) const;
+  bool isSafeTunnelRetreatAnchor(const Eigen::Vector2f& xy, float margin_m, float min_sd_m) const;
+  bool selectTunnelRetreatTarget(const Eigen::Vector2f& pos_xy,
+                                 float full_exit_margin,
+                                 Eigen::Vector2f& out_xy,
+                                 const Eigen::Vector2f* avoid_xy = nullptr,
+                                 float avoid_radius_m = 0.0f) const;
   void resetStuckState();
 
   NavEngineConfig cfg_;
@@ -184,8 +192,9 @@ private:
   double last_replan_s_ = -1e9;
   PlanResult last_plan_;
 
-  // Gate B overhead clearance persistence timer
+  // Gate B overhead clearance & SLOPE_ALIGN exit persistence timers
   double overhead_clear_since_s_ = -1.0;
+  double slope_clear_since_s_ = -1.0;
 
   // Tunnel traversal timeout & retreat-then-reroute state
   bool has_last_outside_tunnel_ = false;
