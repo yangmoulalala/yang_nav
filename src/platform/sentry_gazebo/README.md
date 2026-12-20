@@ -25,6 +25,8 @@ ros2 run sentry_gazebo teleop                        # 终端 2
 | `uwb` | `true` | 仅 RMUC 发布裁判系统 UWB |
 | `gimbal_yaw_offset` | `0.0` | 与真车相同的 MCU +X 安装偏角，rad；不是关节角 |
 | `chassis` | `true` | MCU 速度接口；仅传感器专项回归用 `false` 并直接控制物理底盘 |
+| `dynamic_obstacles` | `auto` | Gazebo 动态巡逻障碍物：`auto`（读取 `config/sim.yaml`，默认开启） / `true` / `false` |
+| `sim_config` | 空 | 可选 `config/sim.yaml` 路径，覆盖动态障碍物开关、速度倍率或自定义轨迹 |
 | `generated_dir` | `$SENTRY_GAZEBO_GEN` 或 `/tmp/sentry_gazebo_generated` | 自动生成的 world 和资源环境 |
 
 ## 速度、底盘旋转与云台
@@ -70,6 +72,24 @@ map → lio_odom → gimbal_nav → yaw_link → mid360_link → mid360_imu_link
 
 Gazebo 使用作用域传感器 frame 名；launch 为它们发布到对应数据坐标系的恒等别名，MID-360 的 IMU 别名父帧为 `mid360_imu_link`。雷达点云是均匀光栅，未命中的射线可能含 inf，不能等同于真机逐点时序。IMU 陀螺噪声标准差 0.002 rad/s，加速度噪声 0.02 m/s²。车体视觉通过 visibility mask 从雷达回波排除。
 
+## 动态障碍物（往返巡逻敌车）
+
+默认开启（`dynamic_obstacles:=auto`，读取 `config/sim.yaml` 中的 `dynamic_obstacles.enabled: true`）。`sdf_builder.py` 会按场地在平坦通道中生成带实体碰撞盒与 `gpu_lidar` 可见外观的敌车模型（RMUL 默认 3 台、RMUC 默认 4 台，尺寸 `0.48×0.48×0.42m`），由 `dynamic_obstacles_sim` 节点通过 Gazebo `VelocityControl` + `PosePublisher` 闭环往返巡逻；哨兵完全通过真实 3D 激光点云实时感知并避让，不泄露任何真值给定位/导航。
+
+运行时可通过话题热控或诊断：
+
+```bash
+# 暂停 / 恢复 / 调速（无需重启 Gazebo）
+ros2 topic pub --once /sim/dynamic_obstacles/command_json std_msgs/msg/String '{data: "{\"action\":\"pause\"}"}'
+ros2 topic pub --once /sim/dynamic_obstacles/command_json std_msgs/msg/String '{data: "{\"action\":\"resume\"}"}'
+ros2 topic pub --once /sim/dynamic_obstacles/command_json std_msgs/msg/String '{data: "{\"action\":\"set_speed_scale\",\"scale\":1.5}"}'
+
+# 查看障碍物实时位姿诊断（仅 /sim/*，不进入导航）
+ros2 topic echo /sim/dynamic_obstacles_json
+```
+
+关闭动态障碍物时传入 `dynamic_obstacles:=false`（或在 `config/sim.yaml` 将 `dynamic_obstacles.enabled` 设为 `false`）。
+
 ## 物理模型与 UWB
 
 四个全向轮采用 URDF 位置和轴向，Gazebo 内置 MecanumDrive 通过轮地接触驱动。轮子使用球形碰撞和单向摩擦，底盘使用简化盒体，云台使用受控旋转关节，视觉保留 CAD 网格。轮子有垂直弹簧阻尼，避免四轮刚性接触使单个对角方向失去牵引。这些近似不代表真车速度响应已标定。
@@ -88,4 +108,4 @@ ROS_DOMAIN_ID=168 python3 tools/nav_regress/framework_accept.py --out /tmp/nav_a
 
 WSL 有多块显卡时，非交互 shell 显式设置 `MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA`，可用 `glxinfo -B` 检查渲染器。软件渲染会降低实时率与传感器频率。不要在同一 ROS domain/Gazebo partition 启动重复实例；通过原启动终端或其进程组停止旧实例。
 
-源码职责：`arena_spec.py` 管场地与采样，`sdf_builder.py` 生成物理场景，`prepare_world.py` 管生成资源，`chassis_sim.py` 模拟 MCU 普通接口，`uwb_sim.py` 模拟裁判系统，`bridge.yaml` 维护 Gazebo/ROS 接线。共用定位参数见 `bringup/config/common/`，平台差异见 `bringup/config/sim/`。
+源码职责：`arena_spec.py` 管场地、采样与动态障碍物预设，`sdf_builder.py` 生成物理场景与动态障碍物模型，`prepare_world.py` 管生成资源，`chassis_sim.py` 模拟 MCU 普通接口，`dynamic_obstacles_sim.py` 闭环驱动动态障碍物巡逻，`uwb_sim.py` 模拟裁判系统，`bridge.yaml` 维护 Gazebo/ROS 接线。共用定位参数见 `bringup/config/common/`，平台差异见 `bringup/config/sim/`。

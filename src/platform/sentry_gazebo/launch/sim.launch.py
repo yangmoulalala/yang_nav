@@ -11,6 +11,7 @@ gimbal_nav sensor subtree and turret-frame XY interface as the real robot.
 Physical joint state and actuator topics stay under /sim; ground truth is not
 used by localization. See README.md for topics and simulator controls.
 """
+import json
 import shlex
 import subprocess
 from pathlib import Path
@@ -51,7 +52,31 @@ def build(context):
     # own colour: spawn in that half (point-symmetric field); empty keeps the
     # arena's own spawn (rmul red, rmuc blue)
     team = _str(context, 'team').lower() or sdf_builder.ARENAS[arena]['spawn_team']
-    world = prepare_world.generate(gen, urdf, view=gui, arena=arena, team=team)
+
+    # Dynamic obstacles (moving opponent robots in Gazebo, visible to gpu_lidar + physics):
+    # - launch arg dynamic_obstacles:=true|false|auto ('auto' reads config/sim.yaml, default true)
+    dyn_arg = _str(context, 'dynamic_obstacles').lower()
+    sim_cfg = _str(context, 'sim_config')
+    if not sim_cfg:
+        ws_roots = [Path(__file__).resolve().parents[4], Path.cwd(), Path('/home/yang/yang_nav')]
+        for root in ws_roots:
+            for name in ('sim.yaml', 'sim.default.yaml'):
+                candidate = root / 'config' / name
+                if candidate.is_file():
+                    sim_cfg = str(candidate)
+                    break
+            if sim_cfg:
+                break
+    cfg_enabled, cfg_obstacles = A.load_dynamic_obstacles(arena=arena, config_path=sim_cfg or None)
+    if dyn_arg in ('0', 'false', 'no', 'off'):
+        dyn_obstacles = []
+    elif dyn_arg in ('1', 'true', 'yes', 'on'):
+        dyn_obstacles = cfg_obstacles
+    else:
+        dyn_obstacles = cfg_obstacles if cfg_enabled else []
+
+    world = prepare_world.generate(gen, urdf, view=gui, arena=arena, team=team,
+                                   dynamic_obstacles=dyn_obstacles)
 
     actions = []
     for key, value in gz_environment(gen).items():
@@ -86,6 +111,20 @@ def build(context):
     if _bool(context, 'chassis'):
         actions.append(Node(package='sentry_gazebo', executable='chassis_sim', output='screen',
                             parameters=[{'use_sim_time': True, 'gimbal_yaw_offset': offset}]))
+
+    if dyn_obstacles:
+        actions.append(Node(
+            package='sentry_gazebo',
+            executable='dynamic_obstacles_sim',
+            name='dynamic_obstacles_sim',
+            output='screen',
+            parameters=[{
+                'use_sim_time': True,
+                'arena': arena,
+                'sim_config': sim_cfg,
+                'obstacles_json': json.dumps(dyn_obstacles),
+            }],
+        ))
 
     # gz stamps sensor messages with its scoped name
     # ("sentry/mid360_link/mid360_lidar") and SDFormat 1.9 has no gz_frame_id to
@@ -136,6 +175,11 @@ def generate_launch_description():
                               description='own colour red|blue: spawn in that half and report '
                                           'it on /uwb_pose/team (default: the arena spawn, '
                                           'rmul red / rmuc blue)'),
+        DeclareLaunchArgument('dynamic_obstacles', default_value='auto',
+                              description='spawn moving opponent-robot dynamic obstacles: '
+                                          'auto (from sim.yaml, default true) | true | false'),
+        DeclareLaunchArgument('sim_config', default_value='',
+                              description='optional path to config/sim.yaml for dynamic obstacle overrides'),
         DeclareLaunchArgument('generated_dir', default_value='',
                               description='where to write the generated world '
                                           '(default: $SENTRY_GAZEBO_GEN or '

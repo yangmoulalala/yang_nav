@@ -19,11 +19,12 @@ from sentry_gazebo import sdf_builder
 from sentry_gazebo.launch_utils import generated_dir, gz_environment, urdf_path
 
 
-def generate(gen_root, urdf, view=False, arena='rmul', team=None):
+def generate(gen_root, urdf, view=False, arena='rmul', team=None, dynamic_obstacles=None):
     """Write the world plus its mesh shim; return the world path.
 
     ``view=True`` adds the two PointCloud panels to the Gazebo GUI.
     ``arena`` is 'rmul' (default, ``rmul_2027.sdf``) or 'rmuc' (``rmuc_2027.sdf``).
+    ``dynamic_obstacles`` is an optional sequence of normalized obstacle dicts.
     """
     gen_root = Path(gen_root)
     urdf = Path(urdf)
@@ -43,9 +44,13 @@ def generate(gen_root, urdf, view=False, arena='rmul', team=None):
         link.symlink_to((urdf.parent.parent / 'meshes').resolve(), target_is_directory=True)
 
     world = gen_root / ('%s.sdf' % sdf_builder.ARENAS[arena]['world'])
-    world.write_text(sdf_builder.build(str(urdf), view=view, arena=arena, team=team), encoding='utf-8')
+    world.write_text(
+        sdf_builder.build(str(urdf), view=view, arena=arena, team=team,
+                          dynamic_obstacles=dynamic_obstacles),
+        encoding='utf-8')
     write_env_script(gen_root / 'env.sh')
-    print('[sentry_gazebo] generated %s in %s (urdf %s)' % (world.name, gen_root, urdf))
+    print('[sentry_gazebo] generated %s in %s (urdf %s, dyn_obs=%d)'
+          % (world.name, gen_root, urdf, len(dynamic_obstacles or ())))
     return world
 
 

@@ -17,6 +17,12 @@ chassis_sim:
   free_spin_rpm: 120.0            # 自由小陀螺转速 (RPM)
   deform_duration_s: 0.9          # 过洞机械压低耗时 (s)
 
+# Gazebo 3D 物理动态障碍物（往返巡逻敌车，实机 gpu_lidar 真实扫出 + 物理碰撞）
+# 启动参数 dynamic_obstacles:=true|false|auto 可临时覆盖；如需自定义轨迹可配置 arenas.rmul / arenas.rmuc
+dynamic_obstacles:
+  enabled: true                   # Gazebo 仿真默认生成动态障碍物
+  speed_scale: 1.0                # 全局巡逻速度倍率（支持运行时 /sim/dynamic_obstacles/command_json 热调）
+
 scenarios:
   spawn_noise: [0.20, -0.15, 0.12]   # 随机手摆误差 [dx_m, dy_m, dyaw_rad]
   inject_drift_m: [0.35, -0.25]      # 抗漂移过洞压力测试注入漂移 (m)

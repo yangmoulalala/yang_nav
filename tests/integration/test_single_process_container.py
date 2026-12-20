@@ -29,6 +29,7 @@ def main() -> int:
         "mode:=gazebo",
         "launch_gazebo:=true",
         "gui:=false",
+        "dynamic_obstacles:=false",
         "auto_record:=true",
         f"session_dir:={tmp_session}",
     ]

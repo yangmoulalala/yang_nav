@@ -331,3 +331,174 @@ def box_mu(name):
     """Friction coefficient of an arena box (currently the same for all)."""
     return PERIMETER_MU
 
+
+# ---------------------------------------------------------------------------
+# Dynamic Obstacles (moving RoboMaster opponent robots in Gazebo)
+# ---------------------------------------------------------------------------
+# Standard opponent chassis footprint (m): squarely inside MID-360 obstacle band
+# z in [0.06, 0.21]m and visible in Gazebo GUI with distinct team/amber styling.
+DYNAMIC_OBSTACLE_SIZE = (0.48, 0.48, 0.42)
+DYNAMIC_OBSTACLE_MASS = 80.0
+DYNAMIC_OBSTACLE_POSE_RATE = 30.0
+
+# Verified collision-free, flat-floor patrol presets per arena (world frame):
+# - RMUL (12 x 8 m, z=0.01): clear of red/blue highlands, spawns, and walls by >= 1.1 m
+# - RMUC (28 x 16 m centred on origin, z=0.28..0.30): verified 0-wall flat lanes on field_collision.stl
+DYNAMIC_OBSTACLES = {
+    'rmul': (
+        {
+            'name': 'dyn_obs_center',
+            'waypoints': ((5.9, 1.5), (6.1, 6.5)),
+            'floor_z': 0.01,
+            'speed': 0.85,
+            'pause_s': 0.5,
+            'size': DYNAMIC_OBSTACLE_SIZE,
+            'rgba': (0.95, 0.42, 0.10, 1.0),
+        },
+        {
+            'name': 'dyn_obs_south',
+            'waypoints': ((1.6, 1.5), (4.8, 1.5)),
+            'floor_z': 0.01,
+            'speed': 0.75,
+            'pause_s': 0.6,
+            'size': DYNAMIC_OBSTACLE_SIZE,
+            'rgba': (0.18, 0.62, 0.95, 1.0),
+        },
+        {
+            'name': 'dyn_obs_north',
+            'waypoints': ((10.4, 6.5), (7.2, 6.5)),
+            'floor_z': 0.01,
+            'speed': 0.75,
+            'pause_s': 0.6,
+            'size': DYNAMIC_OBSTACLE_SIZE,
+            'rgba': (0.92, 0.22, 0.28, 1.0),
+        },
+    ),
+    'rmuc': (
+        {
+            'name': 'dyn_obs_blue_front',
+            'waypoints': ((-5.5, -2.5), (-5.5, 2.2)),
+            'floor_z': 0.30,
+            'speed': 0.90,
+            'pause_s': 0.5,
+            'size': DYNAMIC_OBSTACLE_SIZE,
+            'rgba': (0.95, 0.42, 0.10, 1.0),
+        },
+        {
+            'name': 'dyn_obs_red_front',
+            'waypoints': ((5.5, 2.5), (5.5, -2.2)),
+            'floor_z': 0.30,
+            'speed': 0.90,
+            'pause_s': 0.5,
+            'size': DYNAMIC_OBSTACLE_SIZE,
+            'rgba': (0.92, 0.22, 0.28, 1.0),
+        },
+        {
+            'name': 'dyn_obs_blue_south',
+            'waypoints': ((-9.8, -2.6), (-6.4, -2.6)),
+            'floor_z': 0.28,
+            'speed': 0.75,
+            'pause_s': 0.6,
+            'size': DYNAMIC_OBSTACLE_SIZE,
+            'rgba': (0.18, 0.62, 0.95, 1.0),
+        },
+        {
+            'name': 'dyn_obs_red_north',
+            'waypoints': ((9.8, 2.6), (6.4, 2.6)),
+            'floor_z': 0.28,
+            'speed': 0.75,
+            'pause_s': 0.6,
+            'size': DYNAMIC_OBSTACLE_SIZE,
+            'rgba': (0.96, 0.72, 0.16, 1.0),
+        },
+    ),
+}
+
+
+def dyn_obs_cmd_topic(name):
+    """Gazebo VelocityControl topic for one dynamic obstacle model."""
+    return '/sim/dyn_obs/%s/cmd_vel' % name
+
+
+def dyn_obs_pose_topic(name):
+    """Gazebo PosePublisher ground-truth topic for one dynamic obstacle model."""
+    return '/model/%s/pose' % name
+
+
+def normalize_dynamic_obstacles(raw_list, default_floor_z=0.01, speed_scale=1.0):
+    """Validate and normalize a sequence of dynamic obstacle dicts."""
+    out = []
+    seen = set()
+    scale = max(0.0, float(speed_scale))
+    for idx, item in enumerate(raw_list or ()):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get('name') or ('dyn_obs_%d' % idx)).strip()
+        if not name or name in seen:
+            continue
+        wps = []
+        for wp in (item.get('waypoints') or ()):
+            if isinstance(wp, (list, tuple)) and len(wp) >= 2:
+                x, y = float(wp[0]), float(wp[1])
+                if math.isfinite(x) and math.isfinite(y):
+                    wps.append((x, y))
+        if not wps and 'x' in item and 'y' in item:
+            x, y = float(item['x']), float(item['y'])
+            if math.isfinite(x) and math.isfinite(y):
+                wps.append((x, y))
+        if not wps:
+            continue
+        sz = item.get('size', DYNAMIC_OBSTACLE_SIZE)
+        size = (float(sz[0]), float(sz[1]), float(sz[2]))
+        rgba_raw = item.get('rgba', (0.95, 0.42, 0.10, 1.0))
+        rgba = tuple(float(c) for c in rgba_raw[:4])
+        if len(rgba) < 4:
+            rgba = rgba + (1.0,) * (4 - len(rgba))
+        speed = max(0.0, float(item.get('speed', 0.8)) * scale)
+        pause_s = max(0.0, float(item.get('pause_s', 0.5)))
+        floor_z = float(item.get('floor_z', default_floor_z))
+        seen.add(name)
+        out.append({
+            'name': name,
+            'waypoints': tuple(wps),
+            'floor_z': floor_z,
+            'speed': speed,
+            'pause_s': pause_s,
+            'size': size,
+            'rgba': rgba,
+        })
+    return out
+
+
+def load_dynamic_obstacles(arena='rmul', config_path=None):
+    """Load dynamic obstacle specs for ``arena``, honoring optional ``sim.yaml`` overrides.
+
+    Returns ``(enabled, obstacles)``. When ``config_path`` is omitted or has no
+    ``dynamic_obstacles`` section, returns ``(True, default_presets)``.
+    """
+    default_floor = 0.01 if arena == 'rmul' else RMUC_SPAWN_FLOOR_Z
+    presets = DYNAMIC_OBSTACLES.get(arena, ())
+    if not config_path:
+        return True, normalize_dynamic_obstacles(presets, default_floor_z=default_floor)
+    try:
+        from pathlib import Path
+        import yaml
+        p = Path(config_path)
+        if not p.is_file():
+            return True, normalize_dynamic_obstacles(presets, default_floor_z=default_floor)
+        cfg = yaml.safe_load(p.read_text(encoding='utf-8')) or {}
+        dyn_cfg = cfg.get('dynamic_obstacles')
+        if not isinstance(dyn_cfg, dict):
+            return True, normalize_dynamic_obstacles(presets, default_floor_z=default_floor)
+        enabled = bool(dyn_cfg.get('enabled', True))
+        speed_scale = float(dyn_cfg.get('speed_scale', 1.0))
+        arenas_cfg = dyn_cfg.get('arenas')
+        raw = None
+        if isinstance(arenas_cfg, dict) and arena in arenas_cfg and arenas_cfg[arena]:
+            raw = arenas_cfg[arena]
+        if raw is None:
+            raw = presets
+        return enabled, normalize_dynamic_obstacles(raw, default_floor_z=default_floor, speed_scale=speed_scale)
+    except Exception:
+        return True, normalize_dynamic_obstacles(presets, default_floor_z=default_floor)
+

@@ -614,8 +614,66 @@ def robot_model_xml(w, indent, urdf, spawn=None, floor_z=0.0):
     w(indent, '</model>')
 
 
+# --------------------------------------------------------------------------- dynamic obstacles
+def dynamic_obstacle_model_xml(w, indent, obs):
+    """Moving opponent-robot obstacle model (visible to gpu_lidar + full collision).
+
+    Driven by Gazebo's ``VelocityControl`` plugin and closed-loop tracked via
+    ``PosePublisher`` by ``sentry_gazebo/dynamic_obstacles_sim``.
+    """
+    name = obs['name']
+    wps = obs['waypoints']
+    x0, y0 = wps[0]
+    yaw0 = math.atan2(wps[1][1] - y0, wps[1][0] - x0) if len(wps) >= 2 else 0.0
+    sx, sy, sz = obs['size']
+    floor_z = float(obs['floor_z'])
+    rgba = obs['rgba']
+    z0 = floor_z + sz * 0.5
+    chassis_h = sz * 0.62
+    turret_h = sz * 0.38
+    chassis_cz = -sz * 0.5 + chassis_h * 0.5
+    turret_cz = -sz * 0.5 + chassis_h + turret_h * 0.5
+
+    w(indent, '<model name="%s">' % name)
+    w(indent + 2, '<pose>%s %s %s 0 0 %s</pose>' % (n(x0), n(y0), n(z0), n(yaw0)))
+    w(indent + 2, '<link name="body">')
+    w(indent + 4, '<gravity>false</gravity>')
+    # High roll/pitch inertia keeps the obstacle upright under incidental collisions.
+    inertial_xml(w, indent + 4, A.DYNAMIC_OBSTACLE_MASS, 50.0, 50.0, 20.0)
+    # Full-height collision box (no visibility flag restriction -> seen by gpu_lidar & physics)
+    box_xml(w, indent + 4, (0.0, 0.0, 0.0), (sx, sy, sz), (0, 0, 0, 1),
+            'hull_collision', collision=True, mu=0.2)
+    # Visually distinct RoboMaster opponent chassis + dark bumper band + top turret cube
+    box_xml(w, indent + 4, (0.0, 0.0, chassis_cz), (sx, sy, chassis_h), rgba, 'chassis_visual')
+    box_xml(w, indent + 4, (0.0, 0.0, turret_cz), (sx * 0.58, sy * 0.58, turret_h),
+            (0.18, 0.20, 0.24, 1.0), 'turret_visual')
+    # Forward heading bar so patrol direction is immediately clear in Gazebo GUI
+    box_xml(w, indent + 4, (sx * 0.42, 0.0, turret_cz), (sx * 0.28, sy * 0.14, turret_h * 0.35),
+            (0.95, 0.95, 0.95, 1.0), 'barrel_visual')
+    w(indent + 2, '</link>')
+    w(indent + 2, '<plugin filename="gz-sim-velocity-control-system" '
+                  'name="gz::sim::systems::VelocityControl">')
+    w(indent + 4, '<topic>%s</topic>' % A.dyn_obs_cmd_topic(name))
+    w(indent + 4, '<initial_linear>0 0 0</initial_linear>')
+    w(indent + 4, '<initial_angular>0 0 0</initial_angular>')
+    w(indent + 2, '</plugin>')
+    w(indent + 2, '<plugin filename="gz-sim-pose-publisher-system" '
+                  'name="gz::sim::systems::PosePublisher">')
+    w(indent + 4, '<publish_link_pose>false</publish_link_pose>')
+    w(indent + 4, '<publish_sensor_pose>false</publish_sensor_pose>')
+    w(indent + 4, '<publish_collision_pose>false</publish_collision_pose>')
+    w(indent + 4, '<publish_visual_pose>false</publish_visual_pose>')
+    w(indent + 4, '<publish_nested_model_pose>false</publish_nested_model_pose>')
+    w(indent + 4, '<publish_model_pose>true</publish_model_pose>')
+    w(indent + 4, '<use_pose_vector_msg>false</use_pose_vector_msg>')
+    w(indent + 4, '<static_publisher>false</static_publisher>')
+    w(indent + 4, '<update_frequency>%s</update_frequency>' % n(A.DYNAMIC_OBSTACLE_POSE_RATE))
+    w(indent + 2, '</plugin>')
+    w(indent, '</model>')
+
+
 # --------------------------------------------------------------------------- world
-def world_xml(w, urdf, view=False, arena_mesh=True, arena='rmul', team=None):
+def world_xml(w, urdf, view=False, arena_mesh=True, arena='rmul', team=None, dynamic_obstacles=None):
     """Full world SDF.
 
     ``arena``        'rmul' (default, RMUL 3v3 field) or 'rmuc' (RMUC full field)
@@ -711,18 +769,21 @@ def world_xml(w, urdf, view=False, arena_mesh=True, arena='rmul', team=None):
     else:
         arena_model_xml(w, 4, with_visual_mesh=arena_mesh)
     robot_model_xml(w, 4, urdf, spawn=spawn_of(arena, team), floor_z=cfg['floor_z'])
+    for obs in (dynamic_obstacles or ()):
+        dynamic_obstacle_model_xml(w, 4, obs)
     w(2, '</world>')
     w(0, '</sdf>')
 
 
 # --------------------------------------------------------------------------- CLI
-def build(urdf_path, view=False, arena_mesh=True, arena='rmul', team=None):
+def build(urdf_path, view=False, arena_mesh=True, arena='rmul', team=None, dynamic_obstacles=None):
     """Return the complete world SDF for ``urdf_path``."""
     if arena not in ARENAS:
         raise ValueError('unknown arena %r (choose from %s)' % (arena, ', '.join(ARENAS)))
     urdf = Urdf(urdf_path)
     w = W()
-    world_xml(w, urdf, view=view, arena_mesh=arena_mesh, arena=arena, team=team)
+    world_xml(w, urdf, view=view, arena_mesh=arena_mesh, arena=arena, team=team,
+              dynamic_obstacles=dynamic_obstacles)
     return w.text()
 
 

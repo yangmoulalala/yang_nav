@@ -107,11 +107,13 @@ def _build_launch(context):
     if is_gazebo and launch_gazebo:
         gz_share = Path(get_package_share_directory('sentry_gazebo'))
         arena_arg = LaunchConfiguration('arena').perform(context).strip().lower() or _read_arena_name(nav_cfg)
+        dyn_obs_arg = LaunchConfiguration('dynamic_obstacles').perform(context).strip().lower() or 'auto'
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(gz_share / 'launch' / 'sim.launch.py')),
             launch_arguments={
                 'gui': 'true' if gui else 'false',
                 'arena': arena_arg,
+                'dynamic_obstacles': dyn_obs_arg,
             }.items(),
         ))
     elif not is_gazebo:
@@ -235,6 +237,8 @@ def generate_launch_description():
         DeclareLaunchArgument('launch_gazebo', default_value='true', description='Start sentry_gazebo in gazebo mode'),
         DeclareLaunchArgument('gui', default_value='true', description='Show Gazebo 3D GUI window'),
         DeclareLaunchArgument('arena', default_value='', description='rmul | rmuc (auto from navigation.yaml if empty)'),
+        DeclareLaunchArgument('dynamic_obstacles', default_value='auto',
+                              description='moving dynamic obstacles in Gazebo: auto (from sim.yaml) | true | false'),
         DeclareLaunchArgument('lidar', default_value='single', description='single | dual'),
         DeclareLaunchArgument('navigation_config', default_value=str(workspace / 'config' / 'navigation.yaml')),
         DeclareLaunchArgument('hardware_config', default_value=str(workspace / 'config' / 'hardware.yaml')),
