@@ -12,6 +12,7 @@ Supports two clean modes:
     and loads `zlio`, `pnav_localizer`, `sentry_nav_core`, and `chassis_comm` (STM32H723 USB-CDC).
 """
 from datetime import datetime
+import os
 from pathlib import Path
 import subprocess
 import yaml
@@ -214,7 +215,7 @@ def _build_launch(context):
                 f'--storage-preset-profile zstd_fast -d {default_seg_s} -o "{session_dir}/bag" '
                 '/lidar/points /lidar_mid360/imu /livox/imu /localization/odometry '
                 '/localization/status_json /nav/status_json /nav/path /cmd_vel '
-                '/chassis/yaw_mode /chassis/big_yaw /chassis/status_json /tf /tf_static',
+                '/chassis/yaw_mode /chassis/big_yaw /chassis/fold_state /chassis/goal_valid /chassis/status_json /tf /tf_static',
             ],
             output='screen',
         ))
@@ -229,9 +230,17 @@ def generate_launch_description():
 
     default_auto_bag, _ = _read_logging_defaults(workspace)
     default_session = str(workspace / 'logs' / datetime.now().strftime('%Y%m%d_%H%M%S'))
+    default_dds_profile = os.environ.get('FASTRTPS_DEFAULT_PROFILES_FILE') or str(workspace / 'config' / 'fastdds_shm.xml')
+
+    env_actions = [
+        SetEnvironmentVariable('ROS_AUTOMATIC_DISCOVERY_RANGE', os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') or 'SUBNET'),
+        SetEnvironmentVariable('FASTRTPS_DEFAULT_PROFILES_FILE', default_dds_profile),
+    ]
+    if os.environ.get('ROS_LOCALHOST_ONLY') == '1':
+        env_actions.append(SetEnvironmentVariable('ROS_LOCALHOST_ONLY', '0'))
 
     return LaunchDescription([
-        SetEnvironmentVariable('ROS_LOCALHOST_ONLY', '1'),
+        *env_actions,
         DeclareLaunchArgument('mode', default_value='auto', description='gazebo | real | auto'),
         DeclareLaunchArgument('transport', default_value='sim', description='sim | serial (used when mode=auto)'),
         DeclareLaunchArgument('launch_gazebo', default_value='true', description='Start sentry_gazebo in gazebo mode'),

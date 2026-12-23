@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -eo pipefail
-export ROS_LOCALHOST_ONLY=1
 web_workspace=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+unset ROS_LOCALHOST_ONLY
+export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}"
+export FASTRTPS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE:-$web_workspace/config/fastdds_shm.xml}"
 for web_setup in /opt/ros/jazzy/setup.bash "$web_workspace/install/local_setup.bash"; do
   if [[ ! -f "$web_setup" ]]; then
     printf 'Missing %s. Install ROS 2 Jazzy and build the workspace first.\n' "$web_setup" >&2

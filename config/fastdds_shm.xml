@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  yang_nav v2 local-host pure Shared-Memory (SHM) FastDDS profile.
+  - Opens zero network sockets: strictly isolated to the local host on dual-NIC
+    robots (Livox Ethernet + Wi-Fi) without relying on deprecated ROS_LOCALHOST_ONLY=1.
+  - Immune to WSL2 networkingMode=mirrored UDPv4 loopback/firewall drops.
+  - 8 MiB SHM segment handles full-rate PointCloud2 streams without fragmentation.
+-->
+<dds>
+  <profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>yang_nav_shm</transport_id>
+        <type>SHM</type>
+        <segment_size>8388608</segment_size>
+        <port_queue_capacity>1024</port_queue_capacity>
+      </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="yang_nav_shm_participant" is_default_profile="true">
+      <rtps>
+        <useBuiltinTransports>false</useBuiltinTransports>
+        <userTransports>
+          <transport_id>yang_nav_shm</transport_id>
+        </userTransports>
+      </rtps>
+    </participant>
+  </profiles>
+</dds>

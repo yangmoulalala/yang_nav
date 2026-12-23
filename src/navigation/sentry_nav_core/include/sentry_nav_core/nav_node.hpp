@@ -60,6 +60,8 @@ private:
   void onOdom(const nav_msgs::msg::Odometry::SharedPtr msg);
   void onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
   void onYawEnc(const std_msgs::msg::Float32::SharedPtr msg);
+  void onFoldState(const std_msgs::msg::UInt8::SharedPtr msg);
+  void onGoalValid(const std_msgs::msg::Bool::SharedPtr msg);
   void onGoalPoint(const geometry_msgs::msg::PointStamped::SharedPtr msg);
   void onCommandJson(const std_msgs::msg::String::SharedPtr msg);
   void publishTelemetry(const NavStepOutput& out, const Eigen::Vector2f& pos_xy,
@@ -72,6 +74,9 @@ private:
   std::string odom_frame_ = "lio_odom";
   std::string gimbal_frame_ = "gimbal_nav";
   double odom_timeout_s_ = 0.50;
+  double fold_state_timeout_s_ = 0.50;
+
+  enum class GoalSource : uint8_t { NONE = 0, MCU = 1, WEBUI = 2 };
 
   mutable std::mutex mtx_;
   Eigen::Isometry3d T_map_odom_ = Eigen::Isometry3d::Identity();
@@ -79,12 +84,16 @@ private:
   Eigen::Vector2f vel_map_{0.f, 0.f};
   bool has_odom_ = false;
   std::chrono::steady_clock::time_point last_odom_rx_{};
+  bool has_fold_state_ = false;
+  uint8_t fold_state_ = FOLD_UNFOLDED;
+  std::chrono::steady_clock::time_point last_fold_state_rx_{};
   float yaw_enc_rad_ = 0.f;
   bool has_last_yaw_base_ = false;
   float last_yaw_base_rad_ = 0.f;
   double last_yaw_base_s_ = -1.0;
   float spin_rate_radps_ = 0.f;
   bool has_goal_ = false;
+  GoalSource goal_source_ = GoalSource::NONE;
   Eigen::Vector2f goal_xy_{0.f, 0.f};
   bool emergency_locked_ = false;
   std::vector<Eigen::Vector3f> latest_cloud_;
@@ -104,6 +113,8 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr yaw_enc_sub_;
+  rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr fold_state_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr goal_valid_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr goal_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr cmd_json_sub_;
 

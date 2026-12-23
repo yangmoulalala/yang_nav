@@ -9,7 +9,7 @@
 ## 核心架构特性
 
 1. **单进程零拷贝 ROS 2 Jazzy 容器（`nav_bringup`）**：
-   - 将 `pnav_localizer`、`sentry_nav_core`、`chassis_comm` 与 `zlio` 全部装载进同一个 `component_container_mt`（启用 `use_intra_process_comms:=true`），强制 `ROS_LOCALHOST_ONLY=1` 根治赛场双网卡 DDS 掉包断联。
+   - 将 `pnav_localizer`、`sentry_nav_core`、`chassis_comm` 与 `zlio` 全部装载进同一个 `component_container_mt`（启用 `use_intra_process_comms:=true`），通过 `config/fastdds_shm.xml` 强制纯共享内存（SHM）传输，零网络套接字隔离，根治赛场双网卡 DDS 断联并原生兼容 WSL2 `networkingMode=mirrored`。
 2. **LIO 前端与匹配后端点云严格解耦**：
    - **ZLIO 前端绝不做高度过滤**（完整保留赛场高空屋顶与围墙结构，防止车群遮挡退化），新增物理速度/跳变熔断（`>5.0 m/s` 或 `>0.40 m`）触发自主热恢复。
    - **`pnav_localization`（零 GTSAM/PCL 依赖，纯 Eigen3+nanoflann+OpenMP）**：仅在先验匹配与后台 `auto_map` 阶段做场内低空对称带通（RMUL 默认 `0.08~0.50 m`，RMUC 可设 `1.00 m`），采用杠杆臂归一化 Partial-Rank Huber 点到面 ICP；实车 RMUL 包验证内点率 **99%，RMSE 3.6 cm**。
@@ -20,7 +20,7 @@
    - **纯物理四步过洞 + 门控、乐观退出与超时回退换路**：`±0.45 m` 独立缩头触发框（`tunnel_duck_margin_m`）+ 沿路径前瞻 `≥0.75 m` 保证压低变形时间与边走边对齐 → 统一 `0.21 m` 障碍上限（250 mm 洞顶自动消失、真实洞壁留存）→ `3.0 m` 近场三维高度校验射线清除自动覆盖漂移先验墙 → 20 圆盘平齐边界足迹 ESDF 自动居中；门控 A 过洞暂停后台 ICP，整车轮廓离开缩头框 + `0.25 m` 迟滞持续确认（`≤0.25 s`）后乐观抬头；**单次连续折叠过洞超过 `15.0 s`（`passage.tunnel_timeout_s`）未通过时自动判定失败：若仍在洞内则保持压低倒退回洞外安全点（`TUNNEL_RETREAT`），完全脱离洞区后仅对该失败隧道连通分量施加临时软封禁（默认 `30.0 s` / 每格代价 `60.0`），立刻抬头并由 A\* 重新规划另一条替代路径**。
 4. **C++20 极简串口通信（`chassis_comm` v2）**：
    - 下行 `0xA3`（24B @ 100Hz）：`gimbal_nav` 云台系平移速度 `(vx, vy)` + **底盘旋转角速度 `wr`（不控制云台）** + 显式 `yaw_mode`（`0=FREE_SPIN, 1=NAV_WR, 2=TUNNEL_DUCK`）+ `(self_x, self_y)`；由 STM32H723 本地 1kHz 投影解算四轮，消除 120 RPM 小陀螺串口延迟螺旋漂移。
-   - 上行 `0xA4`（16B @ 100-200Hz）：`goal_valid` + `yaw_enc` + `(goal_x, goal_y)`。
+   - 上行 `0xA4`（17B @ 200Hz）：`goal_valid` + `fold_state`（5 态折叠反馈）+ `yaw_enc` + `(goal_x, goal_y)`。
 5. **7 标签页响应式 WebUI（PC + 手机）**：
    - 概览与状态机拓扑（实时 SVG 状态机图 + 阻断定位）、定位与三色匹配叠加（灰/绿/红）、地图与半场 180° 自动对称拼接、**WebUI 地形标注编辑器**（保留并修复 250 mm 洞高阈值）、串口/udev 绑定与仿真一键回归、配置模板编辑、日志/诊断 ZIP 打包与四件套可视化评测报告直览。
 
@@ -38,7 +38,7 @@
 ## 快速上手
 
 ```bash
-# 1. 初始化本机配置并编译（强制 ROS_LOCALHOST_ONLY=1）
+# 1. 初始化本机配置并编译（默认加载 config/fastdds_shm.xml 纯共享内存传输）
 bash cli.sh init-config
 bash cli.sh build
 

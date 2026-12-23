@@ -60,9 +60,19 @@ const NAV_STATE_ZH = {
   NAVIGATING: '导航行驶中',
   HOLDING_GOAL: '已到达（原位保持）',
   AT_GOAL: '已到达目标点',
+  WAITING_FOLD: '等待折叠到位',
+  FOLD_FAULT: '折叠机构故障（已停车）',
   TUNNEL_RETREAT: '过洞超时·回退换路',
   ESCAPE_STUCK: '脱困激励中',
   EMERGENCY_LOCKED: '操控已锁定',
+};
+
+const FOLD_STATE_ZH = {
+  0: '已展开',
+  1: '折叠中',
+  2: '已折叠',
+  3: '展开中',
+  4: '故障停车',
 };
 
 const PASSAGE_MODE_ZH = {
@@ -99,6 +109,7 @@ function zhNavState(s) { return NAV_STATE_ZH[s] || s || '待机'; }
 function zhPassage(m) { return PASSAGE_MODE_ZH[m] || m || '自由巡航'; }
 function zhPlan(p) { return PLAN_STATUS_ZH[p] || p || '-'; }
 function zhYawMode(y) { return YAW_MODE_ZH[y] ?? '自由小陀螺'; }
+function zhFoldState(f) { return FOLD_STATE_ZH[f] ?? '未知'; }
 function zhGrade(g) { return GRADE_ZH[g] || g || '等待匹配'; }
 
 // ---- 核心状态与地图缓存 ----
@@ -604,6 +615,13 @@ function updateBlocker(state) {
   } else if (lamps.chassis === 'red') {
     bar.className = 'blocker-bar bad';
     bar.textContent = '当前阻断诊断：底盘通信离线，请检查下位机串口连接或确认已处于仿真模式。';
+  } else if (nav.fold_fault_active || ch.fold_state === 4) {
+    bar.className = 'blocker-bar bad';
+    bar.textContent = '当前阻断诊断：下位机折叠机构报 FAULT（电机离线或二次超时），底盘已强制停车，等待下位机自恢复。';
+  } else if (nav.waiting_for_fold) {
+    bar.className = 'blocker-bar warn';
+    const fsVal = ch.fold_state !== undefined ? ch.fold_state : nav.fold_state;
+    bar.textContent = `当前阻断诊断：已请求折叠过洞，正在洞口等待下位机上报已折叠到位（当前：${zhFoldState(fsVal)}）。`;
   } else {
     bar.className = 'blocker-bar ok';
     bar.textContent = `全链路运行正常：定位【${zhLocMode(loc.mode)}】｜通行【${zhPassage(nav.passage_mode)}】｜规划【${zhPlan(nav.plan_status)}】｜底盘收发 ${ch.tx_frames || 0}/${ch.rx_frames || 0}`;
@@ -662,7 +680,8 @@ async function pollState() {
     element('svg-mcu-sub').textContent = ch.online
       ? ((ch.transport === 'sim' || ch.transport === 'gazebo') ? '仿真在线' : '串口在线')
       : '离线';
-    element('svg-passage-sub').textContent = `通行模式：${zhPassage(nav.passage_mode)}`;
+    const fsVal = ch.fold_state !== undefined ? ch.fold_state : nav.fold_state;
+    element('svg-passage-sub').textContent = `通行：${zhPassage(nav.passage_mode)} · ${zhFoldState(fsVal)}`;
     element('svg-yaw-sub').textContent = `航向模式：${zhYawMode(nav.yaw_mode)}`;
 
     const yawBaseDeg = ((navPos.yaw_base !== undefined ? navPos.yaw_base : (pose.yaw || 0)) * 57.2958).toFixed(1);

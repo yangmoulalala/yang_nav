@@ -73,6 +73,7 @@ bool TerrainGrid::loadBin(const std::string& path, std::string* error) {
     if (!std::isfinite(a)) a = 0.0f;
   }
   rebuildTunnelDuck(tunnel_duck_margin_m_);
+  rebuildTunnelDist();
   return true;
 }
 
@@ -86,6 +87,8 @@ void TerrainGrid::createSynthetic(int width, int height, float resolution, float
   label_.assign(n, TERRAIN_FLAT);
   tunnel_trigger_.assign(n, 0);
   tunnel_duck_.clear();
+  tunnel_dist_.clear();
+  has_tunnel_cells_ = false;
   z_ground_.assign(n, 0.0f);
   clearance_.assign(n, std::numeric_limits<float>::infinity());
   dir_rad_.assign(n, 0.0f);
@@ -105,6 +108,9 @@ void TerrainGrid::setRect(float xmin, float ymin, float xmax, float ymax, Terrai
       clearance_[idx] = clearance;
       dir_rad_[idx] = dir_rad;
     }
+  }
+  if (label == TERRAIN_TUNNEL || has_tunnel_cells_) {
+    rebuildTunnelDist();
   }
 }
 
@@ -145,11 +151,106 @@ void TerrainGrid::buildDilatedTunnelMask(float margin_m, std::vector<uint8_t>& o
 void TerrainGrid::rebuildTunnelTrigger(float margin_m) {
   tunnel_trigger_margin_m_ = margin_m;
   buildDilatedTunnelMask(margin_m, tunnel_trigger_, true);
+  rebuildTunnelDist();
 }
 
 void TerrainGrid::rebuildTunnelDuck(float margin_m) {
   tunnel_duck_margin_m_ = margin_m;
   buildDilatedTunnelMask(margin_m, tunnel_duck_, false);
+  rebuildTunnelDist();
+}
+
+void TerrainGrid::rebuildTunnelDist() {
+  const size_t n = label_.size();
+  has_tunnel_cells_ = false;
+  if (empty() || n == 0) {
+    tunnel_dist_.clear();
+    return;
+  }
+  constexpr float kInf = 1e20f;
+  std::vector<float> tmp(n, kInf);
+  for (size_t i = 0; i < n; ++i) {
+    if (label_[i] == TERRAIN_TUNNEL) {
+      tmp[i] = 0.0f;
+      has_tunnel_cells_ = true;
+    }
+  }
+  if (!has_tunnel_cells_) {
+    tunnel_dist_.clear();
+    return;
+  }
+
+  const int max_dim = std::max(width_, height_);
+  std::vector<float> f(static_cast<size_t>(max_dim), kInf);
+  std::vector<float> d(static_cast<size_t>(max_dim), kInf);
+  std::vector<int> v(static_cast<size_t>(max_dim), 0);
+  std::vector<float> z(static_cast<size_t>(max_dim) + 1, 0.0f);
+
+  auto edt1d = [&](int len) {
+    int k = 0;
+    v[0] = 0;
+    z[0] = -kInf;
+    z[1] = kInf;
+    for (int q = 1; q < len; ++q) {
+      if (f[static_cast<size_t>(q)] >= kInf * 0.5f) continue;
+      if (f[static_cast<size_t>(v[k])] >= kInf * 0.5f) {
+        v[0] = q;
+        z[0] = -kInf;
+        z[1] = kInf;
+        k = 0;
+        continue;
+      }
+      float s = ((f[static_cast<size_t>(q)] + static_cast<float>(q * q)) -
+                 (f[static_cast<size_t>(v[k])] + static_cast<float>(v[k] * v[k]))) /
+                (2.0f * static_cast<float>(q - v[k]));
+      while (s <= z[k]) {
+        --k;
+        s = ((f[static_cast<size_t>(q)] + static_cast<float>(q * q)) -
+             (f[static_cast<size_t>(v[k])] + static_cast<float>(v[k] * v[k]))) /
+            (2.0f * static_cast<float>(q - v[k]));
+      }
+      ++k;
+      v[k] = q;
+      z[k] = s;
+      z[k + 1] = kInf;
+    }
+    if (f[static_cast<size_t>(v[0])] >= kInf * 0.5f) {
+      std::fill(d.begin(), d.begin() + len, kInf);
+      return;
+    }
+    k = 0;
+    for (int q = 0; q < len; ++q) {
+      while (z[k + 1] < static_cast<float>(q)) ++k;
+      const float dx = static_cast<float>(q - v[k]);
+      d[static_cast<size_t>(q)] = dx * dx + f[static_cast<size_t>(v[k])];
+    }
+  };
+
+  // Pass 1: along columns (Y)
+  for (int c = 0; c < width_; ++c) {
+    for (int r = 0; r < height_; ++r) {
+      f[static_cast<size_t>(r)] = tmp[static_cast<size_t>(r) * width_ + c];
+    }
+    edt1d(height_);
+    for (int r = 0; r < height_; ++r) {
+      tmp[static_cast<size_t>(r) * width_ + c] = d[static_cast<size_t>(r)];
+    }
+  }
+
+  // Pass 2: along rows (X)
+  tunnel_dist_.resize(n);
+  for (int r = 0; r < height_; ++r) {
+    const size_t row_off = static_cast<size_t>(r) * width_;
+    for (int c = 0; c < width_; ++c) {
+      f[static_cast<size_t>(c)] = tmp[row_off + c];
+    }
+    edt1d(width_);
+    for (int c = 0; c < width_; ++c) {
+      const float d2 = d[static_cast<size_t>(c)];
+      tunnel_dist_[row_off + c] =
+          (d2 >= kInf * 0.5f) ? std::numeric_limits<float>::infinity() : (std::sqrt(d2) * resolution_);
+    }
+  }
 }
 
 bool TerrainGrid::worldToCell(float x, float y, int& col, int& row) const {
@@ -216,6 +317,47 @@ bool TerrainGrid::inTunnelDuck(float x, float y) const {
   const size_t idx = static_cast<size_t>(r) * width_ + c;
   if (!tunnel_duck_.empty()) return tunnel_duck_[idx] != 0;
   return tunnel_trigger_[idx] != 0;
+}
+
+float TerrainGrid::distToTunnelLintel(float x, float y) const {
+  if (!has_tunnel_cells_ || tunnel_dist_.empty() || empty()) {
+    return std::numeric_limits<float>::infinity();
+  }
+  const float fx = (x - origin_x_) / resolution_ - 0.5f;
+  const float fy = (y - origin_y_) / resolution_ - 0.5f;
+  const float cx = std::clamp(fx, 0.0f, static_cast<float>(width_ - 1));
+  const float cy = std::clamp(fy, 0.0f, static_cast<float>(height_ - 1));
+  const int c0 = static_cast<int>(std::floor(cx));
+  const int r0 = static_cast<int>(std::floor(cy));
+  const int c1 = std::min(width_ - 1, c0 + 1);
+  const int r1 = std::min(height_ - 1, r0 + 1);
+  const float tx = cx - static_cast<float>(c0);
+  const float ty = cy - static_cast<float>(r0);
+
+  const float d00 = tunnel_dist_[static_cast<size_t>(r0) * width_ + c0];
+  const float d10 = tunnel_dist_[static_cast<size_t>(r0) * width_ + c1];
+  const float d01 = tunnel_dist_[static_cast<size_t>(r1) * width_ + c0];
+  const float d11 = tunnel_dist_[static_cast<size_t>(r1) * width_ + c1];
+  const float d0 = d00 * (1.0f - tx) + d10 * tx;
+  const float d1 = d01 * (1.0f - tx) + d11 * tx;
+  const float base_d = d0 * (1.0f - ty) + d1 * ty;
+
+  const float dx_out = (fx - cx) * resolution_;
+  const float dy_out = (fy - cy) * resolution_;
+  return base_d + std::hypot(dx_out, dy_out);
+}
+
+Eigen::Vector2f TerrainGrid::tunnelOutwardDir(float x, float y) const {
+  if (!has_tunnel_cells_ || tunnel_dist_.empty() || empty()) {
+    return Eigen::Vector2f::Zero();
+  }
+  const float eps = std::max(0.05f, resolution_);
+  const float gx = distToTunnelLintel(x + eps, y) - distToTunnelLintel(x - eps, y);
+  const float gy = distToTunnelLintel(x, y + eps) - distToTunnelLintel(x, y - eps);
+  const Eigen::Vector2f g(gx, gy);
+  const float n = g.norm();
+  if (!std::isfinite(n) || n < 1e-4f) return Eigen::Vector2f::Zero();
+  return g / n;
 }
 
 bool TerrainGrid::bodyCompletelyOutsideTunnel(float x, float y, float extra_margin_m) const {

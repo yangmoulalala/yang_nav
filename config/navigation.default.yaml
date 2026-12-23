@@ -76,6 +76,10 @@ passage:
   tunnel_ban_duration_s: 30.0     # 失败隧道临时封禁时长 (s)，防止立刻折返再次钻入同一失败隧道
   tunnel_ban_cost: 60.0           # 失败隧道逐格软代价（确保有替代路时优先绕行，同时远低于静态实墙 5000）
   tunnel_retreat_timeout_s: 8.0   # 过洞超时回退原入口的等待上限 (s)；若入口亦被堵死则自动切换搜索其他洞外安全出口
+  require_fold_feedback: true     # 进洞门控开关：要求收到下位机新鲜 fold_state == 2 (FOLDED) 后才放行进洞
+  tunnel_fold_gate_margin_m: 0.25 # 未折叠到位前在洞口外保持的额外安全停靠余量 (m)（叠加外接圆半径 R_circ≈0.42m）
+  fold_state_timeout_s: 0.50      # /chassis/fold_state 反馈新鲜度超时阈值 (s)
+  fold_fault_reroute_s: 3.0       # 洞外持续收到 fold_state == 4 (FAULT) 超过该时长则封禁该隧道，恢复后自动绕路
   slope_exit_hysteresis_m: 0.30   # 离开斜坡区域后的额外空间迟滞 (m)
   slope_exit_confirm_s: 0.45      # 离开斜坡/窄道对齐前的最小净空驻留时长 (s)，抑制真实雷达单格边界抖动
 

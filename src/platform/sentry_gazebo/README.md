@@ -45,7 +45,7 @@ ros2 topic pub --once /sim/turret_yaw std_msgs/msg/Float64 '{data: 1.0}'
 
 键盘 `w/s/a/d` 前后左右平移，`q/e` 转动云台，空格停车，`+/-` 调速，`x` 退出。仿真遥控的初始平移速度为 1.0 m/s，可用 `--ros-args -p linear_speed:=0.25` 指定低速启动。
 
-`/chassis/big_yaw` 为约 200 Hz 的 Float32 实测仿真关节角（rad，范围 `[-π, π)`，仿真约定 CCW +Z）；`/chassis/big_yaw_online` 为 reliable + transient local 在线状态。失联时停止角度发布，不补零、不重复旧值。仿真角度约定不构成对实物 MCU 零位与正方向的标定。当前不模拟过洞动作和 MCU 动作完成反馈。
+`/chassis/big_yaw` 为约 200 Hz 的 Float32 实测仿真关节角（rad，范围 `[-π, π)`，仿真约定 CCW +Z）；`/chassis/fold_state` 为约 200 Hz 的 UInt8 仿真折叠五态反馈（`0=UNFOLDED / 1=FOLDING / 2=FOLDED / 3=UNFOLDING / 4=FAULT`，默认折叠过渡时间 `fold_duration_s:=0.35` s，用于闭环联调过洞进洞门控）；`/chassis/big_yaw_online` 为 reliable + transient local 在线状态。失联时停止角度与折叠态发布，不补零、不重复旧值。仿真角度约定不构成对实物 MCU 零位与正方向的标定。
 
 ## 定位与传感器
 

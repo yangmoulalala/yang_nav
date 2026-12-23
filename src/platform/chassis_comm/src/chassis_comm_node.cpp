@@ -86,6 +86,8 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
       });
 
   yaw_enc_pub_ = create_publisher<std_msgs::msg::Float32>("/chassis/big_yaw", 50);
+  fold_state_pub_ = create_publisher<std_msgs::msg::UInt8>("/chassis/fold_state", 50);
+  goal_valid_pub_ = create_publisher<std_msgs::msg::Bool>("/chassis/goal_valid", 20);
   goal_pub_ = create_publisher<geometry_msgs::msg::PointStamped>("/nav/goal_xy", 10);
   status_pub_ = create_publisher<std_msgs::msg::String>("/chassis/status_json", 10);
 
@@ -170,10 +172,21 @@ void ChassisCommNode::onRxTimer() {
     UplinkFeedback fb;
     {
       std::lock_guard<std::mutex> lk(mtx_);
-      const float omega = (latest_cmd_.yaw_mode == WIRE_FREE_SPIN) ? 12.56f : latest_cmd_.wr_radps;
+      const float omega = (latest_cmd_.yaw_mode == WIRE_FREE_SPIN) ? 4.712f : latest_cmd_.wr_radps;
       sim_yaw_enc_ = std::atan2(std::sin(sim_yaw_enc_ - omega * static_cast<float>(dt)),
                                 std::cos(sim_yaw_enc_ - omega * static_cast<float>(dt)));
       latest_fb_.yaw_enc_rad = sim_yaw_enc_;
+
+      constexpr float kSimFoldDurationS = 0.40f;
+      const float step = static_cast<float>(dt) / kSimFoldDurationS;
+      if (latest_cmd_.yaw_mode == WIRE_TUNNEL_DUCK) {
+        sim_fold_progress_ = std::min(1.0f, sim_fold_progress_ + step);
+        latest_fb_.fold_state = (sim_fold_progress_ >= 1.0f) ? WIRE_FOLD_FOLDED : WIRE_FOLD_FOLDING;
+      } else {
+        sim_fold_progress_ = std::max(0.0f, sim_fold_progress_ - step);
+        latest_fb_.fold_state = (sim_fold_progress_ <= 0.0f) ? WIRE_FOLD_UNFOLDED : WIRE_FOLD_UNFOLDING;
+      }
+
       fb = latest_fb_;
       ++rx_frames_;
       last_rx_s_ = t;
@@ -181,7 +194,16 @@ void ChassisCommNode::onRxTimer() {
     std_msgs::msg::Float32 ym;
     ym.data = fb.yaw_enc_rad;
     yaw_enc_pub_->publish(ym);
-    if (fb.goal_valid) {
+
+    std_msgs::msg::UInt8 fs;
+    fs.data = fb.fold_state;
+    fold_state_pub_->publish(fs);
+
+    std_msgs::msg::Bool gv;
+    gv.data = (fb.goal_valid != 0);
+    goal_valid_pub_->publish(gv);
+
+    if (fb.goal_valid != 0) {
       geometry_msgs::msg::PointStamped gp;
       gp.header.stamp = now();
       gp.header.frame_id = "map";
@@ -223,6 +245,14 @@ void ChassisCommNode::onRxTimer() {
     ym.data = fb.yaw_enc_rad;
     yaw_enc_pub_->publish(ym);
 
+    std_msgs::msg::UInt8 fs;
+    fs.data = fb.fold_state;
+    fold_state_pub_->publish(fs);
+
+    std_msgs::msg::Bool gv;
+    gv.data = (fb.goal_valid != 0);
+    goal_valid_pub_->publish(gv);
+
     if (fb.goal_valid != 0) {
       geometry_msgs::msg::PointStamped gp;
       gp.header.stamp = now();
@@ -256,6 +286,8 @@ void ChassisCommNode::publishStatusJson() {
      << "\"rx_frames\":" << rx_frames_ << ","
      << "\"bad_crc\":" << bad_crc << ","
      << "\"yaw_enc\":" << latest_fb_.yaw_enc_rad << ","
+     << "\"fold_state\":" << static_cast<int>(latest_fb_.fold_state) << ","
+     << "\"fold_state_name\":\"" << foldStateName(latest_fb_.fold_state) << "\","
      << "\"goal_valid\":" << static_cast<int>(latest_fb_.goal_valid) << ","
      << "\"goal_x\":" << latest_fb_.goal_x << ","
      << "\"goal_y\":" << latest_fb_.goal_y << ","

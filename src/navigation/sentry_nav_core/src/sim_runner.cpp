@@ -101,6 +101,7 @@ bool runScenario(const ScenarioSpec& sc, const std::string& terrain_bin, const s
   cfg.arena_width_m = 8.0f;
   cfg.costmap.arena_length_m = 12.0f;
   cfg.costmap.arena_width_m = 8.0f;
+  cfg.require_fold_feedback = true;
 
   ScenarioSpec eff_sc = sc;
   TerrainGrid true_terrain;
@@ -168,6 +169,8 @@ bool runScenario(const ScenarioSpec& sc, const std::string& terrain_bin, const s
   float true_yaw_base = eff_sc.start_yaw_base;
   float true_yaw_gimbal = 0.0f;
   float spin_rate = 12.56f;  // 120 RPM free spin
+  float sim_fold_progress = 0.0f;
+  uint8_t sim_fold_state = FOLD_UNFOLDED;
   auto enemies = eff_sc.enemies;
   bool bumped = false;
   bool reached = false;
@@ -208,6 +211,8 @@ bool runScenario(const ScenarioSpec& sc, const std::string& terrain_bin, const s
     in.spin_rate_radps = spin_rate;
     in.has_goal = true;
     in.goal_xy = eff_sc.goal;
+    in.has_fold_state = true;
+    in.fold_state = sim_fold_state;
     in.cloud_in_gimbal = simulateScan(true_pos, true_yaw_gimbal, true_terrain, enemies);
 
     const NavStepOutput out = eng.step(in);
@@ -215,6 +220,16 @@ bool runScenario(const ScenarioSpec& sc, const std::string& terrain_bin, const s
     if (out.is_through_hole) ever_ducked = true;
     if (out.yaw_mode == YAW_NAV_WR) ever_slope_locked = true;
     if (out.plan.rerouted_around_block) ever_rerouted = true;
+
+    // Simulate MCU sequential fold handshake (0.5s fold/unfold transition)
+    constexpr float kSimFoldDurationS = 0.50f;
+    if (out.yaw_mode == YAW_TUNNEL_DUCK) {
+      sim_fold_progress = std::min(1.0f, sim_fold_progress + dt / kSimFoldDurationS);
+      sim_fold_state = (sim_fold_progress >= 1.0f) ? FOLD_FOLDED : FOLD_FOLDING;
+    } else {
+      sim_fold_progress = std::max(0.0f, sim_fold_progress - dt / kSimFoldDurationS);
+      sim_fold_state = (sim_fold_progress <= 0.0f) ? FOLD_UNFOLDED : FOLD_UNFOLDING;
+    }
 
     // Simulate STM32 1kHz local rotation (gimbal_nav -> world via true_yaw_gimbal) + first-order chassis lag
     const float cg = std::cos(true_yaw_gimbal), sg = std::sin(true_yaw_gimbal);

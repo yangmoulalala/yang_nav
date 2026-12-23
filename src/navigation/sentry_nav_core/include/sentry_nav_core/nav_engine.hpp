@@ -18,10 +18,30 @@ namespace sentry_nav_core {
 
 /// Explicit yaw_mode (Fix #01): completely decouples slope zero-wr lock from free spin!
 enum YawMode : uint8_t {
-  YAW_FREE_SPIN = 0,    // Normal cruising: MCU free-spins, normal height
-  YAW_NAV_WR = 1,       // Slope alignment: MCU obeys wr (even when wr==0), normal height
-  YAW_TUNNEL_DUCK = 2   // Tunnel passage:  MCU stops spin + ducks to 240mm + obeys wr
+  YAW_FREE_SPIN = 0,    // Normal cruising: MCU free-spins, requests UNFOLDED
+  YAW_NAV_WR = 1,       // Slope/narrow-corridor alignment: MCU obeys wr (even when wr==0), requests UNFOLDED
+  YAW_TUNNEL_DUCK = 2   // Tunnel passage: MCU stops spin + obeys wr + requests sequential fold (FOLDED)
 };
+
+/// MCU-reported 5-state fold feedback from 0xA4.fold_state.
+enum FoldState : uint8_t {
+  FOLD_UNFOLDED = 0,    // Unfolded (cannot enter tunnel)
+  FOLD_FOLDING = 1,     // Folding in progress (cannot enter tunnel)
+  FOLD_FOLDED = 2,      // Folded in place (safe to enter tunnel)
+  FOLD_UNFOLDING = 3,   // Unfolding in progress (cannot enter tunnel)
+  FOLD_FAULT = 4        // Motor offline or double timeout; MCU forces chassis stop
+};
+
+inline const char* foldStateName(uint8_t state) {
+  switch (state) {
+    case FOLD_UNFOLDED: return "UNFOLDED";
+    case FOLD_FOLDING: return "FOLDING";
+    case FOLD_FOLDED: return "FOLDED";
+    case FOLD_UNFOLDING: return "UNFOLDING";
+    case FOLD_FAULT: return "FAULT";
+    default: return "UNKNOWN";
+  }
+}
 
 struct NavEngineConfig {
   bool use_prior_terrain_map = true;
@@ -34,6 +54,10 @@ struct NavEngineConfig {
   float tunnel_ban_duration_s = 30.0f;     // Soft-ban TTL on failed tunnel so A* takes an alternate route
   float tunnel_ban_cost = 60.0f;           // Per-cell soft penalty (~60x detour ratio, strictly below static wall 5000)
   float tunnel_retreat_timeout_s = 8.0f;   // Fallback switch to alternate safe exit if retreat mouth is also blocked
+  bool require_fold_feedback = false;      // True in runtime configs: require fresh fold_state==FOLDED before tunnel entry
+  float tunnel_fold_gate_margin_m = 0.25f; // Extra standoff clearance beyond R_circ from TERRAIN_TUNNEL before FOLDED
+  float fold_state_timeout_s = 0.50f;      // Freshness timeout (s) for /chassis/fold_state
+  float fold_fault_reroute_s = 3.0f;       // Prolonged FAULT outside tunnel triggers tunnel ban & reroute on recovery
   float slope_exit_hysteresis_m = 0.30f;
   float slope_exit_confirm_s = 0.45f;      // Minimum clear dwell time before exiting SLOPE_ALIGN (rejects real-LiDAR 1-cell jitter)
   float xy_goal_tolerance_m = 0.15f;
@@ -99,6 +123,8 @@ struct NavStepInput {
   bool emergency_locked = false;    // WebUI manual control lock ONLY!
   bool has_odom = true;             // False before first /localization/odometry arrives (defaults true for offline callers)
   bool odom_fresh = true;           // False when /localization/odometry is unreceived or stale beyond odom_timeout_s
+  bool has_fold_state = false;      // True when fresh MCU /chassis/fold_state feedback is available
+  uint8_t fold_state = FOLD_UNFOLDED;  // MCU 0xA4.fold_state (0=UNFOLDED..4=FAULT)
   std::vector<Eigen::Vector3f> cloud_in_gimbal;
   Eigen::Vector3f sensor_origin_in_gimbal{0.f, 0.f, 0.f};  // LiDAR optical center in gimbal_nav for exact 3D ray origin
   bool has_new_cloud = true;        // False when 50Hz tick has no fresh LiDAR frame (avoids turret-sweep ghosting!)
@@ -120,7 +146,7 @@ struct NavStepOutput {
 
   // Structured FSM state for WebUI visualization & flight blackbox
   PassageMode passage_mode = PassageMode::FREE_CRUISE;
-  std::string nav_state = "IDLE";   // IDLE | HOLDING_GOAL | NAVIGATING | TUNNEL_RETREAT | ESCAPE_STUCK | EMERGENCY_LOCKED
+  std::string nav_state = "IDLE";   // IDLE | HOLDING_GOAL | NAVIGATING | WAITING_FOLD | FOLD_FAULT | TUNNEL_RETREAT | ESCAPE_STUCK | EMERGENCY_LOCKED
   std::string detail = "";
   float dist_to_goal_m = 0.f;
   float min_clearance_m = 10.f;
@@ -128,6 +154,10 @@ struct NavStepOutput {
   float tunnel_duck_elapsed_s = 0.f;
   bool tunnel_retreating = false;
   int tunnel_timeout_count = 0;
+  uint8_t fold_state = FOLD_UNFOLDED;
+  bool fold_state_fresh = false;
+  bool waiting_for_fold = false;
+  bool fold_fault_active = false;
 
   PlanResult plan;
   MppiOutput mppi;
@@ -211,6 +241,11 @@ private:
   Eigen::Vector2f pending_ban_seed_xy_{0.f, 0.f};
   int tunnel_ban_seq_ = 0;
   int tunnel_timeout_count_ = 0;
+
+  // MCU fold_state == FAULT supervisor state
+  double fold_fault_elapsed_s_ = 0.0;
+  double last_fold_fault_tick_s_ = -1.0;
+  bool fold_fault_banned_tunnel_ = false;
 
   // Stuck watchdog state
   Eigen::Vector2f stuck_anchor_xy_{0.f, 0.f};

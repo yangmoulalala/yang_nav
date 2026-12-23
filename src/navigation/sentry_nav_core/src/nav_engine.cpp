@@ -73,6 +73,21 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
       const float v = ps["tunnel_retreat_timeout_s"].as<float>(c.tunnel_retreat_timeout_s);
       if (std::isfinite(v) && v > 0.0f) c.tunnel_retreat_timeout_s = v;
     }
+    if (ps["require_fold_feedback"]) {
+      c.require_fold_feedback = ps["require_fold_feedback"].as<bool>(c.require_fold_feedback);
+    }
+    if (ps["tunnel_fold_gate_margin_m"]) {
+      const float v = ps["tunnel_fold_gate_margin_m"].as<float>(c.tunnel_fold_gate_margin_m);
+      if (std::isfinite(v) && v >= 0.0f) c.tunnel_fold_gate_margin_m = v;
+    }
+    if (ps["fold_state_timeout_s"]) {
+      const float v = ps["fold_state_timeout_s"].as<float>(c.fold_state_timeout_s);
+      if (std::isfinite(v) && v > 0.0f) c.fold_state_timeout_s = v;
+    }
+    if (ps["fold_fault_reroute_s"]) {
+      const float v = ps["fold_fault_reroute_s"].as<float>(c.fold_fault_reroute_s);
+      if (std::isfinite(v) && v >= 0.0f) c.fold_fault_reroute_s = v;
+    }
   }
   if (const auto pl = root["planner"]) {
     const float hz = pl["replan_rate_hz"].as<float>(5.0f);
@@ -486,6 +501,8 @@ void NavEngine::resetStuckState() {
 
 NavStepOutput NavEngine::step(const NavStepInput& in) {
   NavStepOutput out;
+  out.fold_state = in.fold_state;
+  out.fold_state_fresh = in.has_fold_state;
 
   auto syncPassageOutputs = [&](PassageMode m) {
     out.passage_mode = m;
@@ -508,6 +525,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     out.detail = "WebUI control lock active";
     out.passage_mode = passage_mode_;
     last_tunnel_tick_s_ = -1.0;
+    last_fold_fault_tick_s_ = -1.0;
     slope_clear_since_s_ = -1.0;
     resetStuckState();
     syncTunnelTelemetry();
@@ -533,6 +551,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     last_plan_.path.clear();
     last_replan_s_ = -1e9;
     last_tunnel_tick_s_ = -1.0;
+    last_fold_fault_tick_s_ = -1.0;
     slope_clear_since_s_ = -1.0;
     resetStuckState();
     syncTunnelTelemetry();
@@ -550,6 +569,68 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     resetTunnelTimeoutState(true);
     has_last_outside_tunnel_ = false;
   }
+
+  // 1b. MCU fold_state == FAULT (4) supervisor:
+  // MCU has forced chassis stop (vx=vy=wr=0). Keep costmap fresh and keep sending zero-velocity heartbeat
+  // (never pause TX), hold current passage_mode under a lintel, and wait for recovery to UNFOLDED/FOLDED.
+  // If FAULT persists past fold_fault_reroute_s while outside a tunnel we were trying to enter, ban that
+  // tunnel and release TUNNEL_DUCK so recovery immediately takes an alternate route.
+  if (in.has_fold_state && in.fold_state == FOLD_FAULT) {
+    const bool duck_fault = (passage_mode_ == PassageMode::TUNNEL_DUCK);
+    const bool allow_corridor_override =
+        (passage_mode_ == PassageMode::TUNNEL_DUCK || passage_mode_ == PassageMode::SLOPE_ALIGN);
+    costmap_.update(in.now_s, in.T_map_odom, in.T_odom_gimbal, yaw_base,
+                    in.cloud_in_gimbal, &terrain_, cfg_.use_prior_terrain_map, duck_fault,
+                    in.has_new_cloud, in.has_cloud_pose ? &in.T_odom_gimbal_cloud : nullptr,
+                    in.sensor_origin_in_gimbal, allow_corridor_override);
+
+    if (last_fold_fault_tick_s_ >= 0.0 && in.now_s >= last_fold_fault_tick_s_) {
+      fold_fault_elapsed_s_ += (in.now_s - last_fold_fault_tick_s_);
+    }
+    last_fold_fault_tick_s_ = in.now_s;
+
+    const bool body_out =
+        !has_prior_terrain || terrain_.bodyCompletelyOutsideTunnel(pos_xy.x(), pos_xy.y(), full_exit_margin);
+    if (has_prior_terrain && passage_mode_ == PassageMode::TUNNEL_DUCK && body_out &&
+        !fold_fault_banned_tunnel_ && cfg_.fold_fault_reroute_s > 0.0f &&
+        fold_fault_elapsed_s_ + 1e-6 >= static_cast<double>(cfg_.fold_fault_reroute_s)) {
+      const Eigen::Vector2f ban_seed =
+          (terrain_.labelAt(pos_xy.x(), pos_xy.y()) == TERRAIN_TUNNEL)
+              ? pos_xy
+              : (has_tunnel_anchor_ ? tunnel_anchor_xy_ : pos_xy);
+      banTunnelNear(ban_seed, in.now_s);
+      passage_mode_ = PassageMode::FREE_CRUISE;
+      has_tunnel_anchor_ = false;
+      resetTunnelTimeoutState(true);
+      planner_.resetRerouteState();
+      last_plan_.path.clear();
+      last_replan_s_ = -1e9;
+      fold_fault_banned_tunnel_ = true;
+    }
+
+    syncPassageOutputs(passage_mode_);
+    out.vx_gimbal = 0.f;
+    out.vy_gimbal = 0.f;
+    out.wr_radps = 0.f;
+    out.pause_tx_for_lock = false;
+    out.fold_fault_active = true;
+    out.nav_state = "FOLD_FAULT";
+    out.detail = fold_fault_banned_tunnel_
+                     ? "MCU fold_state=FAULT persisted; banned tunnel and waiting for recovery"
+                     : "MCU fold_state=FAULT; holding zero velocity waiting for recovery";
+    if (in.has_goal && in.goal_xy.allFinite()) {
+      out.dist_to_goal_m = (in.goal_xy - pos_xy).norm();
+    }
+    mppi_.resetWarmStart();
+    resetStuckState();
+    last_tunnel_tick_s_ = -1.0;
+    slope_clear_since_s_ = -1.0;
+    syncTunnelTelemetry();
+    return out;
+  }
+  fold_fault_elapsed_s_ = 0.0;
+  last_fold_fault_tick_s_ = -1.0;
+  fold_fault_banned_tunnel_ = false;
 
   // 1. Update single top-level hysteretic passage mode
   const PassageMode prev_passage_mode = passage_mode_;
@@ -773,6 +854,44 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   }
   const bool ramming_goal = !tunnel_retreating_ && last_plan_.goal_in_obstacle && (dist_active_goal <= goal_ram_radius);
 
+  // 4b. Tunnel entry fold gate:
+  // MCU does NOT limit chassis translation during folding, so nav must confirm fold_state == FOLDED (2)
+  // before allowing the body to enter the 250mm tunnel lintel! While waiting outside the lintel, hold
+  // translation and continue aligning chassis yaw (wr) to the 90-deg tunnel axis.
+  const bool fold_gate_enforced = in.has_fold_state || cfg_.require_fold_feedback;
+  const bool fold_ready =
+      !fold_gate_enforced || (in.has_fold_state && in.fold_state == FOLD_FOLDED);
+  const bool gate_tunnel_entry =
+      (passage_mode_ == PassageMode::TUNNEL_DUCK) && !tunnel_retreating_ && !fold_ready &&
+      has_prior_terrain && terrain_.hasTunnelCells();
+  float d_tunnel_gate = std::numeric_limits<float>::infinity();
+  if (gate_tunnel_entry) {
+    const float r_circ_gate = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
+    const float gate_standoff_m = r_circ_gate + std::max(0.0f, cfg_.tunnel_fold_gate_margin_m);
+    d_tunnel_gate = terrain_.distToTunnelLintel(pos_xy.x(), pos_xy.y()) - gate_standoff_m;
+  }
+  const bool hold_for_fold = gate_tunnel_entry && (d_tunnel_gate <= 0.05f);
+
+  Eigen::Vector2f vel_world = Eigen::Vector2f::Zero();
+  float wr_cmd = 0.0f;
+
+  if (hold_for_fold) {
+    resetStuckState();
+    mppi_.resetWarmStart();
+    const Eigen::Vector2f axis_q =
+        (!terrain_.inTunnelTrigger(pos_xy.x(), pos_xy.y()) && has_tunnel_anchor_) ? tunnel_anchor_xy_ : pos_xy;
+    const float target_axis = terrain_.axisAt(axis_q.x(), axis_q.y());
+    const float yaw_err = symmetricYawError90(target_axis, yaw_base);
+    wr_cmd = (std::abs(yaw_err) < 0.02f)
+                 ? 0.0f
+                 : std::clamp(4.0f * yaw_err, -cfg_.mppi.max_wr_radps, cfg_.mppi.max_wr_radps);
+    const float hold_sweep = effectiveSpinSweepRad(passage_mode_, in.spin_rate_radps, cfg_.mppi);
+    out.min_clearance_m = costmap_.sweptSquareClearance(pos_xy.x(), pos_xy.y(), yaw_base, hold_sweep);
+    out.waiting_for_fold = true;
+    out.nav_state = "WAITING_FOLD";
+    out.detail = std::string("waiting for MCU fold_state=FOLDED (current=") +
+                 (in.has_fold_state ? foldStateName(in.fold_state) : "OFFLINE") + ")";
+  } else {
   // 5. Stuck watchdog: if making < 5cm progress for 1.5s while > 0.35m from active target (or anytime during
   // TUNNEL_RETREAT before clearing the tunnel, and NOT intentionally ramming goal),
   // inject swept-footprint-checked escape pulse with failed-direction rotation & mild speed escalation.
@@ -934,9 +1053,6 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     }
   }
 
-  Eigen::Vector2f vel_world = Eigen::Vector2f::Zero();
-  float wr_cmd = 0.0f;
-
   if (in.now_s <= escape_until_s_) {
     vel_world = escape_dir_ * escape_speed_mps_;
     out.nav_state = "ESCAPE_STUCK";
@@ -992,6 +1108,24 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
       out.detail = std::string(passageModeName(passage_mode_)) + " | plan=" + last_plan_.status;
     }
   }
+
+  // Smooth inward stopping-distance speed cap when approaching the tunnel gate while still folding.
+  if (gate_tunnel_entry) {
+    const Eigen::Vector2f n_out = terrain_.tunnelOutwardDir(pos_xy.x(), pos_xy.y());
+    if (n_out.squaredNorm() > 0.5f) {
+      const float v_in = -vel_world.dot(n_out);
+      const float a_gate = std::max(1.0f, 0.55f * cfg_.mppi.max_acc_xy_mps2);
+      const float v_in_cap = std::sqrt(2.0f * a_gate * std::max(0.0f, d_tunnel_gate - 0.05f));
+      if (v_in > v_in_cap) {
+        vel_world += (v_in - v_in_cap) * n_out;
+        out.waiting_for_fold = true;
+        if (v_in_cap < 0.25f) {
+          resetStuckState();
+        }
+      }
+    }
+  }
+  }  // end if (!hold_for_fold)
 
   syncTunnelTelemetry();
 

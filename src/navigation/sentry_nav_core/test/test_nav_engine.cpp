@@ -2939,3 +2939,187 @@ TEST(NavEngineTest, TunnelRetreatRejectsWallHuggingAnchorForSpinClearExit) {
   EXPECT_GT(out.plan.effective_goal.x(), 0.65f)
       << "Retreat target should step clear of the left wall (x<=0.25) with full spin clearance!";
 }
+
+TEST(NavEngineTest, TunnelEntryFoldGateHoldsAlignsBrakesAndReleasesOnFolded) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.require_fold_feedback = true;
+  cfg.tunnel_fold_gate_margin_m = 0.25f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  tg.setRect(5.0f, 0.0f, 6.0f, 3.55f, TERRAIN_OBSTACLE);
+  tg.setRect(5.0f, 4.45f, 6.0f, 8.0f, TERRAIN_OBSTACLE);
+  tg.setRect(5.0f, 3.60f, 6.0f, 4.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  tg.rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  tg.rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  // 1. At gate standoff (x=4.40, d_lintel≈0.60m < gate_standoff 0.67m) with misaligned yaw_base=-0.4 rad:
+  //    must hold translation=0, keep YAW_TUNNEL_DUCK, align wr>0, and NEVER trigger ESCAPE_STUCK for >2s!
+  NavStepInput in;
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(9.0f, 4.0f);
+  in.has_new_cloud = false;
+  in.T_odom_gimbal = pose2d(4.40, 4.0, 0.0);
+  in.yaw_enc_rad = 0.40f;  // yaw_base = -0.40 rad
+
+  // 1a. Missing fold feedback with require_fold_feedback=true -> must gate!
+  in.has_fold_state = false;
+  in.now_s = 1.0;
+  const NavStepOutput offline_out = eng.step(in);
+  EXPECT_EQ(offline_out.passage_mode, PassageMode::TUNNEL_DUCK);
+  EXPECT_EQ(offline_out.yaw_mode, YAW_TUNNEL_DUCK);
+  EXPECT_EQ(offline_out.nav_state, "WAITING_FOLD");
+  EXPECT_TRUE(offline_out.waiting_for_fold);
+  EXPECT_FLOAT_EQ(offline_out.vx_gimbal, 0.0f);
+  EXPECT_FLOAT_EQ(offline_out.vy_gimbal, 0.0f);
+  EXPECT_GT(offline_out.wr_radps, 0.5f) << "Must align chassis yaw while waiting for fold!";
+
+  // 1b. UNFOLDED / FOLDING / UNFOLDING for 2.2s (> stuck_check_window_s=1.5s) -> stays WAITING_FOLD!
+  in.has_fold_state = true;
+  for (int i = 0; i < 110; ++i) {
+    in.now_s = 1.02 + i * 0.02;
+    in.fold_state = (i < 30) ? FOLD_UNFOLDED : ((i < 90) ? FOLD_FOLDING : FOLD_UNFOLDING);
+    const NavStepOutput hold_out = eng.step(in);
+    EXPECT_EQ(hold_out.nav_state, "WAITING_FOLD");
+    EXPECT_TRUE(hold_out.waiting_for_fold);
+    EXPECT_FLOAT_EQ(hold_out.vx_gimbal, 0.0f);
+    EXPECT_FLOAT_EQ(hold_out.vy_gimbal, 0.0f);
+    EXPECT_EQ(hold_out.yaw_mode, YAW_TUNNEL_DUCK);
+  }
+
+  // 2. MCU confirms fold_state == FOLD_FOLDED (2) -> immediately releases gate and drives into tunnel!
+  in.now_s += 0.02;
+  in.fold_state = FOLD_FOLDED;
+  in.yaw_enc_rad = 0.0f;
+  const NavStepOutput go_out = eng.step(in);
+  EXPECT_EQ(go_out.nav_state, "NAVIGATING");
+  EXPECT_FALSE(go_out.waiting_for_fold);
+  EXPECT_EQ(go_out.yaw_mode, YAW_TUNNEL_DUCK);
+  EXPECT_GT(go_out.vx_gimbal, 0.10f);
+
+  // 3. Closed-loop high-speed approach while stuck in FOLD_FOLDING must brake cleanly outside lintel!
+  NavEngine eng2;
+  eng2.configure(cfg);
+  eng2.terrain() = tg;
+  Eigen::Vector2f pos(3.2f, 4.0f);
+  Eigen::Vector2f vel(1.8f, 0.0f);
+  for (int i = 0; i < 150; ++i) {
+    NavStepInput in2;
+    in2.now_s = 1.0 + i * 0.02;
+    in2.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0);
+    in2.vel_map = vel;
+    in2.has_goal = true;
+    in2.goal_xy = Eigen::Vector2f(9.0f, 4.0f);
+    in2.has_fold_state = true;
+    in2.fold_state = FOLD_FOLDING;
+    in2.has_new_cloud = false;
+    const NavStepOutput out2 = eng2.step(in2);
+    const float alpha = 0.02f / (0.06f + 0.02f);
+    vel = (1.0f - alpha) * vel + alpha * Eigen::Vector2f(out2.vx_gimbal, out2.vy_gimbal);
+    pos += vel * 0.02f;
+  }
+  EXPECT_LT(pos.x(), 4.65f) << "Unfolded robot must stop cleanly outside 250mm tunnel lintel (x=5.0)!";
+  EXPECT_LT(vel.norm(), 0.05f);
+}
+
+TEST(NavEngineTest, FoldFaultStopsMotionPreservesLintelDuckAndReroutesOutsideTunnel) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 10.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 10.0f;
+  cfg.require_fold_feedback = true;
+  cfg.fold_fault_reroute_s = 3.0f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(240, 200, 0.05f, 0.0f, 0.0f);
+  tg.setRect(5.0f, 0.0f, 6.0f, 2.55f, TERRAIN_OBSTACLE);
+  tg.setRect(5.0f, 3.45f, 6.0f, 6.75f, TERRAIN_OBSTACLE);
+  tg.setRect(5.0f, 2.60f, 6.0f, 3.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  tg.rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  tg.rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  // 1. Inside tunnel when FAULT hits -> zero velocity, NO pause_tx, keeps YAW_TUNNEL_DUCK even > 5s!
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(5.4, 3.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(9.0f, 3.0f);
+  in.has_fold_state = true;
+  in.fold_state = FOLD_FOLDED;
+  in.has_new_cloud = false;
+  ASSERT_EQ(eng.step(in).passage_mode, PassageMode::TUNNEL_DUCK);
+
+  in.fold_state = FOLD_FAULT;
+  NavStepOutput fault_in_tunnel;
+  for (int i = 0; i < 60; ++i) {
+    in.now_s += 0.1;
+    fault_in_tunnel = eng.step(in);
+    EXPECT_FLOAT_EQ(fault_in_tunnel.vx_gimbal, 0.0f);
+    EXPECT_FLOAT_EQ(fault_in_tunnel.vy_gimbal, 0.0f);
+    EXPECT_FLOAT_EQ(fault_in_tunnel.wr_radps, 0.0f);
+    EXPECT_FALSE(fault_in_tunnel.pause_tx_for_lock);
+    EXPECT_TRUE(fault_in_tunnel.fold_fault_active);
+    EXPECT_EQ(fault_in_tunnel.nav_state, "FOLD_FAULT");
+    EXPECT_EQ(fault_in_tunnel.yaw_mode, YAW_TUNNEL_DUCK)
+        << "Must never request UNFOLD while physically under the tunnel lintel during FAULT!";
+  }
+
+  // Recovery to FOLDED immediately resumes tunnel traversal
+  in.now_s += 0.1;
+  in.fold_state = FOLD_FOLDED;
+  const NavStepOutput resumed = eng.step(in);
+  EXPECT_FALSE(resumed.fold_fault_active);
+  EXPECT_EQ(resumed.nav_state, "NAVIGATING");
+  EXPECT_GT(resumed.vx_gimbal, 0.10f);
+
+  // 2. Outside tunnel in path-lookahead TUNNEL_DUCK (x=3.95, body_out=true): persistent FAULT >= 3.0s
+  //    bans the failed tunnel, releases TUNNEL_DUCK -> FREE_CRUISE, and detours once recovered to UNFOLDED!
+  NavEngine eng2;
+  eng2.configure(cfg);
+  eng2.terrain() = tg;
+  NavStepInput in2;
+  in2.now_s = 1.0;
+  in2.T_odom_gimbal = pose2d(3.95, 3.0, 0.0);
+  in2.has_goal = true;
+  in2.goal_xy = Eigen::Vector2f(9.0f, 3.0f);
+  in2.has_fold_state = true;
+  in2.fold_state = FOLD_FOLDING;
+  in2.has_new_cloud = false;
+  ASSERT_EQ(eng2.step(in2).passage_mode, PassageMode::TUNNEL_DUCK);
+
+  in2.fold_state = FOLD_FAULT;
+  NavStepOutput f2;
+  for (int i = 0; i < 35; ++i) {
+    in2.now_s += 0.1;
+    f2 = eng2.step(in2);
+    EXPECT_EQ(f2.nav_state, "FOLD_FAULT");
+    EXPECT_FLOAT_EQ(f2.vx_gimbal, 0.0f);
+    EXPECT_FLOAT_EQ(f2.vy_gimbal, 0.0f);
+    EXPECT_FLOAT_EQ(f2.wr_radps, 0.0f);
+  }
+  EXPECT_EQ(f2.passage_mode, PassageMode::FREE_CRUISE)
+      << "Persistent FAULT outside tunnel should release TUNNEL_DUCK and ban failed tunnel!";
+  EXPECT_EQ(f2.yaw_mode, YAW_FREE_SPIN);
+
+  // Recover to UNFOLDED -> immediately plans detour via north open corridor (y > 6.5)!
+  in2.now_s += 0.1;
+  in2.fold_state = FOLD_UNFOLDED;
+  const NavStepOutput detour = eng2.step(in2);
+  EXPECT_EQ(detour.nav_state, "NAVIGATING");
+  EXPECT_EQ(detour.passage_mode, PassageMode::FREE_CRUISE);
+  float max_y = -1e9f;
+  for (const auto& pt : detour.plan.path) {
+    max_y = std::max(max_y, pt.y());
+    EXPECT_NE(tg.labelAt(pt.x(), pt.y()), TERRAIN_TUNNEL);
+  }
+  EXPECT_GT(max_y, 6.5f);
+}

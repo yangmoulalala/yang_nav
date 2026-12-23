@@ -10,6 +10,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/u_int8.hpp>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -262,4 +263,124 @@ TEST(NavNodeTest, StaleOdomZerosCmdVelPreservesAndUpdatesGoalAndResumesOnFreshOd
   ASSERT_FALSE(statuses.empty());
   EXPECT_NE(statuses.back().find("\"nav_state\":\"NAVIGATING\""), std::string::npos);
   EXPECT_NE(statuses.back().find("\"goal\":{\"has\":true,\"x\":6.000,\"y\":2.000"), std::string::npos);
+}
+
+TEST(NavNodeTest, FoldStateFaultAndGoalValidWorkOverRosTopics) {
+  RclcppGuard guard;
+  const auto session_dir = std::filesystem::temp_directory_path() / "sentry_nav_node_test_fold";
+  std::filesystem::remove_all(session_dir);
+  const std::string cfg_path = writeTempConfig(
+      "sentry_nav_node_test_fold.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: false\n"
+      "arena:\n"
+      "  length_m: 8.0\n"
+      "  width_m: 6.0\n"
+      "passage:\n"
+      "  require_fold_feedback: true\n"
+      "  fold_state_timeout_s: 0.50\n"
+      "controller:\n"
+      "  odom_timeout_s: 0.50\n");
+  TempCleanup cleanup{cfg_path, session_dir};
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto nav_node = std::make_shared<sentry_nav_core::NavNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("nav_node_fold_tester");
+
+  std::vector<geometry_msgs::msg::Twist> cmds;
+  std::vector<std::string> statuses;
+  auto cmd_sub = tester->create_subscription<geometry_msgs::msg::Twist>(
+      "/cmd_vel", 50, [&](const geometry_msgs::msg::Twist::SharedPtr m) { cmds.push_back(*m); });
+  auto status_sub = tester->create_subscription<std_msgs::msg::String>(
+      "/nav/status_json", 20, [&](const std_msgs::msg::String::SharedPtr m) { statuses.push_back(m->data); });
+
+  auto goal_pub = tester->create_publisher<geometry_msgs::msg::PointStamped>("/nav/goal_xy", 10);
+  auto goal_valid_pub = tester->create_publisher<std_msgs::msg::Bool>("/chassis/goal_valid", 10);
+  auto fold_pub = tester->create_publisher<std_msgs::msg::UInt8>("/chassis/fold_state", 10);
+  auto cmd_json_pub = tester->create_publisher<std_msgs::msg::String>("/nav/command_json", 10);
+  auto odom_pub = tester->create_publisher<nav_msgs::msg::Odometry>("/localization/odometry", 20);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(nav_node);
+  exec.add_node(tester);
+
+  auto pump = [&](int ms, uint8_t fold_val) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      odom_pub->publish(makeOdom(2.0, 2.0));
+      std_msgs::msg::UInt8 fm;
+      fm.data = fold_val;
+      fold_pub->publish(fm);
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  };
+
+  const auto disc_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < disc_end &&
+         (goal_pub->get_subscription_count() == 0 || goal_valid_pub->get_subscription_count() == 0 ||
+          fold_pub->get_subscription_count() == 0 || odom_pub->get_subscription_count() == 0 ||
+          cmd_sub->get_publisher_count() == 0 || status_sub->get_publisher_count() == 0)) {
+    pump(10, sentry_nav_core::FOLD_UNFOLDED);
+  }
+  ASSERT_GT(fold_pub->get_subscription_count(), 0U);
+  ASSERT_GT(goal_valid_pub->get_subscription_count(), 0U);
+
+  // 1. MCU goal (0.0, 0.0) with goal_valid=1 must unconditionally servo!
+  geometry_msgs::msg::PointStamped origin_goal;
+  origin_goal.header.frame_id = "map";
+  origin_goal.point.x = 0.0;
+  origin_goal.point.y = 0.0;
+  goal_pub->publish(origin_goal);
+  std_msgs::msg::Bool gv;
+  gv.data = true;
+  goal_valid_pub->publish(gv);
+  cmds.clear();
+  statuses.clear();
+  pump(160, sentry_nav_core::FOLD_UNFOLDED);
+  ASSERT_FALSE(cmds.empty());
+  EXPECT_GT(twistSpeed(cmds.back()), 0.1);
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"nav_state\":\"NAVIGATING\""), std::string::npos);
+
+  // 2. MCU fold_state == FAULT (4) -> zero cmd_vel & FOLD_FAULT status
+  cmds.clear();
+  statuses.clear();
+  pump(160, sentry_nav_core::FOLD_FAULT);
+  ASSERT_FALSE(cmds.empty());
+  EXPECT_TRUE(isZeroTwist(cmds.back()));
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"nav_state\":\"FOLD_FAULT\""), std::string::npos);
+  EXPECT_NE(statuses.back().find("\"fold_fault_active\":true"), std::string::npos);
+
+  // 3. MCU recovers to UNFOLDED (0) -> resumes navigating
+  cmds.clear();
+  statuses.clear();
+  pump(160, sentry_nav_core::FOLD_UNFOLDED);
+  ASSERT_FALSE(cmds.empty());
+  EXPECT_GT(twistSpeed(cmds.back()), 0.1);
+
+  // 4. MCU goal_valid drops to false -> clears MCU goal -> IDLE!
+  gv.data = false;
+  goal_valid_pub->publish(gv);
+  cmds.clear();
+  statuses.clear();
+  pump(160, sentry_nav_core::FOLD_UNFOLDED);
+  ASSERT_FALSE(cmds.empty());
+  EXPECT_TRUE(isZeroTwist(cmds.back()));
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"nav_state\":\"IDLE\""), std::string::npos);
+
+  // 5. WebUI manual goal via /nav/command_json must NOT be wiped by MCU goal_valid=false
+  std_msgs::msg::String web_goal;
+  web_goal.data = "{\"action\":\"set_goal\",\"x\":5.0,\"y\":2.0}";
+  cmd_json_pub->publish(web_goal);
+  goal_valid_pub->publish(gv);
+  cmds.clear();
+  statuses.clear();
+  pump(160, sentry_nav_core::FOLD_UNFOLDED);
+  ASSERT_FALSE(cmds.empty());
+  EXPECT_GT(twistSpeed(cmds.back()), 0.1);
 }

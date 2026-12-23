@@ -1,7 +1,7 @@
 # yang_nav v2 系统、WebUI 与全链路断电安全归档配置模板
 
 ros:
-  localhost_only: true            # 强制 ROS_LOCALHOST_ONLY=1，根除双网卡 DDS 断流
+  localhost_only: true            # 使用纯共享内存 FastDDS（config/fastdds_shm.xml），零网络套接字隔离，兼顾实车双网卡与 WSL2 mirrored 模式
   domain_id: 0
 
 web:

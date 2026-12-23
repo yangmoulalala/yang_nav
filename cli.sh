@@ -4,7 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-export ROS_LOCALHOST_ONLY=1
+unset ROS_LOCALHOST_ONLY
+export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}"
+export FASTRTPS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE:-$ROOT_DIR/config/fastdds_shm.xml}"
 
 ensure_configs() {
   for tpl in "$ROOT_DIR"/config/*.default.yaml; do
@@ -70,7 +72,8 @@ case "$cmd" in
   status)
     echo "=== yang_nav v2 status ==="
     echo "Branch: $(git rev-parse --abbrev-ref HEAD)"
-    echo "ROS_LOCALHOST_ONLY=$ROS_LOCALHOST_ONLY"
+    echo "ROS_AUTOMATIC_DISCOVERY_RANGE=$ROS_AUTOMATIC_DISCOVERY_RANGE"
+    echo "FASTRTPS_DEFAULT_PROFILES_FILE=$FASTRTPS_DEFAULT_PROFILES_FILE"
     ls -la config/*.yaml 2>/dev/null || echo "No local config/*.yaml yet (run ./cli.sh init-config)"
     pgrep -af "component_container|web_ui|sentry_nav_core|zlio_node" || echo "No running processes."
     ;;

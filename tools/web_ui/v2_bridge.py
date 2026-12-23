@@ -27,6 +27,16 @@ REPORTS_DIR = WORKSPACE / 'tests' / 'reports'
 
 CONFIG_FILES = ('hardware', 'navigation', 'sim', 'system')
 SIM_ARENAS = ('rmul', 'rmuc')
+FASTDDS_SHM_PROFILE = CONFIG_DIR / 'fastdds_shm.xml'
+
+
+def _apply_local_dds_env(env: dict[str, str]) -> dict[str, str]:
+    """Configure pure-SHM FastDDS transport (works on dual-NIC robots & WSL2 mirrored mode)."""
+    env.pop('ROS_LOCALHOST_ONLY', None)
+    env.setdefault('ROS_AUTOMATIC_DISCOVERY_RANGE', 'SUBNET')
+    if FASTDDS_SHM_PROFILE.is_file():
+        env.setdefault('FASTRTPS_DEFAULT_PROFILES_FILE', str(FASTDDS_SHM_PROFILE))
+    return env
 
 
 def _is_under_workspace(path: Path) -> bool:
@@ -668,7 +678,7 @@ class RosV2Bridge:
     def _start_ros_thread(self) -> None:
         def runner():
             try:
-                os.environ['ROS_LOCALHOST_ONLY'] = '1'
+                _apply_local_dds_env(os.environ)
                 import rclpy
                 from rclpy.node import Node
                 from std_msgs.msg import String
@@ -850,8 +860,7 @@ class RosV2Bridge:
             nav_arena = get_nav_arena()
             _ensure_prior_pcd(WORKSPACE / nav_arena['prior_map_dir'])
 
-            env = os.environ.copy()
-            env['ROS_LOCALHOST_ONLY'] = '1'
+            env = _apply_local_dds_env(os.environ.copy())
             session_name = datetime.now().strftime('%Y%m%d_%H%M%S')
             session_dir = str(LOGS_DIR / session_name)
             is_gazebo = (mode != 'real')
@@ -963,8 +972,7 @@ class RosV2Bridge:
                 oz = float(payload.get('origin_z', 0.0))
                 cmd.extend(['--lidar-origin', str(ox), str(oy), str(oz)])
 
-            env = os.environ.copy()
-            env['ROS_LOCALHOST_ONLY'] = '1'
+            env = _apply_local_dds_env(os.environ.copy())
             self._opt_status = '运行中'
             self._opt_output = out_raw
             self._opt_log = [f'[启动优化] {" ".join(cmd)}']
@@ -1015,8 +1023,7 @@ class RosV2Bridge:
             out_dir = (WORKSPACE / 'tests' / 'reports' / 'phase2_sim').resolve()
             report_script = (WORKSPACE / 'tests' / 'scenarios' / 'generate_visual_report.py').resolve()
 
-            env = os.environ.copy()
-            env['ROS_LOCALHOST_ONLY'] = '1'
+            env = _apply_local_dds_env(os.environ.copy())
             lib_dirs = ['/opt/ros/jazzy/lib']
             install_dir = WORKSPACE / 'install'
             if install_dir.is_dir():

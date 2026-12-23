@@ -18,7 +18,11 @@ ROOT = Path(__file__).resolve().parents[2]
 def main() -> int:
     port = int(os.environ.get("WEBUI_SMOKE_PORT", "18088"))
     env = os.environ.copy()
-    env["ROS_LOCALHOST_ONLY"] = "1"
+    env.pop("ROS_LOCALHOST_ONLY", None)
+    env.setdefault("ROS_AUTOMATIC_DISCOVERY_RANGE", "SUBNET")
+    shm_xml = ROOT / "config" / "fastdds_shm.xml"
+    if shm_xml.is_file():
+        env.setdefault("FASTRTPS_DEFAULT_PROFILES_FILE", str(shm_xml))
     env["PYTHONPATH"] = str(ROOT) + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     proc = subprocess.Popen(
         [sys.executable, "-m", "tools.web_ui.server", "--host", "127.0.0.1", "--port", str(port)],

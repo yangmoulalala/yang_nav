@@ -22,7 +22,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def main() -> int:
     env = os.environ.copy()
-    env["ROS_LOCALHOST_ONLY"] = "1"
+    env.pop("ROS_LOCALHOST_ONLY", None)
+    env.setdefault("ROS_AUTOMATIC_DISCOVERY_RANGE", "SUBNET")
+    shm_xml = ROOT / "config" / "fastdds_shm.xml"
+    if shm_xml.is_file():
+        env.setdefault("FASTRTPS_DEFAULT_PROFILES_FILE", str(shm_xml))
+    os.environ.pop("ROS_LOCALHOST_ONLY", None)
+    os.environ.setdefault("ROS_AUTOMATIC_DISCOVERY_RANGE", env["ROS_AUTOMATIC_DISCOVERY_RANGE"])
+    if "FASTRTPS_DEFAULT_PROFILES_FILE" in env:
+        os.environ.setdefault("FASTRTPS_DEFAULT_PROFILES_FILE", env["FASTRTPS_DEFAULT_PROFILES_FILE"])
     tmp_session = Path(tempfile.mkdtemp(prefix="pnav_gazebo_nav_"))
     cmd = [
         "ros2", "launch", "nav_bringup", "navigation.launch.py",

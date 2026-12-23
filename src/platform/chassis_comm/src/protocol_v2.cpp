@@ -51,17 +51,18 @@ std::vector<uint8_t> encodeDownlink(const DownlinkCmd& cmd) {
 }
 
 std::vector<uint8_t> encodeUplink(const UplinkFeedback& fb) {
-  if (fb.goal_valid > 1) return {};
+  if (fb.goal_valid > 1 || fb.fold_state > WIRE_FOLD_FAULT) return {};
   if (!std::isfinite(fb.yaw_enc_rad) || !std::isfinite(fb.goal_x) || !std::isfinite(fb.goal_y)) {
     return {};
   }
   std::vector<uint8_t> out(kUplinkFrameSize, 0);
   out[0] = kSofUplink;
   out[1] = fb.goal_valid;
-  putF32(&out[2], fb.yaw_enc_rad);
-  putF32(&out[6], fb.goal_x);
-  putF32(&out[10], fb.goal_y);
-  putU16(&out[14], crc16Modbus(out.data(), 14));
+  out[2] = fb.fold_state;
+  putF32(&out[3], fb.yaw_enc_rad);
+  putF32(&out[7], fb.goal_x);
+  putF32(&out[11], fb.goal_y);
+  putU16(&out[15], crc16Modbus(out.data(), 15));
   return out;
 }
 
@@ -76,8 +77,8 @@ std::vector<UplinkFeedback> UplinkParser::feed(const uint8_t* data, size_t len) 
     }
     if (buf_.size() < kUplinkFrameSize) break;
 
-    const uint16_t rx_crc = getU16(&buf_[14]);
-    const uint16_t calc_crc = crc16Modbus(buf_.data(), 14);
+    const uint16_t rx_crc = getU16(&buf_[15]);
+    const uint16_t calc_crc = crc16Modbus(buf_.data(), 15);
     if (rx_crc != calc_crc) {
       ++bad_crc_;
       buf_.erase(buf_.begin());
@@ -86,13 +87,14 @@ std::vector<UplinkFeedback> UplinkParser::feed(const uint8_t* data, size_t len) 
 
     UplinkFeedback fb;
     fb.goal_valid = buf_[1];
-    fb.yaw_enc_rad = getF32(&buf_[2]);
-    fb.goal_x = getF32(&buf_[6]);
-    fb.goal_y = getF32(&buf_[10]);
+    fb.fold_state = buf_[2];
+    fb.yaw_enc_rad = getF32(&buf_[3]);
+    fb.goal_x = getF32(&buf_[7]);
+    fb.goal_y = getF32(&buf_[11]);
     buf_.erase(buf_.begin(), buf_.begin() + kUplinkFrameSize);
 
-    if (fb.goal_valid <= 1 && std::isfinite(fb.yaw_enc_rad) &&
-        std::isfinite(fb.goal_x) && std::isfinite(fb.goal_y)) {
+    if (fb.goal_valid <= 1 && fb.fold_state <= WIRE_FOLD_FAULT &&
+        std::isfinite(fb.yaw_enc_rad) && std::isfinite(fb.goal_x) && std::isfinite(fb.goal_y)) {
       ++valid_frames_;
       frames.push_back(fb);
     } else {

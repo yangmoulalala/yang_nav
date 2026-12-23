@@ -6,14 +6,32 @@
 
 namespace chassis_comm {
 
-// TODO(MCU): Align exact byte layout with STM32H723 firmware per docs/mcu_protocol_todo.md.
-// Only src/protocol_v2.cpp needs to be edited when finalizing hardware bytes.
+// Navigation USB-CDC binary protocol (0xA3 downlink 24B, 0xA4 uplink 17B, CRC16/MODBUS).
 
 enum YawModeWire : uint8_t {
-  WIRE_FREE_SPIN = 0,   // MCU free-spins, normal height
-  WIRE_NAV_WR = 1,      // MCU obeys wr (even when wr == 0), normal height (slope alignment)
-  WIRE_TUNNEL_DUCK = 2  // MCU stops spin + ducks to 240mm + obeys wr (tunnel passage)
+  WIRE_FREE_SPIN = 0,   // MCU free-spins, requests UNFOLDED
+  WIRE_NAV_WR = 1,      // MCU obeys wr (even when wr == 0), requests UNFOLDED
+  WIRE_TUNNEL_DUCK = 2  // MCU stops spin + obeys wr + requests sequential fold (FOLDED)
 };
+
+enum FoldStateWire : uint8_t {
+  WIRE_FOLD_UNFOLDED = 0,   // Unfolded (normal state)
+  WIRE_FOLD_FOLDING = 1,    // Sequential fold in progress (yaw2 tuck -> pitch1 fold)
+  WIRE_FOLD_FOLDED = 2,     // Folded in place (safe to enter 250mm tunnel)
+  WIRE_FOLD_UNFOLDING = 3,  // Sequential unfold in progress (pitch1 lift -> yaw2 center)
+  WIRE_FOLD_FAULT = 4       // Gimbal motor offline or double timeout; MCU forces chassis stop
+};
+
+inline const char* foldStateName(uint8_t state) {
+  switch (state) {
+    case WIRE_FOLD_UNFOLDED: return "UNFOLDED";
+    case WIRE_FOLD_FOLDING: return "FOLDING";
+    case WIRE_FOLD_FOLDED: return "FOLDED";
+    case WIRE_FOLD_UNFOLDING: return "UNFOLDING";
+    case WIRE_FOLD_FAULT: return "FAULT";
+    default: return "UNKNOWN";
+  }
+}
 
 /// Downlink A3 (24 bytes): SOF(1) + yaw_mode(1) + vx,vy,wr,x,y(20) + CRC16(2)
 /// Control contract:
@@ -29,9 +47,10 @@ struct DownlinkCmd {
   float self_y = 0.0f;
 };
 
-/// Uplink A4 (16 bytes): SOF(1) + goal_valid(1) + yaw_enc,goal_x,goal_y(12) + CRC16(2)
+/// Uplink A4 (17 bytes): SOF(1) + goal_valid(1) + fold_state(1) + yaw,x,y(12) + CRC16(2)
 struct UplinkFeedback {
-  uint8_t goal_valid = 1;
+  uint8_t goal_valid = 0;
+  uint8_t fold_state = WIRE_FOLD_UNFOLDED;
   float yaw_enc_rad = 0.0f;  // zero-calibrated gimbal yaw encoder: base_link +X -> gimbal_nav +X (CCW positive)
   float goal_x = 0.0f;
   float goal_y = 0.0f;
@@ -40,7 +59,7 @@ struct UplinkFeedback {
 constexpr uint8_t kSofDownlink = 0xA3;
 constexpr uint8_t kSofUplink = 0xA4;
 constexpr size_t kDownlinkFrameSize = 24;
-constexpr size_t kUplinkFrameSize = 16;
+constexpr size_t kUplinkFrameSize = 17;
 
 uint16_t crc16Modbus(const uint8_t* data, size_t len);
 

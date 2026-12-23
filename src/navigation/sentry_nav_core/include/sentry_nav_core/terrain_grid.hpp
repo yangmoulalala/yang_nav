@@ -54,6 +54,12 @@ public:
   bool inTunnelTrigger(float x, float y) const;
   /// True when (x, y) is inside the crouch-detection zone (falls back to tunnel_trigger_ if not rebuilt).
   bool inTunnelDuck(float x, float y) const;
+  /// True when the grid contains at least one TERRAIN_TUNNEL cell.
+  bool hasTunnelCells() const { return has_tunnel_cells_; }
+  /// Exact Euclidean distance (m) from (x, y) to the nearest TERRAIN_TUNNEL cell (0 inside, +inf if none).
+  float distToTunnelLintel(float x, float y) const;
+  /// Unit vector pointing directly away from the nearest TERRAIN_TUNNEL cell (zero if inside or none).
+  Eigen::Vector2f tunnelOutwardDir(float x, float y) const;
   /// Check if full chassis footprint envelope (half_extent) is completely outside tunnel duck zone + extra hysteresis.
   bool bodyCompletelyOutsideTunnel(float x, float y, float extra_margin_m) const;
   /// Collect world-space cell centers of the single TERRAIN_TUNNEL connected component nearest to (seed_x, seed_y)
@@ -79,6 +85,7 @@ public:
 
 private:
   void buildDilatedTunnelMask(float margin_m, std::vector<uint8_t>& out_mask, bool propagate_dir);
+  void rebuildTunnelDist();
 
   int width_ = 0;
   int height_ = 0;
@@ -87,10 +94,12 @@ private:
   float origin_y_ = 0.0f;
   float tunnel_trigger_margin_m_ = 1.0f;
   float tunnel_duck_margin_m_ = 0.45f;
+  bool has_tunnel_cells_ = false;
 
   std::vector<uint8_t> label_;
   std::vector<uint8_t> tunnel_trigger_;
   std::vector<uint8_t> tunnel_duck_;
+  std::vector<float> tunnel_dist_;
   std::vector<float> z_ground_;
   std::vector<float> clearance_;
   std::vector<float> dir_rad_;

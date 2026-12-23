@@ -148,6 +148,14 @@ NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", o
                 odom_timeout_s_, yaml_odom_timeout);
     odom_timeout_s_ = yaml_odom_timeout;
   }
+  const double yaml_fold_timeout =
+      (std::isfinite(engine_.config().fold_state_timeout_s) && engine_.config().fold_state_timeout_s > 0.0f)
+          ? static_cast<double>(engine_.config().fold_state_timeout_s)
+          : 0.50;
+  fold_state_timeout_s_ = declare_parameter<double>("fold_state_timeout_s", yaml_fold_timeout);
+  if (!std::isfinite(fold_state_timeout_s_) || fold_state_timeout_s_ <= 0.0) {
+    fold_state_timeout_s_ = yaml_fold_timeout;
+  }
 
   std::string terrain_path = terrain_override;
   if (terrain_path.empty() && std::filesystem::exists(cfg_path)) {
@@ -188,6 +196,10 @@ NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", o
       [this](const sensor_msgs::msg::PointCloud2::SharedPtr m) { onCloud(m); });
   yaw_enc_sub_ = create_subscription<std_msgs::msg::Float32>(
       "/chassis/big_yaw", 50, [this](const std_msgs::msg::Float32::SharedPtr m) { onYawEnc(m); });
+  fold_state_sub_ = create_subscription<std_msgs::msg::UInt8>(
+      "/chassis/fold_state", 50, [this](const std_msgs::msg::UInt8::SharedPtr m) { onFoldState(m); });
+  goal_valid_sub_ = create_subscription<std_msgs::msg::Bool>(
+      "/chassis/goal_valid", 20, [this](const std_msgs::msg::Bool::SharedPtr m) { onGoalValid(m); });
   goal_sub_ = create_subscription<geometry_msgs::msg::PointStamped>(
       "/nav/goal_xy", 10, [this](const geometry_msgs::msg::PointStamped::SharedPtr m) { onGoalPoint(m); });
   cmd_json_sub_ = create_subscription<std_msgs::msg::String>(
@@ -320,11 +332,30 @@ void NavNode::onYawEnc(const std_msgs::msg::Float32::SharedPtr msg) {
   yaw_enc_rad_ = msg->data;
 }
 
+void NavNode::onFoldState(const std_msgs::msg::UInt8::SharedPtr msg) {
+  if (msg->data > FOLD_FAULT) return;
+  const auto rx_steady = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lk(mtx_);
+  fold_state_ = msg->data;
+  has_fold_state_ = true;
+  last_fold_state_rx_ = rx_steady;
+}
+
+void NavNode::onGoalValid(const std_msgs::msg::Bool::SharedPtr msg) {
+  if (msg->data) return;
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (goal_source_ == GoalSource::MCU) {
+    has_goal_ = false;
+    goal_source_ = GoalSource::NONE;
+  }
+}
+
 void NavNode::onGoalPoint(const geometry_msgs::msg::PointStamped::SharedPtr msg) {
   if (!std::isfinite(msg->point.x) || !std::isfinite(msg->point.y)) return;
   std::lock_guard<std::mutex> lk(mtx_);
   goal_xy_ = Eigen::Vector2f(static_cast<float>(msg->point.x), static_cast<float>(msg->point.y));
   has_goal_ = true;
+  goal_source_ = GoalSource::MCU;
 }
 
 void NavNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
@@ -338,9 +369,11 @@ void NavNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
     if (extractJsonDouble(js, "x", gx) && extractJsonDouble(js, "y", gy)) {
       goal_xy_ = Eigen::Vector2f(static_cast<float>(gx), static_cast<float>(gy));
       has_goal_ = true;
+      goal_source_ = GoalSource::WEBUI;
     }
   } else if (action == "clear_goal") {
     has_goal_ = false;
+    goal_source_ = GoalSource::NONE;
   } else if (action == "set_lock") {
     bool locked = true;
     if (extractJsonBool(js, "locked", locked)) emergency_locked_ = locked;
@@ -371,9 +404,14 @@ void NavNode::onTimer50Hz() {
     in.vel_map = vel_map_;
     in.yaw_enc_rad = yaw_enc_rad_;
 
+    const auto fold_freshness =
+        evaluateOdomFreshness(has_fold_state_, last_fold_state_rx_, now_steady, fold_state_timeout_s_);
+    in.has_fold_state = fold_freshness.fresh;
+    in.fold_state = fold_freshness.fresh ? fold_state_ : FOLD_UNFOLDED;
+
     if (freshness.fresh) {
       // Estimate TRUE world-frame chassis angular velocity d(yaw_gimbal - yaw_enc)/dt.
-      // Differentiating raw yaw_enc alone conflates fast auto-aim turret motion with chassis spin!
+      // Differentiating raw yaw_enc alone conflates fast turret motion with chassis spin!
       const Eigen::Isometry3d T_mg_now = T_map_odom_ * T_odom_gimbal_;
       const float yaw_g_now = static_cast<float>(std::atan2(T_mg_now.linear()(1, 0), T_mg_now.linear()(0, 0)));
       const float yaw_b_now = yaw_g_now - yaw_enc_rad_;
@@ -471,6 +509,7 @@ void NavNode::onTimer50Hz() {
        << ",\"gx\":" << in.goal_xy.x() << ",\"gy\":" << in.goal_xy.y()
        << ",\"vx\":" << out.vx_gimbal << ",\"vy\":" << out.vy_gimbal << ",\"wr\":" << out.wr_radps
        << ",\"yaw_mode\":" << static_cast<int>(out.yaw_mode)
+       << ",\"fold_state\":" << static_cast<int>(out.fold_state)
        << ",\"mode\":\"" << passageModeName(out.passage_mode) << "\""
        << ",\"state\":\"" << out.nav_state << "\""
        << ",\"td_s\":" << out.tunnel_duck_elapsed_s
@@ -512,6 +551,11 @@ void NavNode::publishTelemetry(const NavStepOutput& out, const Eigen::Vector2f& 
      << "\"plan_status\":\"" << out.plan.status << "\","
      << "\"detail\":\"" << out.detail << "\","
      << "\"yaw_mode\":" << static_cast<int>(out.yaw_mode) << ","
+     << "\"fold_state\":" << static_cast<int>(out.fold_state) << ","
+     << "\"fold_state_name\":\"" << foldStateName(out.fold_state) << "\","
+     << "\"fold_state_fresh\":" << (out.fold_state_fresh ? "true" : "false") << ","
+     << "\"waiting_for_fold\":" << (out.waiting_for_fold ? "true" : "false") << ","
+     << "\"fold_fault_active\":" << (out.fold_fault_active ? "true" : "false") << ","
      << "\"is_through_hole\":" << static_cast<int>(out.is_through_hole) << ","
      << "\"tunnel_duck_elapsed_s\":" << out.tunnel_duck_elapsed_s << ","
      << "\"tunnel_retreating\":" << (out.tunnel_retreating ? "true" : "false") << ","

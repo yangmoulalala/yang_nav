@@ -38,8 +38,9 @@ private:
   double last_reconnect_s_ = -1e9;
   UplinkParser parser_;
 
-  // Simulation encoder state (used when transport_ == "sim")
+  // Simulation encoder & fold state (used when transport_ == "sim")
   float sim_yaw_enc_ = 0.0f;
+  float sim_fold_progress_ = 0.0f;
   double last_sim_t_ = -1.0;
 
   std::mutex mtx_;
@@ -57,6 +58,8 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr sim_goal_sub_;
 
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr yaw_enc_pub_;
+  rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr fold_state_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr goal_valid_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr goal_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
 

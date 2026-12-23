@@ -8,6 +8,21 @@ import math
 import time
 
 
+FOLD_UNFOLDED = 0
+FOLD_FOLDING = 1
+FOLD_FOLDED = 2
+FOLD_UNFOLDING = 3
+FOLD_FAULT = 4
+
+FOLD_STATE_NAMES = {
+    FOLD_UNFOLDED: 'UNFOLDED',
+    FOLD_FOLDING: 'FOLDING',
+    FOLD_FOLDED: 'FOLDED',
+    FOLD_UNFOLDING: 'UNFOLDING',
+    FOLD_FAULT: 'FAULT',
+}
+
+
 @dataclass
 class _TwistCmd:
     vx: float = 0.0
@@ -105,6 +120,10 @@ def main(args=None):
             self.yaw_mode = 0
             self.pause_tx = False
             self.free_spin_radps = float(self.declare_parameter('free_spin_radps', 0.0).value)
+            self.fold_duration_s = max(0.0, float(self.declare_parameter('fold_duration_s', 0.35).value))
+            self.fold_progress = 0.0
+            self.fold_state = FOLD_UNFOLDED
+            self.last_fold_t = time.monotonic()
             self.last_wz = 0.0
             self.last_wz_stamp = None
             self.tx_frames = 0
@@ -112,6 +131,7 @@ def main(args=None):
             self.drive = self.create_publisher(Twist, '/sim/chassis_cmd_vel', 1)
             self.target = self.create_publisher(Float64, '/sim/yaw_joint_target', 1)
             self.angle = self.create_publisher(Float32, '/chassis/big_yaw', 20)
+            self.fold_pub = self.create_publisher(UInt8, '/chassis/fold_state', 20)
             self.status = self.create_publisher(Bool, '/chassis/big_yaw_online', QoSProfile(
                 depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
             self.status_json = self.create_publisher(String, '/chassis/status_json', 10)
@@ -167,12 +187,27 @@ def main(args=None):
                 self.target.publish(Float64(data=-msg.data))
 
         def publish_feedback(self):
-            online = self.state.online(time.monotonic())
+            now = time.monotonic()
+            dt = max(0.0, min(0.05, now - self.last_fold_t))
+            self.last_fold_t = now
+            if self.fold_state != FOLD_FAULT:
+                if self.fold_duration_s <= 1e-3:
+                    self.fold_progress = 1.0 if self.yaw_mode == 2 else 0.0
+                    self.fold_state = FOLD_FOLDED if self.yaw_mode == 2 else FOLD_UNFOLDED
+                elif self.yaw_mode == 2:
+                    self.fold_progress = min(1.0, self.fold_progress + dt / self.fold_duration_s)
+                    self.fold_state = FOLD_FOLDED if self.fold_progress >= 1.0 else FOLD_FOLDING
+                else:
+                    self.fold_progress = max(0.0, self.fold_progress - dt / self.fold_duration_s)
+                    self.fold_state = FOLD_UNFOLDED if self.fold_progress <= 0.0 else FOLD_UNFOLDING
+
+            online = self.state.online(now)
             if online != self.was_online:
                 self.status.publish(Bool(data=online))
                 self.was_online = online
             if online:
                 self.angle.publish(Float32(data=self.state.angle))
+                self.fold_pub.publish(UInt8(data=int(self.fold_state)))
 
         def publish_status_json(self):
             now = time.monotonic()
@@ -186,13 +221,15 @@ def main(args=None):
                 'rx_frames': self.rx_frames,
                 'bad_crc': 0,
                 'yaw_enc': round(float(self.state.angle), 4),
+                'fold_state': int(self.fold_state),
+                'fold_state_name': FOLD_STATE_NAMES.get(self.fold_state, 'UNKNOWN'),
             }
             self.status_json.publish(String(data=json.dumps(payload)))
 
         def tick(self):
             now = time.monotonic()
             cmd = Twist()
-            if self.pause_tx:
+            if self.pause_tx or self.fold_state == FOLD_FAULT:
                 self.drive.publish(cmd)
                 return
             cmd.linear.x, cmd.linear.y = self.state.output(now)
