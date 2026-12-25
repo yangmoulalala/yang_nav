@@ -12,7 +12,7 @@ lidar:
     - name: mid360
       enabled: true
       host_ip: "192.168.10.50"
-      lidar_ip: "192.168.10.123"
+      lidar_ip: "192.168.10.145"
       frame_id: mid360_link
       imu_frame_id: mid360_imu_link
       # 相对云台水平正前中心系 gimbal_nav 的 6-DOF 外参（URDF 为单一几何真源，此处同步用于诊断展示）

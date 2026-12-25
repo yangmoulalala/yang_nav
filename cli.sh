@@ -69,6 +69,17 @@ case "$cmd" in
     source_ros
     exec ros2 launch nav_bringup navigation.launch.py mode:=gazebo launch_gazebo:=true gui:=true "$@"
     ;;
+  run-replay)
+    ensure_configs
+    source_ros
+    bag_arg="${1:-}"
+    if [ -z "$bag_arg" ]; then
+      echo "Usage: bash cli.sh run-replay <bag_or_session_dir> [replay_rate:=1.0 ...]" >&2
+      exit 2
+    fi
+    shift || true
+    exec ros2 launch nav_bringup navigation.launch.py mode:=replay "bag:=$bag_arg" "$@"
+    ;;
   status)
     echo "=== yang_nav v2 status ==="
     echo "Branch: $(git rev-parse --abbrev-ref HEAD)"
@@ -85,6 +96,8 @@ Usage: bash cli.sh <command> [args...]
   test [--fast|--full]  Run regression suite & unit tests
   run-web               Start 7-tab responsive WebUI workbench
   run-nav               Start unified single-process ROS 2 navigation stack
+  run-gazebo            Start Gazebo 3D physics simulation (arena:=rmul|rmuc|custom_room)
+  run-replay <bag_dir>  Replay recorded MCAP bag through live ZLIO + localizer + nav core
   status                Show branch, configs, and running processes
 USAGE
     ;;

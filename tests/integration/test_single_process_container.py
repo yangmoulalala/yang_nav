@@ -36,9 +36,11 @@ def main() -> int:
         "ros2", "launch", "nav_bringup", "navigation.launch.py",
         "mode:=gazebo",
         "launch_gazebo:=true",
+        "arena:=rmul",
         "gui:=false",
         "dynamic_obstacles:=false",
         "auto_record:=true",
+        f"navigation_config:={ROOT / 'config' / 'navigation.default.yaml'}",
         f"session_dir:={tmp_session}",
     ]
     proc = subprocess.Popen(
