@@ -279,21 +279,25 @@ def write_prior_low_pcd_from_pcd(
     path: Path,
     src_pcd: Path,
     *,
-    z_min: float = 0.05,
+    z_min: float = 0.08,
     z_max: float = 1.20,
     voxel: float = 0.05,
     source_transform: dict | None = None,
     target_tmap: TerrainMap | None = None,
 ) -> int:
-    """Transform and downsample a scanned PCD source into the exported terrain coordinate frame."""
+    """Transform and downsample a scanned PCD source into the exported terrain coordinate frame.
+
+    Strictly removes floor sheets using ``target_tmap`` ground elevation so ``prior_low.pcd``
+    only contains vertical wall / obstacle geometry (never flat floor returns!).
+    """
     from nav_terrain.point_cloud import read_pcd
+    from nav_terrain.terrain_map import FLY_SLOPE, STEP_L1, STEP_L2, UNDULATION
 
     pts = np.asarray(read_pcd(src_pcd), dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] < 3 or len(pts) == 0:
         return 0
     pts = pts[:, :3]
     pts = pts[np.all(np.isfinite(pts), axis=1)]
-    pts = pts[(pts[:, 2] >= z_min) & (pts[:, 2] <= z_max)]
     if len(pts) == 0:
         return 0
 
@@ -311,6 +315,37 @@ def write_prior_low_pcd_from_pcd(
         tx, ty, yaw_deg = inferred
         if abs(tx) > 1e-6 or abs(ty) > 1e-6 or abs(yaw_deg) > 1e-6:
             pts = _apply_se2_points(pts, tx, ty, yaw_deg)
+
+    rel_min = max(0.08, float(z_min))
+    rel_max = max(rel_min + 0.15, float(z_max))
+
+    if target_tmap is not None and target_tmap.elevation is not None:
+        elev = np.asarray(target_tmap.elevation, dtype=np.float64)
+        lab = np.asarray(target_tmap.terrain, dtype=np.uint8)
+        flat_vals = elev[(lab == FLAT) & np.isfinite(elev)]
+        z_floor = float(np.median(flat_vals)) if flat_vals.size >= 10 else 0.0
+        ox, oy = float(target_tmap.origin[0]), float(target_tmap.origin[1])
+        res = float(target_tmap.resolution)
+        h, w = lab.shape
+        cc = np.floor((pts[:, 0] - ox) / res).astype(np.int64)
+        rr = np.floor((pts[:, 1] - oy) / res).astype(np.int64)
+        inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
+        # Base ground reference per point: local passable ground elevation if known, else modal z_floor.
+        z_ref = np.full(len(pts), z_floor, dtype=np.float64)
+        if inb.any():
+            ri, ci = rr[inb], cc[inb]
+            passable_set = np.isin(lab[ri, ci], [FLAT, SLOPE, TUNNEL, STEP_L1, STEP_L2, FLY_SLOPE, UNDULATION])
+            loc_z = elev[ri, ci]
+            use_loc = passable_set & np.isfinite(loc_z)
+            inb_idx = np.flatnonzero(inb)
+            z_ref[inb_idx[use_loc]] = loc_z[use_loc]
+        z_rel = pts[:, 2] - z_ref
+        pts = pts[(z_rel >= rel_min) & (z_rel <= rel_max)]
+    else:
+        pts = pts[(pts[:, 2] >= rel_min) & (pts[:, 2] <= rel_max)]
+
+    if len(pts) == 0:
+        return 0
 
     keys = np.floor(pts / voxel).astype(np.int64)
     _, inv = np.unique(keys, axis=0, return_inverse=True)
@@ -463,3 +498,174 @@ def export_v2(
         preview[tmap.terrain == k] = rgb
     write_png(out / 'terrain.png', preview)
     return meta
+
+
+def build_auto_flat_terrain_from_cloud(
+    pcd_path: Path,
+    out_dir: Path,
+    *,
+    cloud_res: float = 0.05,
+    obs_z_min_m: float = 0.08,
+    obs_z_max_m: float = 1.20,
+    min_clear_m: float = 0.20,
+    roof_height_m: float = 0.50,
+    tunnel_trigger_margin_m: float = 1.0,
+) -> dict:
+    """Auto-classify a scanned indoor room 3D point cloud (map_full.pcd) into a runnable terrain bundle.
+
+    Produces:
+      - ``out_dir/auto_terrain.surf.npz`` (editable in WebUI Terrain Editor to refine or paint virtual tunnels/slopes)
+      - ``out_dir/terrain.bin``, ``terrain.msgpack``, ``terrain.json``, ``terrain.png``, ``nav_map.*``
+      - ``out_dir/prior_low.pcd`` (preserved if already present; otherwise extracted from wall points)
+    """
+    from nav_terrain.point_cloud import read_pcd
+    from nav_terrain.surface_project import Project
+    from nav_terrain.surface_seg import SegParams
+    from nav_terrain.terrain_export import ExportConfig, export as export_full
+
+    pcd_path = Path(pcd_path)
+    out_dir = Path(out_dir)
+    pts = np.asarray(read_pcd(pcd_path), dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] < 3 or len(pts) < 30:
+        raise ValueError(f'点云点数不足，无法自动生成地形: {pcd_path.name} ({len(pts)} 点)')
+    pts = pts[:, :3]
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    if len(pts) < 30:
+        raise ValueError(f'有效点云点数不足: {pcd_path.name}')
+
+    # Robustly estimate modal floor elevation z_floor from points near ground ([-0.50, 0.60]m).
+    low_z = pts[(pts[:, 2] >= -0.50) & (pts[:, 2] <= 0.60), 2]
+    if len(low_z) >= 20:
+        edges = np.arange(-0.52, 0.64, 0.02)
+        hist, _ = np.histogram(low_z, bins=edges)
+        peak = int(np.argmax(hist))
+        z_floor_raw = float(0.5 * (edges[peak] + edges[peak + 1]))
+    else:
+        z_floor_raw = float(np.percentile(pts[:, 2], 10.0))
+
+    # Normalize custom flat-room floor elevation cleanly to z=0.0 so relocalization never has a 30cm Z offset
+    # if the scan was captured right after switching off an elevated deck map (e.g. RMUC z=0.30m)!
+    if abs(z_floor_raw) > 0.03:
+        pts = pts.copy()
+        pts[:, 2] -= z_floor_raw
+        if pcd_path.name in ('map_full.pcd', 'prior_low.pcd'):
+            _write_pcd_xyz_binary(pcd_path, pts)
+    z_floor = 0.0
+
+    # Build a standard Surface Project so the result is both immediately runnable AND editable in WebUI!
+    params = SegParams(
+        resolution=cloud_res,
+        cloud_res=cloud_res,
+        cloud_z_min=z_floor - 0.30,
+        cloud_z_max=z_floor + max(1.50, obs_z_max_m + 0.30),
+        min_clear=min_clear_m,
+        roof_height=roof_height_m,
+    )
+    proj = Project.from_cloud(pts, params, str(pcd_path), log=lambda *_a, **_k: None)
+
+    floor_ids: list[int] = []
+    tunnel_ids: list[int] = []
+    obs_ids: list[int] = []
+    for pid in proj.ids():
+        mask = (proj.owner == pid)
+        if not mask.any():
+            continue
+        z_med = float(np.nanmedian(proj.surf.z[mask]))
+        cl_vals = proj.surf.clearance[mask]
+        finite_cl = cl_vals[np.isfinite(cl_vals)]
+        tilt = float(proj.stats['tilt_deg'][pid]) if 'tilt_deg' in proj.stats else 0.0
+        if abs(z_med - z_floor) <= 0.12 and tilt <= 16.0:
+            if finite_cl.size > 0 and (finite_cl.size / float(cl_vals.size)) >= 0.45:
+                cl_med = float(np.median(finite_cl))
+                if 0.18 <= cl_med <= 0.42:
+                    tunnel_ids.append(pid)
+                    continue
+            floor_ids.append(pid)
+        else:
+            obs_ids.append(pid)
+
+    if floor_ids:
+        proj.set_ann(floor_ids, type=FLAT, passable=True)
+    if tunnel_ids:
+        proj.set_ann(tunnel_ids, type=TUNNEL, passable=True)
+    if obs_ids:
+        proj.set_ann(obs_ids, type=OBSTACLE, passable=False)
+
+    # Fallback: if input PCD had no floor points at all (legacy prior_low.pcd), synthesize a flat interior floor
+    # inside the wall bounding box so the room is still navigable rather than completely UNKNOWN!
+    tmap, rep = proj.terrain_map()
+    if int(np.count_nonzero(tmap.terrain == FLAT)) < 25:
+        h, w = tmap.terrain.shape
+        ox, oy = float(tmap.origin[0]), float(tmap.origin[1])
+        res = float(tmap.resolution)
+        wall_pts = pts[(pts[:, 2] >= z_floor + obs_z_min_m) & (pts[:, 2] <= z_floor + obs_z_max_m)]
+        wall_mask = np.zeros((h, w), dtype=bool)
+        if len(wall_pts) > 0:
+            cc = np.floor((wall_pts[:, 0] - ox) / res).astype(np.int64)
+            rr = np.floor((wall_pts[:, 1] - oy) / res).astype(np.int64)
+            inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
+            wall_mask[rr[inb], cc[inb]] = True
+        # Interior of wall bounding box (inset 1 cell from border) becomes FLAT; wall cells become OBSTACLE
+        interior = np.zeros((h, w), dtype=bool)
+        if h > 2 and w > 2:
+            interior[1:-1, 1:-1] = True
+        terrain = np.full((h, w), UNKNOWN, dtype=np.uint8)
+        terrain[interior] = FLAT
+        terrain[wall_mask] = OBSTACLE
+        elev = np.where(terrain == FLAT, np.float32(z_floor),
+                        np.where(terrain == OBSTACLE, np.float32(z_floor + 0.45), np.float32(np.nan)))
+        clear = np.full((h, w), np.float32(np.inf), dtype=np.float32)
+        tmap = TerrainMap(terrain, np.zeros((h, w), dtype=np.uint8), res, (ox, oy),
+                          elevation=elev, clearance=clear)
+        tmap.extra['frame'] = 'map'
+        tmap.extra['source'] = str(pcd_path)
+    else:
+        # Also mark any overhanging/mid-height obstacle points (e.g. 0.10..0.55m walls or lab table edges)
+        # that aren't under a recognized TUNNEL roof as OBSTACLE!
+        h, w = tmap.terrain.shape
+        ox, oy = float(tmap.origin[0]), float(tmap.origin[1])
+        res = float(tmap.resolution)
+        mid_pts = pts[(pts[:, 2] >= z_floor + max(0.10, obs_z_min_m)) & (pts[:, 2] <= z_floor + 0.55)]
+        if len(mid_pts) > 0:
+            cc = np.floor((mid_pts[:, 0] - ox) / res).astype(np.int64)
+            rr = np.floor((mid_pts[:, 1] - oy) / res).astype(np.int64)
+            inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
+            counts = np.zeros((h, w), dtype=np.int32)
+            np.add.at(counts, (rr[inb], cc[inb]), 1)
+            wall_hits = (counts >= 2) & (tmap.terrain != TUNNEL)
+            tmap.terrain[wall_hits] = OBSTACLE
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    surf_path = out_dir / 'auto_terrain.surf.npz'
+    proj.save(surf_path)
+
+    cfg = ExportConfig(speed_limits={'tunnel': 35, 'slope': 60, 'undulation': 50})
+    meta, zones = export_full(tmap, out_dir, cfg, source=str(pcd_path),
+                              metadata={**rep, 'frame': 'map', 'auto_generated': True, 'z_floor_m': round(z_floor, 3)})
+    # Ensure prior_low.pcd exists alongside terrain.bin (export_full already regenerates it when pcd_path != prior_low.pcd)
+    prior_low = out_dir / 'prior_low.pcd'
+    if not prior_low.is_file() or prior_low.stat().st_size < 100:
+        written = write_prior_low_pcd_from_pcd(
+            prior_low, pcd_path, z_min=z_floor + obs_z_min_m, z_max=z_floor + obs_z_max_m,
+            target_tmap=tmap,
+        )
+        if written == 0:
+            write_prior_low_pcd_from_terrain(prior_low, tmap)
+
+    return {
+        'ok': True,
+        'z_floor_m': round(z_floor, 3),
+        'width': int(tmap.width),
+        'height': int(tmap.height),
+        'resolution': float(tmap.resolution),
+        'origin': [float(tmap.origin[0]), float(tmap.origin[1])],
+        'flat_cells': int(np.count_nonzero(tmap.terrain == FLAT)),
+        'obstacle_cells': int(np.count_nonzero(tmap.terrain == OBSTACLE)),
+        'tunnel_cells': int(np.count_nonzero(tmap.terrain == TUNNEL)),
+        'unknown_cells': int(np.count_nonzero(tmap.terrain == UNKNOWN)),
+        'zones': len(zones),
+        'surf_npz': str(surf_path),
+        'terrain_bin': str(out_dir / 'terrain.bin'),
+        'prior_low_pcd': str(prior_low),
+        'meta': meta,
+    }
