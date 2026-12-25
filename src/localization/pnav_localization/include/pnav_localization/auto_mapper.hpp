@@ -74,7 +74,9 @@ private:
   struct Cell {
     Eigen::Vector3f sum{0.f, 0.f, 0.f};
     int hits = 0;
-    int score = 0;  // incremented by hits, decremented by 3D penetrating rays
+    int score = 0;  // incremented by hits, decremented at most once per frame by 3D penetrating rays
+    uint32_t last_hit_frame = 0;
+    uint32_t last_clear_frame = 0;
   };
 
   void writerLoop();
@@ -82,6 +84,7 @@ private:
   AutoMapperConfig cfg_;
   mutable std::mutex mtx_;
   std::unordered_map<VoxelKey, Cell, VoxelKeyHash> cells_;
+  uint32_t frame_id_{0};
   std::atomic<bool> running_{false};
   std::atomic<bool> dirty_{false};
   std::atomic<uint64_t> flush_count_{0};

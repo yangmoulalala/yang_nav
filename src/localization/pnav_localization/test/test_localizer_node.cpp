@@ -367,6 +367,233 @@ TEST(LocalizerNodeTest, AutoMapSavePeriodIsLoadedFromYamlAndFlushesPeriodically)
   EXPECT_NE(last_status.find("\"auto_map_save_period_s\":1.000"), std::string::npos) << last_status;
   EXPECT_TRUE(std::filesystem::exists(expected_pcd))
       << "AutoMapper did not flush within configured 1.0s period; status=" << last_status;
+  EXPECT_TRUE(std::filesystem::exists(session_dir / "auto_map" / "map_full.pcd"))
+      << "Full 3D room map_full.pcd was not flushed alongside prior_low.pcd!";
+
+  exec.remove_node(loc_node);
+  exec.remove_node(tester);
+  loc_node.reset();
+  tester.reset();
+  std::filesystem::remove(cfg_path);
+  std::filesystem::remove_all(session_dir);
+}
+
+TEST(LocalizerNodeTest, PureMappingModeIgnoresOfficialTerrainElevationAndPriorRoi) {
+  const std::string rmuc_dir = std::filesystem::absolute("maps/rmuc/RMUC2027_V1.0.0_terrain").string();
+  const std::string rmuc_terrain = rmuc_dir + "/terrain.bin";
+  if (!std::filesystem::exists(rmuc_terrain)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << rmuc_terrain;
+  }
+
+  RclcppGuard guard;
+  const auto session_dir = std::filesystem::temp_directory_path() / "pnav_test_loc_pure_unfamiliar";
+  std::filesystem::remove_all(session_dir);
+  const std::string cfg_path = writeTempNavConfig(
+      "pnav_test_loc_pure_unfamiliar.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: false\n"
+      "  match_on_startup: false\n"
+      "  continuous_match_correction: false\n"
+      "arena:\n"
+      "  spawn_pose_self: [4.44, 7.37, 0.0]\n"
+      "  gimbal_height_m: 0.05\n"
+      "  prior_map_dir: " + rmuc_dir + "\n"
+      "  terrain_file: " + rmuc_terrain + "\n"
+      "matcher:\n"
+      "  match_z_min_m: 0.08\n"
+      "  match_z_max_m: 0.80\n"
+      "  auto_map_save_period_s: 1.0\n");
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto loc_node = std::make_shared<pnav_localization::LocalizerNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("localizer_pure_unfamiliar_tester");
+
+  nav_msgs::msg::Odometry last_odom;
+  bool got_odom = false;
+  auto odom_sub = tester->create_subscription<nav_msgs::msg::Odometry>(
+      "/localization/odometry", 10, [&](const nav_msgs::msg::Odometry::SharedPtr m) {
+        last_odom = *m;
+        got_odom = true;
+      });
+  auto frame_pub = tester->create_publisher<localization_interfaces::msg::FrontendFrame>("/frontend/frame", 10);
+  auto cmd_pub = tester->create_publisher<std_msgs::msg::String>("/localization/command_json", 10);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(loc_node);
+  exec.add_node(tester);
+
+  // Publish a frame far outside RMUC [0..28, 0..15] ROI (-10, -10) with both a floor point (z=0.0) and a wall point (z=0.30).
+  localization_interfaces::msg::FrontendFrame frame_msg;
+  frame_msg.epoch = 1;
+  frame_msg.odometry.header.stamp = makeStamp(1, 0);
+  frame_msg.odometry.pose.pose.position.x = -14.44;
+  frame_msg.odometry.pose.pose.position.y = -17.37;
+  frame_msg.odometry.pose.pose.orientation.w = 1.0;
+  frame_msg.cloud.height = 1;
+  frame_msg.cloud.width = 4;
+  frame_msg.cloud.point_step = 12;
+  frame_msg.cloud.row_step = 48;
+  frame_msg.cloud.is_dense = true;
+  const char* names[3] = {"x", "y", "z"};
+  for (int i = 0; i < 3; ++i) {
+    sensor_msgs::msg::PointField f;
+    f.name = names[i];
+    f.offset = static_cast<uint32_t>(i * 4);
+    f.datatype = sensor_msgs::msg::PointField::FLOAT32;
+    f.count = 1;
+    frame_msg.cloud.fields.push_back(f);
+  }
+  // Sensor is at map z=0.05 -> p.z=-0.05 lands at map z=0.0 (floor), p.z=+0.25 lands at map z=0.30 (wall).
+  const float pts[12] = {
+      1.0f, 0.0f, -0.05f,
+      1.0f, 0.0f, -0.05f,
+      1.2f, 0.0f,  0.25f,
+      1.2f, 0.0f,  0.25f,
+  };
+  frame_msg.cloud.data.resize(sizeof(pts));
+  std::memcpy(frame_msg.cloud.data.data(), pts, sizeof(pts));
+
+  frame_pub->publish(frame_msg);
+  for (int i = 0; i < 20; ++i) {
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(got_odom);
+  // Pure mapping mode must anchor to flat ground (0.05m), NOT RMUC elevated deck (0.35m)!
+  EXPECT_NEAR(last_odom.pose.pose.position.z, 0.05, 1e-3);
+
+  std_msgs::msg::String flush_cmd;
+  flush_cmd.data = "{\"action\":\"flush_auto_map\"}";
+  cmd_pub->publish(flush_cmd);
+  for (int i = 0; i < 20; ++i) {
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  pnav_localization::PointList low_pts, full_pts;
+  ASSERT_TRUE(pnav_localization::readPcdFile((session_dir / "auto_map" / "prior_low.pcd").string(), low_pts));
+  ASSERT_TRUE(pnav_localization::readPcdFile((session_dir / "auto_map" / "map_full.pcd").string(), full_pts));
+  // Points at map (-8.8, -10.0) are well outside RMUC ROI and must NOT be clipped!
+  EXPECT_GE(low_pts.size(), 1u);
+  EXPECT_GE(full_pts.size(), 2u);
+  bool saw_floor = false;
+  for (const auto& p : full_pts) {
+    if (std::abs(p.z()) < 0.04f) saw_floor = true;
+  }
+  EXPECT_TRUE(saw_floor) << "map_full.pcd must preserve floor points for custom-room terrain generation!";
+
+  exec.remove_node(loc_node);
+  exec.remove_node(tester);
+  loc_node.reset();
+  tester.reset();
+  std::filesystem::remove(cfg_path);
+  std::filesystem::remove_all(session_dir);
+}
+
+TEST(LocalizerNodeTest, HotReloadMapAndSwitchToNoPriorResetsDeckElevationAndAutoMap) {
+  const std::string rmuc_dir = std::filesystem::absolute("maps/rmuc/RMUC2027_V1.0.0_terrain").string();
+  const std::string rmul_dir = std::filesystem::absolute("maps/rmul/RMUL2027_3V3_V1.0.0_terrain").string();
+  if (!std::filesystem::exists(rmuc_dir + "/terrain.bin") ||
+      !std::filesystem::exists(rmul_dir + "/terrain.bin")) {
+    GTEST_SKIP() << "RMUC/RMUL official maps not present";
+  }
+
+  RclcppGuard guard;
+  const auto session_dir = std::filesystem::temp_directory_path() / "pnav_test_loc_hot_reload";
+  std::filesystem::remove_all(session_dir);
+  const std::string cfg_path = writeTempNavConfig(
+      "pnav_test_loc_hot_reload.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: true\n"
+      "  match_on_startup: false\n"
+      "  continuous_match_correction: false\n"
+      "arena:\n"
+      "  spawn_pose_self: [4.44, 7.37, 0.0]\n"
+      "  gimbal_height_m: 0.05\n"
+      "  prior_map_dir: " + rmuc_dir + "\n"
+      "  terrain_file: " + rmuc_dir + "/terrain.bin\n");
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto loc_node = std::make_shared<pnav_localization::LocalizerNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("localizer_hot_reload_tester");
+
+  nav_msgs::msg::Odometry last_odom;
+  bool got_odom = false;
+  std::string last_status;
+  auto odom_sub = tester->create_subscription<nav_msgs::msg::Odometry>(
+      "/localization/odometry", 10, [&](const nav_msgs::msg::Odometry::SharedPtr m) {
+        last_odom = *m;
+        got_odom = true;
+      });
+  auto status_sub = tester->create_subscription<std_msgs::msg::String>(
+      "/localization/status_json", 10, [&](const std_msgs::msg::String::SharedPtr m) { last_status = m->data; });
+  auto pred_pub = tester->create_publisher<localization_interfaces::msg::FrontendOdometry>("/frontend/odometry", 10);
+  auto cmd_pub = tester->create_publisher<std_msgs::msg::String>("/localization/command_json", 10);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(loc_node);
+  exec.add_node(tester);
+
+  auto pump = [&](int ms) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  };
+  pump(100);
+
+  // 1. Initial RMUC pose sits on ~0.30m deck (+ 0.05m gimbal => ~0.35m)
+  localization_interfaces::msg::FrontendOdometry pred;
+  pred.epoch = 1;
+  pred.odometry.header.stamp = makeStamp(1, 0);
+  pred.odometry.pose.pose.orientation.w = 1.0;
+  pred_pub->publish(pred);
+  pump(250);
+  ASSERT_TRUE(got_odom);
+  EXPECT_NEAR(last_odom.pose.pose.position.z, 0.35, 0.04);
+  EXPECT_NE(last_status.find("RMUC2027_V1.0.0_terrain"), std::string::npos) << last_status;
+
+  // 2. Dynamic switch to no-prior mode must re-anchor cleanly to (0, 0, z=0.05) instead of inheriting RMUC deck Z!
+  std_msgs::msg::String sw_cmd;
+  sw_cmd.data = "{\"action\":\"set_switches\",\"use_prior_terrain_map\":false,\"reset_origin\":true}";
+  cmd_pub->publish(sw_cmd);
+  pump(120);
+  pred.odometry.header.stamp = makeStamp(1, 200000000u);
+  pred_pub->publish(pred);
+  pump(150);
+  EXPECT_NEAR(last_odom.pose.pose.position.x, 0.0, 1e-3);
+  EXPECT_NEAR(last_odom.pose.pose.position.y, 0.0, 1e-3);
+  EXPECT_NEAR(last_odom.pose.pose.position.z, 0.05, 1e-3);
+
+  // 3. Rewrite navigation_config to RMUL and hot-reload -> loaded_prior_path & spawn pose update live!
+  writeTempNavConfig(
+      "pnav_test_loc_hot_reload.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: true\n"
+      "  match_on_startup: false\n"
+      "  continuous_match_correction: false\n"
+      "arena:\n"
+      "  spawn_pose_self: [1.25, 1.25, 1.5708]\n"
+      "  gimbal_height_m: 0.05\n"
+      "  prior_map_dir: " + rmul_dir + "\n"
+      "  terrain_file: " + rmul_dir + "/terrain.bin\n");
+  last_status.clear();
+  std_msgs::msg::String rel_cmd;
+  rel_cmd.data = "{\"action\":\"reload_map\"}";
+  cmd_pub->publish(rel_cmd);
+  pump(250);
+  pred.odometry.header.stamp = makeStamp(1, 400000000u);
+  pred_pub->publish(pred);
+  pump(250);
+  EXPECT_NE(last_status.find("RMUL2027_3V3_V1.0.0_terrain"), std::string::npos) << last_status;
+  EXPECT_NEAR(last_odom.pose.pose.position.x, 1.25, 1e-3);
+  EXPECT_NEAR(last_odom.pose.pose.position.y, 1.25, 1e-3);
+  EXPECT_NEAR(last_odom.pose.pose.position.z, 0.05, 0.03);
 
   exec.remove_node(loc_node);
   exec.remove_node(tester);

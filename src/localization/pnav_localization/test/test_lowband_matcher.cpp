@@ -198,6 +198,52 @@ TEST(AutoMapperTest, RayClearingRemovesGhostAndAtomicPcdPersists) {
   std::filesystem::remove(tmp_pcd);
 }
 
+TEST(AutoMapperTest, DenseRayClearingErasesSaturatedMovingObstacleWhileKeepingWallAndFloor) {
+  AutoMapper mapper;
+  AutoMapperConfig cfg;
+  cfg.voxel_size_m = 0.05f;
+  cfg.z_min_m = -0.30f;
+  cfg.z_max_m = 1.80f;
+  cfg.use_explicit_roi = false;
+  mapper.configure(cfg);
+
+  const Eigen::Vector3f sensor(1.0f, 2.0f, 0.25f);
+  // 1. Saturate a transient dynamic box at x=3.0, y=2.0, z=0.25 alongside real wall (x=6.0) and floor (z=0.0)
+  PointList frame_obs;
+  for (int i = 0; i < 6; ++i) {
+    frame_obs.emplace_back(3.02f, 2.02f, 0.25f);
+    frame_obs.emplace_back(6.02f, 2.02f, 0.25f);
+    frame_obs.emplace_back(3.02f, 2.02f, 0.00f);
+  }
+  for (int f = 0; f < 10; ++f) mapper.integrate(frame_obs, sensor);
+
+  // 2. Dynamic box leaves; 5 frames of behind-wall rays hit x=6.02 plus unrelated clutter points
+  PointList frame_clear;
+  for (int i = 0; i < 200; ++i) {
+    frame_clear.emplace_back(6.02f, 2.02f, 0.25f);
+    frame_clear.emplace_back(3.02f, 2.02f, 0.00f);
+    frame_clear.emplace_back(1.0f + 0.02f * i, 5.0f, 0.40f);
+  }
+  for (int f = 0; f < 5; ++f) mapper.integrate(frame_clear, sensor);
+
+  const PointList snap = mapper.snapshot(2);
+  bool found_ghost = false, found_wall = false, found_floor = false;
+  for (const auto& p : snap) {
+    if (std::abs(p.x() - 3.02f) < 0.08f && std::abs(p.y() - 2.02f) < 0.08f && std::abs(p.z() - 0.25f) < 0.08f) {
+      found_ghost = true;
+    }
+    if (std::abs(p.x() - 6.02f) < 0.08f && std::abs(p.y() - 2.02f) < 0.08f && std::abs(p.z() - 0.25f) < 0.08f) {
+      found_wall = true;
+    }
+    if (std::abs(p.x() - 3.02f) < 0.08f && std::abs(p.y() - 2.02f) < 0.08f && std::abs(p.z() - 0.00f) < 0.08f) {
+      found_floor = true;
+    }
+  }
+  EXPECT_FALSE(found_ghost) << "Saturated moving dynamic obstacle must be erased by behind-wall 3D rays!";
+  EXPECT_TRUE(found_wall) << "Static wall hit surface must never be eroded by ray-clearing!";
+  EXPECT_TRUE(found_floor) << "Static floor surface must never be eroded by horizontal/overhead rays!";
+}
+
 TEST(AutoMapperTest, NegativeQuadrantPointsAccumulateInAllModes) {
   AutoMapper mapper;
   AutoMapperConfig cfg;

@@ -31,6 +31,7 @@ void AutoMapper::stop() {
 void AutoMapper::integrate(const PointList& points_in_map, const Eigen::Vector3f& sensor_in_map) {
   if (points_in_map.empty() || !sensor_in_map.allFinite()) return;
   std::lock_guard<std::mutex> lk(mtx_);
+  const uint32_t cur_frame = ++frame_id_;
 
   const float inv = 1.0f / std::max(0.02f, cfg_.voxel_size_m);
   const float max_r2 = cfg_.max_sensor_range_m * cfg_.max_sensor_range_m;
@@ -46,36 +47,10 @@ void AutoMapper::integrate(const PointList& points_in_map, const Eigen::Vector3f
             static_cast<int32_t>(std::floor(p.z() * inv))};
   };
 
-  // Subsample rays for 3D ray-clearing (strictly 3D traversal so high rays never erase low objects!)
-  const size_t ray_stride = std::max<size_t>(1, points_in_map.size() / 400);
-
-  for (size_t idx = 0; idx < points_in_map.size(); ++idx) {
-    const auto& p = points_in_map[idx];
+  // Pass 1: Accumulate strictly field-internal hits first (marks last_hit_frame = cur_frame so
+  // grazing / behind-edge rays in the SAME frame can never self-erase a voxel hit in this frame!)
+  for (const auto& p : points_in_map) {
     if (!p.allFinite()) continue;
-
-    // 1. 3D ray-clearing along intermediate voxels strictly before the hit point
-    if ((idx % ray_stride) == 0 && !cells_.empty()) {
-      const Eigen::Vector3f dir = p - sensor_in_map;
-      const float dist = dir.norm();
-      if (dist > 0.45f && dist < 12.0f) {
-        const Eigen::Vector3f unit = dir / dist;
-        const float step = std::max(cfg_.voxel_size_m * 1.5f, 0.075f);
-        const float end_d = dist - cfg_.voxel_size_m * 2.0f;
-        for (float d = 0.35f; d < end_d; d += step) {
-          const Eigen::Vector3f q = sensor_in_map + unit * d;
-          if (q.z() < cfg_.z_min_m || q.z() > cfg_.z_max_m) continue;
-          auto it = cells_.find(toKey(q));
-          if (it != cells_.end()) {
-            it->second.score -= 1;
-            if (it->second.score <= -2) {
-              cells_.erase(it);
-            }
-          }
-        }
-      }
-    }
-
-    // 2. Accumulate strictly field-internal low-band hits (supports all 4 quadrants & arbitrary origin)
     if (p.z() < cfg_.z_min_m || p.z() > cfg_.z_max_m) continue;
     const float dx_s = p.x() - sensor_in_map.x();
     const float dy_s = p.y() - sensor_in_map.y();
@@ -88,7 +63,46 @@ void AutoMapper::integrate(const PointList& points_in_map, const Eigen::Vector3f
       cell.sum += p;
       cell.hits += 1;
     }
-    cell.score = std::min(12, cell.score + 2);
+    if (cell.last_hit_frame != cur_frame) {
+      cell.score = std::min(8, cell.score + 2);
+      cell.last_hit_frame = cur_frame;
+    }
+  }
+
+  // Pass 2: Dense 3D ray-clearing strictly before each hit surface (step <= voxel_size, at most
+  // one -2 decrement per voxel per frame, skipping any voxel hit in cur_frame!).
+  // Saturated dynamic obstacles (score=8) clear cleanly in 4 consecutive frames (~0.4s) once open.
+  const size_t ray_stride = std::max<size_t>(1, points_in_map.size() / 1200);
+  const float ray_step = std::max(cfg_.voxel_size_m * 0.90f, 0.045f);
+  const float surface_guard = cfg_.voxel_size_m * 2.5f;
+
+  if (!cells_.empty()) {
+    for (size_t idx = 0; idx < points_in_map.size(); idx += ray_stride) {
+      const auto& p = points_in_map[idx];
+      if (!p.allFinite()) continue;
+      const Eigen::Vector3f dir = p - sensor_in_map;
+      const float dist = dir.norm();
+      if (dist <= 0.45f || dist >= 12.0f) continue;
+      const Eigen::Vector3f unit = dir / dist;
+      const float end_d = dist - surface_guard;
+      VoxelKey prev_key{INT32_MAX, INT32_MAX, INT32_MAX};
+      for (float d = 0.35f; d < end_d; d += ray_step) {
+        const Eigen::Vector3f q = sensor_in_map + unit * d;
+        if (q.z() < cfg_.z_min_m || q.z() > cfg_.z_max_m) continue;
+        const VoxelKey qk = toKey(q);
+        if (qk == prev_key) continue;
+        prev_key = qk;
+        auto it = cells_.find(qk);
+        if (it != cells_.end() && it->second.last_hit_frame != cur_frame &&
+            it->second.last_clear_frame != cur_frame) {
+          it->second.last_clear_frame = cur_frame;
+          it->second.score -= 2;
+          if (it->second.score <= 0) {
+            cells_.erase(it);
+          }
+        }
+      }
+    }
   }
 
   dirty_.store(true);

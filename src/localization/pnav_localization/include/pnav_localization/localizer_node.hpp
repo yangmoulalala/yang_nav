@@ -62,14 +62,18 @@ private:
                         const Eigen::Isometry3d* ref_T_odom_body = nullptr);
   double targetAnchorZ(double x, double y) const;
   void computeLocalMatchBand(double x, double y, float& z_min_out, float& z_max_out) const;
+  void syncAutoMapperConfig();
+  void reloadMapFromConfig();
 
   // Configuration
   std::string config_path_;
+  std::string session_dir_;
   std::string map_frame_ = "map";
   std::string odom_frame_ = "lio_odom";
   std::string sensor_frame_ = "mid360_imu_link";
   std::string body_frame_ = "gimbal_nav";
   std::string prior_pcd_path_;
+  std::string terrain_file_path_;
 
   bool use_prior_terrain_map_ = true;
   bool match_on_startup_ = true;
@@ -94,6 +98,7 @@ private:
   mutable std::mutex matcher_mtx_;
   LowBandMatcher matcher_;
   AutoMapper auto_mapper_;
+  AutoMapper full_mapper_;  // Full-height + floor 3D map (z in [-0.30, 1.80]m) for custom-room terrain annotation
 
   // Live state (guarded by state_mtx_)
   mutable std::mutex state_mtx_;
