@@ -10,7 +10,7 @@ from sentry_gazebo.prepare_world import generate
 from sentry_gazebo.sdf_builder import build
 
 
-@pytest.mark.parametrize('arena', ['rmul', 'rmuc'])
+@pytest.mark.parametrize('arena', ['rmul', 'rmuc', 'custom_room'])
 def test_installed_world_resources(tmp_path, arena):
     world = generate(tmp_path, urdf_path(), arena=arena)
     assert (tmp_path / 'models/sentry_description/meshes/base_link.stl').is_file()
@@ -19,10 +19,10 @@ def test_installed_world_resources(tmp_path, arena):
                    env={**os.environ, **gz_environment(tmp_path)}, timeout=30)
 
 
-@pytest.mark.parametrize('arena', ['rmul', 'rmuc'])
+@pytest.mark.parametrize('arena', ['rmul', 'rmuc', 'custom_room'])
 def test_world_with_dynamic_obstacles_passes_sdf_check(tmp_path, arena):
     enabled, obstacles = A.load_dynamic_obstacles(arena=arena)
-    assert enabled and len(obstacles) >= 3
+    assert enabled and len(obstacles) >= 2
     world = generate(tmp_path, urdf_path(), arena=arena, dynamic_obstacles=obstacles)
     subprocess.run(['gz', 'sdf', '-k', str(world)], check=True,
                    env={**os.environ, **gz_environment(tmp_path)}, timeout=30)

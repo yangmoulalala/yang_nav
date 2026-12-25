@@ -67,12 +67,18 @@ ARENAS = {
              'spawn': A.RMUC_SPAWN_XY_YAW, 'spawn_team': A.RMUC_SPAWN_TEAM,
              'floor_z': A.RMUC_SPAWN_FLOOR_Z,
              'camera': '-18 -14 12 0 0.5 0.66'},
+    'custom_room': {'world': 'custom_room', 'centre': (5.0, 4.0),
+                    'spawn': A.CUSTOM_ROOM_SPAWN_XY_YAW, 'spawn_team': 'red',
+                    'floor_z': 0.0,
+                    'camera': '-1.8 -2.2 6.8 0 0.62 0.78'},
 }
 
 
 def spawn_of(arena, team=None):
     """(x, y, yaw) spawn of ``team`` on ``arena``; ``None`` keeps the arena's own spawn."""
     cfg = ARENAS[arena]
+    if arena == 'custom_room':
+        return tuple(cfg['spawn'])
     return A.team_spawn(cfg['spawn'], cfg['spawn_team'], team or cfg['spawn_team'],
                         cfg['centre'])
 
@@ -394,6 +400,23 @@ def arena_model_xml(w, indent, with_visual_mesh):
     w(indent, '</model>')
 
 
+def custom_room_arena_model_xml(w, indent):
+    """Static asymmetric indoor laboratory / corridor test room (no official prior map)."""
+    w(indent, '<model name="custom_room">')
+    w(indent + 2, '<static>true</static>')
+    w(indent + 2, '<pose>0 0 0 0 0 0</pose>')
+    w(indent + 2, '<link name="arena">')
+    inertial_xml(w, indent + 4, 1.0, 1.0, 1.0, 1.0)
+    for entry in A.CUSTOM_ROOM_BOXES:
+        name, _mn, _size, rgba = entry
+        centre, size = A.box_center(entry)
+        box_xml(w, indent + 4, centre, size, rgba, '%s_visual' % name)
+        box_xml(w, indent + 4, centre, size, (0, 0, 0, 1), '%s_collision' % name,
+                collision=True, mu=A.box_mu(name))
+    w(indent + 2, '</link>')
+    w(indent, '</model>')
+
+
 def rmuc_arena_model_xml(w, indent):
     """Static RMUC 2027 field: CAD mesh visual + triangle-mesh collision."""
     w(indent, '<model name="rmuc_2027">')
@@ -409,6 +432,23 @@ def rmuc_arena_model_xml(w, indent):
     w(indent + 6, '<surface><friction><ode><mu>%s</mu><mu2>%s</mu2></ode></friction></surface>'
       % (n(A.FLOOR_MU), n(A.FLOOR_MU)))
     w(indent + 4, '</collision>')
+    w(indent + 2, '</link>')
+    w(indent, '</model>')
+
+
+def custom_room_arena_model_xml(w, indent):
+    """Static asymmetric indoor laboratory / corridor test room (no official prior map)."""
+    w(indent, '<model name="custom_room">')
+    w(indent + 2, '<static>true</static>')
+    w(indent + 2, '<pose>0 0 0 0 0 0</pose>')
+    w(indent + 2, '<link name="arena">')
+    inertial_xml(w, indent + 4, 1.0, 1.0, 1.0, 1.0)
+    for entry in A.CUSTOM_ROOM_BOXES:
+        name, _mn, _size, rgba = entry
+        centre, size = A.box_center(entry)
+        box_xml(w, indent + 4, centre, size, rgba, '%s_visual' % name)
+        box_xml(w, indent + 4, centre, size, (0, 0, 0, 1), '%s_collision' % name,
+                collision=True, mu=A.box_mu(name))
     w(indent + 2, '</link>')
     w(indent, '</model>')
 
@@ -766,6 +806,8 @@ def world_xml(w, urdf, view=False, arena_mesh=True, arena='rmul', team=None, dyn
     # from the two mesh directories listed in GZ_SIM_RESOURCE_PATH
     if arena == 'rmuc':
         rmuc_arena_model_xml(w, 4)
+    elif arena == 'custom_room':
+        custom_room_arena_model_xml(w, 4)
     else:
         arena_model_xml(w, 4, with_visual_mesh=arena_mesh)
     robot_model_xml(w, 4, urdf, spawn=spawn_of(arena, team), floor_z=cfg['floor_z'])

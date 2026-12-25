@@ -167,7 +167,7 @@ def main(argv=None):
 
             if obstacles_json:
                 raw = json.loads(obstacles_json)
-                default_floor = 0.01 if arena == 'rmul' else A.RMUC_SPAWN_FLOOR_Z
+                default_floor = 0.01 if arena in ('rmul', 'custom_room') else A.RMUC_SPAWN_FLOOR_Z
                 specs = A.normalize_dynamic_obstacles(raw, default_floor_z=default_floor)
             else:
                 _enabled, specs = A.load_dynamic_obstacles(arena=arena, config_path=sim_config or None)

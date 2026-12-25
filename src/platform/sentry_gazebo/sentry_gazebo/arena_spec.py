@@ -60,6 +60,11 @@ ROBOT_Z = 0.062          # wheel bottoms on the floor (joint z 0.003 - radius 0.
 RMUC_SPAWN_XY_YAW = (-9.5, 0.0, 0.0)
 RMUC_SPAWN_FLOOR_Z = 0.30
 
+# Unfamiliar indoor test room (``arena:=custom_room``): asymmetric 10 x 8 m lab/corridor
+# with cardboard boxes, overhanging workbench, 0.88 m narrow doorway, 0.85 m x 0.25 m
+# homemade low tunnel, and patrolling dynamic obstacles (zero prebuilt official prior!).
+CUSTOM_ROOM_SPAWN_XY_YAW = (1.5, 1.5, 0.0)
+
 # Teams.  Both fields are point-symmetric: the blue half is the red half turned
 # 180 deg about the field centre, so one team's spawn mirrors onto the other's.
 TEAMS = ('red', 'blue')
@@ -266,6 +271,11 @@ PERIMETER = (0.26, 0.27, 0.30, 1.0)
 CROWN = (0.72, 0.20, 0.20, 1.0)
 WORKBENCH = (0.80, 0.62, 0.36, 1.0)
 GROUND = (0.20, 0.21, 0.23, 1.0)
+ROOM_WALL = (0.76, 0.77, 0.79, 1.0)
+ROOM_FLOOR = (0.58, 0.60, 0.62, 1.0)
+CARDBOARD = (0.74, 0.56, 0.34, 1.0)
+CABINET = (0.34, 0.42, 0.52, 1.0)
+BEAM = (0.28, 0.30, 0.34, 1.0)
 
 PERIMETER_MU = 0.8
 FLOOR_MU = 0.8
@@ -319,6 +329,40 @@ ARENA_BOXES = (
     ('crown_north', (-0.3, 8.0, 0.4), (12.6, 0.2, 0.02), CROWN),
     ('crown_west', (-0.2, 0.0, 0.4), (0.2, 8.0, 0.02), CROWN),
     ('crown_east', (12.0, 0.0, 0.4), (0.2, 8.0, 0.02), CROWN),
+)
+
+# Asymmetric unfamiliar indoor laboratory / corridor test room (10.0 x 8.0 m, z=0 floor):
+# - Wide south corridor (y in [0.0, 2.55]) for free-cruise & dynamic avoidance
+# - Narrow 0.88 m doorway (x in [4.20, 4.55], y in [4.00, 4.88]) for 3-DOF narrow-corridor alignment
+# - Homemade 0.85 m x 0.25 m low tunnel (x in [4.15, 4.60], y in [7.00, 7.85], lintel z=0.25..0.29)
+# - Cardboard boxes, storage pillar, and overhanging lab workbench (tabletop z=0.34..0.40)
+# - High perimeter walls (2.6 m) + open overhead trusses (z=2.6 m) for realistic indoor ZLIO + clear GUI view
+CUSTOM_ROOM_BOXES = (
+    # --- floor & ground skirt ---
+    ('room_ground', (-2.0, -2.0, -0.14), (14.0, 12.0, 0.06), GROUND),
+    ('room_floor', (0.0, 0.0, -0.10), (10.0, 8.0, 0.10), ROOM_FLOOR),
+    # --- 2.6 m perimeter walls ---
+    ('wall_south', (-0.25, -0.25, -0.10), (10.50, 0.25, 2.70), ROOM_WALL),
+    ('wall_north', (-0.25, 8.00, -0.10), (10.50, 0.25, 2.70), ROOM_WALL),
+    ('wall_west', (-0.25, 0.00, -0.10), (0.25, 8.00, 2.70), ROOM_WALL),
+    ('wall_east', (10.00, 0.00, -0.10), (0.25, 8.00, 2.70), ROOM_WALL),
+    # --- overhead lighting trusses (realistic high-Z ZLIO planes without blocking top-down GUI view) ---
+    ('ceiling_beam_west', (2.10, 0.0, 2.55), (0.25, 8.0, 0.18), BEAM),
+    ('ceiling_beam_east', (7.60, 0.0, 2.55), (0.25, 8.0, 0.18), BEAM),
+    ('ceiling_beam_mid', (0.0, 3.90, 2.55), (10.0, 0.25, 0.18), BEAM),
+    # --- interior partition walls (wide south corridor + 0.88 m doorway + 0.85 m x 0.25 m tunnel) ---
+    ('partition_south', (4.20, 2.55, 0.0), (0.35, 1.45, 1.15), PARAPET),
+    ('partition_north', (4.15, 4.88, 0.0), (0.45, 2.12, 1.15), PARAPET),
+    ('tunnel_north_jamb', (4.15, 7.85, 0.0), (0.45, 0.15, 0.80), PARAPET),
+    ('tunnel_lintel_250mm', (4.15, 6.95, 0.25), (0.45, 0.95, 0.04), CARDBOARD),
+    # --- asymmetric room clutter (boxes, corner desk, center cabinet, overhanging lab table) ---
+    ('crate_west', (1.55, 4.70, 0.0), (0.75, 0.75, 0.55), CARDBOARD),
+    ('corner_shelf_nw', (0.0, 6.80, 0.0), (1.30, 1.20, 0.90), CABINET),
+    ('pillar_east', (7.30, 3.60, 0.0), (0.85, 0.85, 1.10), CABINET),
+    ('crate_se', (7.40, 1.40, 0.0), (0.70, 0.65, 0.42), CARDBOARD),
+    ('table_ne_top', (8.90, 5.40, 0.34), (1.10, 1.60, 0.06), WORKBENCH),
+    ('table_ne_leg_s', (8.95, 5.45, 0.0), (0.08, 0.08, 0.34), METAL),
+    ('table_ne_leg_n', (8.95, 6.87, 0.0), (0.08, 0.08, 0.34), METAL),
 )
 
 def box_center(entry):
@@ -412,6 +456,26 @@ DYNAMIC_OBSTACLES = {
             'rgba': (0.96, 0.72, 0.16, 1.0),
         },
     ),
+    'custom_room': (
+        {
+            'name': 'dyn_obs_lab_corridor',
+            'waypoints': ((6.0, 2.0), (6.0, 6.2)),
+            'floor_z': 0.01,
+            'speed': 0.75,
+            'pause_s': 0.5,
+            'size': DYNAMIC_OBSTACLE_SIZE,
+            'rgba': (0.95, 0.42, 0.10, 1.0),
+        },
+        {
+            'name': 'dyn_obs_lab_south',
+            'waypoints': ((2.8, 1.25), (4.7, 1.25)),
+            'floor_z': 0.01,
+            'speed': 0.65,
+            'pause_s': 0.6,
+            'size': DYNAMIC_OBSTACLE_SIZE,
+            'rgba': (0.18, 0.62, 0.95, 1.0),
+        },
+    ),
 }
 
 
@@ -476,7 +540,7 @@ def load_dynamic_obstacles(arena='rmul', config_path=None):
     Returns ``(enabled, obstacles)``. When ``config_path`` is omitted or has no
     ``dynamic_obstacles`` section, returns ``(True, default_presets)``.
     """
-    default_floor = 0.01 if arena == 'rmul' else RMUC_SPAWN_FLOOR_Z
+    default_floor = 0.01 if arena in ('rmul', 'custom_room') else RMUC_SPAWN_FLOOR_Z
     presets = DYNAMIC_OBSTACLES.get(arena, ())
     if not config_path:
         return True, normalize_dynamic_obstacles(presets, default_floor_z=default_floor)

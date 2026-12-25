@@ -13,6 +13,9 @@ def test_load_dynamic_obstacles_defaults_and_yaml_override(tmp_path):
     enabled_c, rmuc_obs = A.load_dynamic_obstacles('rmuc')
     assert enabled_c is True
     assert len(rmuc_obs) == 4
+    enabled_r, room_obs = A.load_dynamic_obstacles('custom_room')
+    assert enabled_r is True
+    assert len(room_obs) == 2
 
     # Custom YAML override with speed_scale & custom waypoints
     cfg = tmp_path / 'sim.yaml'

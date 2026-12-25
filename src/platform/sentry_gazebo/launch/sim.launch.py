@@ -165,9 +165,10 @@ def generate_launch_description():
                               description='calibrated MCU +X offset from CAD turret zero (rad)'),
         DeclareLaunchArgument('chassis', default_value='true',
                               description='MCU interface simulator; false only for direct sensor regression'),
-        DeclareLaunchArgument('arena', default_value='rmul', choices=['rmul', 'rmuc'],
+        DeclareLaunchArgument('arena', default_value='rmul', choices=['rmul', 'rmuc', 'custom_room'],
                               description='rmul: RMUL 2027 3v3 field (model://rmul_2027); '
-                                          'rmuc: RMUC 2027 full field (model://rmuc_2027)'),
+                                          'rmuc: RMUC 2027 full field (model://rmuc_2027); '
+                                          'custom_room: unfamiliar 10x8m indoor test room'),
         DeclareLaunchArgument('uwb', default_value='true',
                               description='run the referee UWB (0x0203) simulator on /uwb_pose '
                                           '(arena:=rmuc only; ignored on rmul)'),
