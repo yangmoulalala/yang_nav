@@ -110,9 +110,10 @@
      - `tools/web_ui/`（5 页响应式工作台）；
      - `tests/`（固化回归套件 + `sentry_sim_runner` 轻量快速仿真 + 四件套视觉报告生成器）；
      - `docs/mcu_protocol_todo.md`（记录 STM32H723 USB-CDC 真车协议对齐清单）。
-2. **单进程零拷贝容器**：
-   - 将 `zlio::ros::OdometryNode`、`pnav_localization::LocalizerNode`、`sentry_nav_core::NavNode`（以及真车模式下的 `chassis_comm::ChassisCommNode`）编译为 `rclcpp_components` 共享库，在 `nav_bringup/launch/navigation.launch.py` 中拉入同一个 `pnav_container`（`component_container_mt`）并启用 `use_intra_process_comms:=true`（`lidar_fusion` 仍由 `merge.launch.py` 独立启动；Gazebo 模式下 `/chassis/*` 由 `sentry_gazebo/chassis_sim` 提供）；
-   - 启动脚本（`navigation.launch.py` 及 `cli.sh`）强制导出 `ROS_LOCALHOST_ONLY=1`，杜绝雷达静网卡与调试 Wi-Fi 引发的 DDS 组播断流。
+2. **单进程零拷贝容器与三态启动**：
+   - 将 `zlio::ros::OdometryNode`、`pnav_localization::LocalizerNode`、`sentry_nav_core::NavNode`（以及真车模式下的 `chassis_comm::ChassisCommNode`）编译为 `rclcpp_components` 共享库，在 `nav_bringup/launch/navigation.launch.py` 中拉入同一个 `pnav_container`（`component_container_mt`）并启用 `use_intra_process_comms:=true`；
+   - `mode:=real` 默认自动拉起 `livox_ros_driver2_node`（参数来自 `bringup/config/real/livox_driver.yaml`，并从 `config/hardware.yaml` 同步 `host_ip / lidar_ip` 生成临时 `MID360_config.json`，实现单一配置真源）；`mode:=replay` 专用于 MCAP 离线回放，按 `metadata.yaml` 自动识别真车/仿真 IMU 标度与点云话题并严格过滤旧 `/tf`、`/localization/*`、`/nav/*`、`/cmd_vel`；
+   - 全栈统一采用 `config/fastdds_shm.xml` 纯共享内存 FastDDS 配置，消除双网卡断联并兼容 WSL2 mirrored 网络。
 3. **单一 `config/` 四档配置真理源**：
    - `config/hardware.default.yaml`：雷达配置、串口路径/波特率/udev 别名、`sensor_timeout_s`；
    - `config/navigation.default.yaml`：3 个正交布尔开关、场地尺寸、出生偏移 `spawn_pose_self[3]`、先验图/地形路径（`terrain.bin`）、ZLIO 熔断与匹配带通参数、正方形尺寸 `0.594`、ESDF/老化/统一 21cm 障碍高度/MPPI 全部参数；
@@ -196,9 +197,10 @@
    - 开启 `continuous_match_correction` 时，后台 1~2Hz 执行局部双分辨率点到面 ICP；
    - 对 6×6 信息矩阵（Hessian）做特征值分解，将低于阈值的退化方向修正量置零（防止沿长直围挡行驶时顺墙瞎滑）；
    - 单步修正限幅（平移 `≤ 0.03 m`、旋转 `≤ 1.5°`）平滑注入 `T_map_odom`；**遮挡或失配时直接静默跳过，绝不冻结位姿、绝不进入 `LOST`！** 过洞期间（`pause_match_update == true`）主动暂停写入修正防微跳。
-6. **运行即建图 + 半场 180° 拼全场**：
-   - 无论当前是 CAD 匹配还是纯 LIO，后台始终在统一己方场地系下累积经过射线穿透清残影的干净场内低空点云（`z ∈ [0.08, 1.00] m`），每 `10 s` 原子落盘至 `logs/<时间戳>/auto_map/`；
-   - 提供 Web 一键「半场 180° 拼全场」：将单次适应性训练扫到的己方半场低空点云绕场地中心 `(L/2, W/2)` 旋转 180° 合并成完整全场图（由于低空严格对称，红方图蓝方 100% 通用）。
+6. **运行即建图（双路低空 + 全 3D 含地面）+ 非官方自定义场地闭环 + 半场 180° 拼全场**：
+   - 后台同时以 10 s 原子落盘 `logs/<时间戳>/auto_map/prior_low.pcd`（低空墙体，专供 ICP 匹配）与 `map_full.pcd`（`z ∈ [-0.30, 1.80] m` 含地面、墙体与 250mm 模拟洞顶，供非官方自定义场地地形标注与一键平地地形生成）；
+   - 关闭 `use_prior_terrain_map`（纯建图/无先验直跑）时，自动解除官方先验 ROI 裁剪与官方地形高程 Z 锚定，支持全象限自由扫图与热切换；无先验直跑时 `LocalCostmap` 自动将墙体记忆由 `0.8 s` 延长至 `no_prior_obstacle_ttl_s = 6.0 s`（动态障碍仍由 3D 射线穿透秒消）；
+   - 提供 Web 一键「自动生成平地地形（同时生成可二次编辑的 `auto_terrain.surf.npz` 与 `terrain.bin`）」以及一键「半场 180° 拼全场」。
 
 ---
 
@@ -250,7 +252,7 @@
      - 常态与缩头默认统一为 `z_rel ∈ [0.06, 0.21] m`（`normal_obs_z_max_m = duck_obs_z_max_m = 0.21 m`，支持 WebUI 实时调节）：**250mm 洞顶自动透明，6~21cm 真实左右洞壁与敌车底盘完整保留**。
   4. **odom 系连续动态缓存 + 真实雷达光心 2.5D 坡度补偿 3D 射线清理**：在 `odom` 系维护 `64m × 64m`（`0.05m` 格）连续动态障碍缓存，每格带时间戳老化 `obstacle_ttl_s = 0.8 s` 并经过 2-hit / 8-邻域 / 时序飞点滤波；`NavNode` 透传雷达光心在 `gimbal_nav` 下的精确偏移 `sensor_origin_in_gimbal`，每帧以真实雷达光心为起点沿 3D 激光射线（`0.65 × res` 步进；动态占据清理至 `dist - 1.5 × res`，先验假墙穿透标记至 `dist - 0.75 × res` 以覆盖 8~12cm 微漂移）按先验 2.5D 地形高程补偿计算相对地面高度，仅当射线穿过障碍带时才清理中途占据格（消除光心偏移误差，下坡/上坡不漏清、高射线不误删低矮障碍），再投影融合到 `map` 系代价图。
   5. **近场局部窄廊道漂移覆盖与全局静态先验严格解耦 + 软禁行 + 乐观未知**：
-     - **全局/局部职责严格解耦（根除全局规划穿越禁行区）**：`LocalCostmap` 维护不可变的先验静态障碍层 `static_base_occ_` 与静态 ESDF `static_signed_esdf_`，**永不被近场激光射线擦除**；`AlwaysPlanAStar`（含 A* 代价评估、8 邻域对角防穿缝、DP/弦简化与凸弹性带平滑）始终强制遵守 `static_base_occ_` 与 `min(static_signed_esdf_, signed_esdf_)`，确保任何情况下全局路径都不会因近场射线擦除而穿过禁行区、墙体或高台悬崖；隧道触发区内 2.5cm→5cm 降采样要求至少 2/4 子格为墙体，防止斜墙边角将 0.80m 洞口人为挤窄 5~10cm；
+     - **全局/局部职责严格解耦与分级实体先验穿透覆盖**：`LocalCostmap` 维护不可变的先验静态障碍层 `static_base_occ_`、静态 ESDF `static_signed_esdf_` 与硬安全层 `hard_safety_occ_ / hard_safety_esdf_`；官方竞赛模式（`perception.allow_free_prior_ray_clear: false`）下，`AlwaysPlanAStar` 始终强制遵守 `static_base_occ_`，绝不因单帧近场射线擦除而穿过禁行区、墙体或高台悬崖；自建场地实测（`custom_map_test` 或 WebUI 开启 `allow_free_prior_ray_clear: true`）时，仅对**非外边界、非裸悬崖、且高程明显高出周边平地（`≥ +0.08 m`，从而严格保护平地手画虚拟禁区）的实体先验障碍**，在近场 `3.0 m` 内被障碍带 3D 射线连续 `≥ 3` 帧且 `≥ 0.40 s` 穿透确认后，临时为局部 MPPI 与全局 A\* 释放通行（保持 `4.0 s`，一旦重新扫到障碍回波 1 帧内立即恢复）；隧道触发区内 2.5cm→5cm 降采样要求至少 2/4 子格为墙体，防止斜墙边角将 0.80m 洞口人为挤窄 5~10cm；
      - **局部 MPPI 近场漂移抗夹死**：在 3-DOF 窄通道/过洞模式（`TUNNEL_DUCK` 与 `SLOPE_ALIGN`）下车周 `3.0 m` 内，对隧道触发区内构成 `0.50~1.25 m` 隧道/斜坡/引道（含 `STEP_L1` 引道）窄廊道的实体加高侧壁、窄廊道入口 `0.50~0.95 m` 实体侧壁表层、距洞体 `0.35 m` 内的实体加高洞口门柱（严格排除无高出上层地面的裸高差悬崖与非廊道高台边沿）或无地势悬崖的平地洞口墙体（`0.55 m` 内），当 3D 穿透射线确认无实墙时擦除局部 `static_occ_` / `signed_esdf_` 偏移重影，仅供 `OmniMPPI` 扫掠正方形防双墙夹死与峡谷自居中；动态移动障碍物聚类在启用先验图时自动过滤质心距不可变静态墙 `< 0.22 m` 的贴墙漂移伪影（根除漂移墙边被误判为高速迎面敌车）；
      - `3.0 m` 外保留先验静态拓扑防止钻 U 型死胡同；
      - `NO_GO` 高台赋予高软代价（平时绕行，被撞上去绝不报错并自动滑回平地）；
@@ -300,7 +302,7 @@
 - **解决什么问题**：仅靠 Gazebo 启动慢、不方便 10× 批跑几百次故障注入测试；而仅靠轻量仿真缺少真实坡道重力/四轮摩擦物理。
 - **实施方案**：
   1. **轻量快速闭环仿真器**（供 Web 一键切换与 `tests/scenarios/` 批跑）：读取官方 `.stl`（离线由 `.step` 转换）+ 可选 8m 体育馆顶，按 MID-360 视场做 2.5D/3D 射线采样并叠加噪声、120 RPM 小陀螺、敌车堵路/推撞、人为注入 40cm 地图漂移、围人 30s 等毒点，`< 1 s` 秒启并支持 10× 加速批跑；
-  2. **Gazebo 物理抽检**：升级现有 `sentry_gazebo` 适配新 `chassis_comm` 协议，用于重点验收斜坡动力学爬坡、双洞真实碰撞轮廓与双雷达融合。
+  2. **Gazebo 物理抽检与陌生房间测试**：升级现有 `sentry_gazebo` 适配新 `chassis_comm` 协议，支持 `arena:=rmul`、`arena:=rmuc` 以及新增的 `arena:=custom_room`（`10×8 m` 非对称陌生房间，内含宽走廊、`0.88 m` 窄门、`0.85×0.25 m` 自搭矮洞、纸箱/悬空实验桌与巡逻动态障碍，无官方先验图），用于与真车同构演练无先验直跑、自扫建图、一键地形生成/标注、低空匹配及录包回放全流程。
 
 ---
 
@@ -308,12 +310,12 @@
 
 ### 目的与解决的问题
 - **解决什么问题**：旧 WebUI 看不到程序到底卡在定位、匹配还是规划的哪一步；没有三色匹配直观校验；手机端不好操作；串口易与自瞄串号。
-- **实施方案**（FastAPI + WebSocket 10Hz 推流，PC + 手机端响应式兼容，顶部常驻 **五盏健康灯、自动录包开关、实车防误触「操控锁」、RMUL/RMUC 仿真场地选择、`启动 Gazebo 仿真 / 启动真车系统 / 停止系统`**）：
-  1. **Tab 1 · 总览与定位匹配**：实时状态机拓扑 SVG 与卡点原因面板 + 3 个正交开关 + 一键重置出生位姿 `spawn_pose_self` + 灰/绿/红三色 2D 点云匹配叠图与红黄绿灯 + 导航实时地图（静态地形、实时障碍、A* 路径、MPPI 轨迹、点击发点）+ 快捷控制。
-  2. **Tab 2 · 地图与离线优化**：地图选择与管理、实时 ZLIO/自动建图 `auto_map` 预览与提升为先验图、一键「半场 180° 拼全场」以及离线地图优化入口。
-  3. **Tab 3 · 地形标注**：完整保留升级的 Web 地形标注工作台（加载 `.step/.stl`/点云、修复 250mm 洞口、标注各类地形并导出 `terrain.bin` / `terrain.msgpack` 等统一地形包）。
-  4. **Tab 4 · 参数配置**：全量 `config/*.yaml` 参数在线热改保存（含 `navigation.yaml`、`hardware.yaml`、`sim.yaml`、`system.yaml`）与底盘通信/串口诊断。
-  5. **Tab 5 · 日志与报告**：`logs/<时间戳>/` 飞行黑匣子与分段 MCAP 管理、一键导出诊断包、`sentry_sim_runner` 轻量仿真回归触发以及 `tests/reports/` 视觉验收报告直览。
+- **实施方案**（HTTP+JSON 单端口工作台，PC + 手机端响应式兼容，顶部常驻 **五盏健康灯、自动录包开关、实车防误触「操控锁」、RMUL/RMUC/陌生房间仿真场地选择、`启动 Gazebo 仿真 / 启动真车系统 / 停止系统`**）：
+  1. **Tab 1 · 总览与定位匹配**：实时状态机拓扑 SVG 与卡点原因面板（含运行中地图不一致告警）+ **运行中地图实时热重载（`reload_map` 同步刷新 `pnav_localizer` 与 `sentry_nav_core` 的先验点云与静态障碍图，锁车状态下亦实时刷新代价地图）** + **4 档场景预设一键切换**（`RMUL 竞赛` / `RMUC 竞赛` / `自建场地实测 (2.0 m/s)` / `无先验直跑纯建图 (2.0 m/s)`，切纯建图自动归零原点与 Z=0 并清空旧体素）+ 障碍高度/匹配高度/最高平移速度实时热调 + 3 个正交开关 + 灰/绿/红三色 2D 匹配叠图与左键拖拽设初值 + 导航实时地图（无先验时自动隐藏旧官方地图并居中自适应，快捷测试目标自动切相对短距点）。
+  2. **Tab 2 · 地图与离线优化**：纯建图模式切换、统一保存至 `maps/custom/<名称>/`（仅写 `prior_low.pcd` 与含地面 `map_full.pcd`，不再冗余复制 `map.pcd`）、**一键自动生成平地地形（自动将平地 Z 归一化至 `0.00 m` 并剔除地面点生成 `prior_low.pcd`，同时生成可二次编辑的 `auto_terrain.surf.npz`）**、一键「半场 180° 拼全场」以及离线地图优化入口。
+  3. **Tab 3 · 地形标注**：完整保留升级的 Web 地形标注工作台（加载 `.step/.stl`/含地面 `map_full.pcd`/`.surf.npz`，修复 250mm 洞口，支持标注地图原点/方向及真实纸箱洞或平地虚拟洞/坡/禁行区；编辑 `maps/custom/<名称>/` 下的工程时默认**原地导出**并自动同步 `.surf.npz`、按地形高程严格去地面重建 `prior_low.pcd` 并热重载运行中节点，避免产生嵌套 `auto_terrain_terrain/` 子目录）。
+  4. **Tab 4 · 参数配置**：全量 `config/*.yaml` 参数在线热改保存（含 `navigation.yaml`、`hardware.yaml`、`sim.yaml`、`system.yaml`）与快捷参数同步。
+  5. **Tab 5 · 日志与报告**：`logs/<时间戳>/` 飞行黑匣子与分段 MCAP 管理、**真车/仿真 MCAP 录包一键离线回放（支持倍速与循环）**、一键导出诊断包、`sentry_sim_runner` 轻量仿真回归触发以及 `tests/reports/` 视觉验收报告直览。
 
 ---
 

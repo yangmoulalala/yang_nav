@@ -9,10 +9,10 @@
 ## 核心架构特性
 
 1. **单进程零拷贝 ROS 2 Jazzy 容器（`nav_bringup`）**：
-   - 将 `pnav_localizer`、`sentry_nav_core`、`chassis_comm` 与 `zlio` 全部装载进同一个 `component_container_mt`（启用 `use_intra_process_comms:=true`），通过 `config/fastdds_shm.xml` 强制纯共享内存（SHM）传输，零网络套接字隔离，根治赛场双网卡 DDS 断联并原生兼容 WSL2 `networkingMode=mirrored`。
+   - 将 `pnav_localizer`、`sentry_nav_core`、`chassis_comm` 与 `zlio` 全部装载进同一个 `component_container_mt`（启用 `use_intra_process_comms:=true`），真车模式（`mode:=real`）自动联动 `livox_ros_driver2`（从 `config/hardware.yaml` 同步 `host_ip / lidar_ip`），离线回放模式（`mode:=replay`）自动过滤旧 `/tf` 只回放原始传感器与底盘反馈；全链路通过 `config/fastdds_shm.xml` 强制纯共享内存（SHM）传输，零网络套接字隔离，根治赛场双网卡 DDS 断联并原生兼容 WSL2 `networkingMode=mirrored`。
 2. **LIO 前端与匹配后端点云严格解耦**：
    - **ZLIO 前端绝不做高度过滤**（完整保留赛场高空屋顶与围墙结构，防止车群遮挡退化），新增物理速度/跳变熔断（`>5.0 m/s` 或 `>0.40 m`）触发自主热恢复。
-   - **`pnav_localization`（零 GTSAM/PCL 依赖，纯 Eigen3+nanoflann+OpenMP）**：仅在先验匹配与后台 `auto_map` 阶段做场内低空对称带通（RMUL 默认 `0.08~0.50 m`，RMUC 可设 `1.00 m`），采用杠杆臂归一化 Partial-Rank Huber 点到面 ICP；实车 RMUL 包验证内点率 **99%，RMSE 3.6 cm**。
+   - **`pnav_localization`（零 GTSAM/PCL 依赖，纯 Eigen3+nanoflann+OpenMP）**：仅在先验匹配与后台 `auto_map` 阶段做场内低空对称带通（RMUL 默认 `0.08~0.50 m`，RMUC 可设 `1.00 m`），采用杠杆臂归一化 Partial-Rank Huber 点到面 ICP；实车 RMUL 包验证内点率 **99%，RMSE 3.6 cm**。后台同时以 10s 原子落盘双份点云：`prior_low.pcd`（低空匹配图）与 `map_full.pcd`（含地面与 250mm 洞顶的完整 3D 图，供非官方自定义场地地形标注与一键平地地形生成）；关闭先验（纯建图/无先验直跑）时自动解除官方地图 ROI 与高程锚定限制。
 3. **Always-Plan 全局 A\* + 50Hz 独立 C++20 Omni-MPPI（`sentry_nav_core`）**：
    - 连续状态流伺服追踪最新 `(goal_x, goal_y)`（允许 `(0, 0)`，到达 `<0.15 m` 零平移保持小陀螺，被撞离 `>0.25 m` 自动回位）。
    - 起点陷障沿双次 EDT Signed ESDF 梯度强制脱困、目标被占自动 BFS 代理贴近、敌车堵路自动换路（含 15% 代价迟滞防抖）。
@@ -21,8 +21,8 @@
 4. **C++20 极简串口通信（`chassis_comm` v2）**：
    - 下行 `0xA3`（24B @ 100Hz）：`gimbal_nav` 云台系平移速度 `(vx, vy)` + **底盘旋转角速度 `wr`（不控制云台）** + 显式 `yaw_mode`（`0=FREE_SPIN, 1=NAV_WR, 2=TUNNEL_DUCK`）+ `(self_x, self_y)`；由 STM32H723 本地 1kHz 投影解算四轮，消除 120 RPM 小陀螺串口延迟螺旋漂移。
    - 上行 `0xA4`（17B @ 200Hz）：`goal_valid` + `fold_state`（5 态折叠反馈）+ `yaw_enc` + `(goal_x, goal_y)`。
-5. **7 标签页响应式 WebUI（PC + 手机）**：
-   - 概览与状态机拓扑（实时 SVG 状态机图 + 阻断定位）、定位与三色匹配叠加（灰/绿/红）、地图与半场 180° 自动对称拼接、**WebUI 地形标注编辑器**（保留并修复 250 mm 洞高阈值）、串口/udev 绑定与仿真一键回归、配置模板编辑、日志/诊断 ZIP 打包与四件套可视化评测报告直览。
+5. **5 标签页响应式 WebUI（PC + 手机）与非官方场地测试闭环**：
+   - 概览与状态机拓扑（实时 SVG 状态机图 + 阻断定位 + 运行中地图热重载 `reload_map` 无需重启节点/Gazebo + 场景预设一键切换 `RMUL 竞赛 / RMUC 竞赛 / 自建场地实测 (2.0 m/s) / 无先验直跑纯建图 (2.0 m/s)` + 障碍高度/匹配高度/最高速度实时热调 + **分级实体先验障碍穿透清除开关 `allow_free_prior_ray_clear`**，自建场地自动开启以听实时扫描放行已搬走的纸箱/残影，同时绝不擦除悬崖、外边界与平地虚拟禁区）、定位与三色匹配叠加（灰/绿/红，无先验模式自动隐藏旧官方地图并居中自适应）、地图保存到 `maps/custom/<名称>/` 与一键自动生成平地地形/半场 180° 自动对称拼接、**WebUI 地形标注编辑器**（支持导入含地面 `map_full.pcd` 标注原点与虚拟洞/坡/禁行区并原地导出同步 `prior_low.pcd`，自动去地面点并热重载）、Gazebo 仿真场地切换（`rmul / rmuc / custom_room` 10×8m 陌生房间）、配置编辑、日志/诊断 ZIP 打包、**MCAP 录包一键离线回放**与可视化评测报告直览。
 
 ---
 
@@ -31,6 +31,7 @@
 - `config/*.default.yaml`：受 Git 跟踪的默认配置模板（`hardware` / `navigation` / `sim` / `system`）。
 - `config/*.yaml`：本机实车配置（`.gitignore` 忽略），首次运行 `cli.sh` 自动从模板复制生成。
 - `maps/cad_rmul/`：由 `tools/cad_map/cad_map_builder.py` 直接从 `RMUL2027_3V3_V1.0.0.step` 生成的低空先验点云与 `PNAVTRN2` 地形网格。
+- `maps/custom/<名称>/`：WebUI 保存的自扫非官方测试场地目录（统一存放 `map_full.pcd`、`prior_low.pcd`、`auto_terrain.surf.npz` 与原地导出的 `terrain.bin` 套件，不生成重复 `map.pcd` 与嵌套子目录）。
 - `logs/`：按会话分目录的断电安全异步黑匣子日志与 `auto_map.pcd`（`.gitignore` 忽略）。
 
 ---
@@ -49,9 +50,11 @@ bash cli.sh test --full
 # 3. 启动 7 标签页响应式 WebUI 指挥中心（默认端口 8080）
 bash cli.sh run-web
 
-# 4. 直接启动单进程 ROS 2 导航容器（sim 模式或 real 串口模式）
-bash cli.sh run-nav transport:=sim
-bash cli.sh run-nav transport:=serial
+# 4. 直接启动单进程 ROS 2 导航容器（Gazebo 仿真 / 真车实机含 Livox 驱动 / MCAP 离线回放）
+bash cli.sh run-gazebo arena:=rmul            # 官方 3v3 仿真
+bash cli.sh run-gazebo arena:=custom_room     # 10x8m 陌生房间仿真（无官方先验，含 250mm 模拟洞/窄门/动态障碍）
+bash cli.sh run-nav mode:=real                # 真车模式（自动启动 livox_ros_driver2 + STM32 串口）
+bash cli.sh run-replay logs/<会话>/bag        # MCAP 录包离线回放（自动过滤旧 /tf）
 
 # 5. 从 CAD STEP 重建先验低空地图与 2.5D 地形网格
 ~/.venvs/nav-terrain/bin/python tools/cad_map/cad_map_builder.py \

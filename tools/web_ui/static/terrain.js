@@ -435,10 +435,23 @@
     }
     if (recenter || fresh) {
       originDraft = null;
-      const source = map.source.replace(/\.surf\.npz$|\.(pcd|stl|step|stp|npz)$/i, '');
-      const base = source.startsWith('maps/') ? source : `maps/${source.split('/').at(-1) || 'terrain'}`;
-      element('terrain-save').elements.output.value = map.archive || (map.directory ? `${base}/annotation.surf.npz` : `${base}.surf.npz`);
-      element('terrain-export').elements.output.value = map.directory ? `${base}/terrain_web` : `${base}_terrain`;
+      const rawSrc = map.archive || map.source || '';
+      const parentDir = rawSrc.includes('/') ? rawSrc.slice(0, rawSrc.lastIndexOf('/')) : '';
+      const fileName = rawSrc.split('/').at(-1) || '';
+      const isCustomBundleFile =
+        map.frame === 'map' &&
+        parentDir.startsWith('maps/') &&
+        !['maps', 'maps/rmul', 'maps/rmuc', 'maps/field_models'].includes(parentDir) &&
+        /^(auto_terrain|annotation)\.surf\.npz$|^map_full\.pcd$/i.test(fileName);
+      if (isCustomBundleFile) {
+        element('terrain-save').elements.output.value = map.archive || `${parentDir}/auto_terrain.surf.npz`;
+        element('terrain-export').elements.output.value = parentDir;
+      } else {
+        const source = map.source.replace(/\.surf\.npz$|\.(pcd|stl|step|stp|npz)$/i, '');
+        const base = source.startsWith('maps/') ? source : `maps/${source.split('/').at(-1) || 'terrain'}`;
+        element('terrain-save').elements.output.value = map.archive || (map.directory ? `${base}/annotation.surf.npz` : `${base}.surf.npz`);
+        element('terrain-export').elements.output.value = map.directory ? base : `${base}_terrain`;
+      }
       fit();
     }
     if (map.frame === 'map' && (recenter || fresh || referenceChanged)) setGuess(map.registration_seed);

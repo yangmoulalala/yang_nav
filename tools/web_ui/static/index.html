@@ -24,9 +24,10 @@
     <div class="top-actions">
       <button id="btn-auto-record" class="ok" onclick="toggleAutoRecord()" title="开启后每次启动定位导航会自动记录黑匣子日志与 10 秒分段防断电数据包">自动日志与录包：开</button>
       <button id="btn-lock" class="ok" onclick="toggleLock()">已解锁（可行驶）</button>
-      <select id="sim-arena-select" class="sim-arena-select" onchange="setSimArena(this.value)" aria-label="仿真场地选择" title="选择 Gazebo 仿真启动的赛场世界（RMUL 3v3 / RMUC 7v7）">
+      <select id="sim-arena-select" class="sim-arena-select" onchange="setSimArena(this.value)" aria-label="仿真场地选择" title="选择 Gazebo 仿真启动的赛场世界（RMUL 3v3 / RMUC 7v7 / 陌生房间）">
         <option value="rmul">仿真场地：RMUL (3v3)</option>
         <option value="rmuc">仿真场地：RMUC (7v7)</option>
+        <option value="custom_room">仿真场地：陌生房间 (10×8m 自定义)</option>
       </select>
       <button id="btn-start-gz" class="primary" onclick="startStack('gazebo')" title="启动真实 Gazebo Harmonic 三维物理引擎、GPU 雷达与导航栈">启动 Gazebo 仿真</button>
       <button id="btn-start-real" onclick="startStack('real')">启动真车系统</button>
@@ -97,15 +98,21 @@
             <div class="k">规划与控制耗时</div><div class="v" id="ov-perf">-</div>
           </div>
           <div class="btn-row">
-            <button onclick="sendGoalPreset('opposite')">测试目标：敌方对角</button>
-            <button onclick="sendGoalPreset('tunnel_or_center')">测试目标：场中 / 洞口</button>
-            <button onclick="sendGoalSpawn()">返回己方出发点</button>
+            <button id="btn-goal-1" onclick="sendGoalPreset('opposite')">测试目标：敌方对角</button>
+            <button id="btn-goal-2" onclick="sendGoalPreset('tunnel_or_center')">测试目标：场中 / 洞口</button>
+            <button id="btn-goal-spawn" onclick="sendGoalSpawn()">返回己方出发点</button>
             <button onclick="clearGoal()">清除目标</button>
           </div>
         </div>
 
         <div class="card">
           <h3>地图选择与定位匹配控制 <span id="loc-grade-pill" class="badge">等待匹配</span></h3>
+          <div class="btn-row" style="margin-bottom:10px">
+            <button type="button" onclick="applyPreset('rmul_race')" title="切换 RMUL 地图 + 2.2m/s + 障碍0.21m + 匹配0.50m">RMUL 竞赛</button>
+            <button type="button" onclick="applyPreset('rmuc_race')" title="切换 RMUC 地图 + 2.2m/s + 障碍0.21m + 匹配1.00m">RMUC 竞赛</button>
+            <button type="button" class="primary" onclick="applyPreset('custom_map_test')" title="使用当前选中自定义地图 + 限速2.0m/s + 障碍0.45m + 匹配0.80m">自建场地实测 (2m/s)</button>
+            <button type="button" class="ok" onclick="applyPreset('no_prior_test')" title="关闭官方先验与ROI限制 + 限速2.0m/s + 障碍0.45m，适合陌生房间/走廊直跑与建图">无先验直跑 / 纯建图 (2m/s)</button>
+          </div>
           <div class="field-action" style="margin-bottom:10px">
             <label>当前选用赛场地图与地形
               <select id="active-map-select"></select>
@@ -124,6 +131,10 @@
           <div class="switch-row">
             <div><strong>局中后台温和软拉回</strong><div class="muted">低频平滑抑制长时累计漂移，过洞期间自动暂停</div></div>
             <input type="checkbox" id="sw-cont" checked onchange="pushSwitches()">
+          </div>
+          <div class="switch-row">
+            <div><strong>实体先验障碍听实时穿透扫描</strong><div class="muted">仅临时释放连续被穿透的平地实体障碍（搬走纸箱/残影）；绝不擦除悬崖、外边界与平地虚拟禁区</div></div>
+            <input type="checkbox" id="sw-free-prior-clear" onchange="pushSwitches()">
           </div>
           <div class="btn-row">
             <button class="primary" onclick="triggerMatchNow()">立即执行重匹配</button>
@@ -154,13 +165,13 @@
       <div class="card" style="margin-bottom:14px">
         <h3>
           常用参数快速设置（实时生效并写入配置）
-          <span id="qp-status-pill" class="badge">障碍 ≤ 0.21m · 匹配 ≤ 0.50m</span>
+          <span id="qp-status-pill" class="badge">障碍 ≤ 0.21m · 匹配 ≤ 0.50m · 限速 2.2m/s</span>
         </h3>
         <div class="grid grid-2">
           <div class="quick-param-box">
             <div class="qp-head">
               <strong>障碍物最大高度（常态 / 缩头统一）</strong>
-              <small>低于此高度的物体视为障碍，默认 0.21m 可直接过滤 250mm 洞顶横梁</small>
+              <small>低于此高度的物体视为障碍；过 250mm 洞推荐 0.21m，陌生房间避桌沿推荐 0.45m</small>
             </div>
             <div class="btn-row" style="align-items:center">
               <input id="qp-obs-z" type="number" step="0.01" min="0.10" max="2.00" value="0.21" style="width:92px">
@@ -168,22 +179,38 @@
               <button type="button" class="primary" onclick="submitQuickObsHeight()">应用</button>
               <button type="button" onclick="applyQuickObsHeight(0.21)">0.21m（过洞推荐）</button>
               <button type="button" onclick="applyQuickObsHeight(0.30)">0.30m</button>
-              <button type="button" onclick="applyQuickObsHeight(0.45)">0.45m</button>
+              <button type="button" onclick="applyQuickObsHeight(0.45)">0.45m（室内防撞）</button>
             </div>
           </div>
           <div class="quick-param-box">
             <div class="qp-head">
               <strong>匹配过滤高度（低空点云带通上限）</strong>
-              <small>仅影响定位匹配高度截取；3v3 矮墙推荐 0.50m，7v7 可放宽至 1.00m</small>
+              <small>仅影响定位匹配高度截取；3v3 推荐 0.50m，陌生房间推荐 0.80m，7v7 推荐 1.00m</small>
             </div>
             <div class="btn-row" style="align-items:center">
               <input id="qp-match-z" type="number" step="0.05" min="0.15" max="3.00" value="0.50" style="width:92px">
               <span class="muted">米</span>
               <button type="button" class="primary" onclick="submitQuickMatchHeight()">应用</button>
               <button type="button" onclick="applyQuickMatchHeight(0.50)">0.50m（3v3）</button>
-              <button type="button" onclick="applyQuickMatchHeight(0.80)">0.80m</button>
+              <button type="button" onclick="applyQuickMatchHeight(0.80)">0.80m（室内）</button>
               <button type="button" onclick="applyQuickMatchHeight(1.00)">1.00m（7v7）</button>
             </div>
+          </div>
+        </div>
+        <div class="quick-param-box" style="margin-top:10px">
+          <div class="qp-head">
+            <strong>最大平移速度上限（实时生效，同步约束过洞/上坡速度）</strong>
+            <small>平时非官方场地调试可随时限速，切回竞赛预设自动恢复 2.2 m/s</small>
+          </div>
+          <div class="btn-row" style="align-items:center">
+            <input id="qp-max-vel" type="number" step="0.1" min="0.25" max="3.50" value="2.20" style="width:92px">
+            <span class="muted">米/秒</span>
+            <button type="button" class="primary" onclick="submitQuickMaxVel()">应用</button>
+            <button type="button" onclick="applyQuickMaxVel(0.8)">0.8 m/s</button>
+            <button type="button" onclick="applyQuickMaxVel(1.2)">1.2 m/s</button>
+            <button type="button" onclick="applyQuickMaxVel(1.6)">1.6 m/s</button>
+            <button type="button" onclick="applyQuickMaxVel(2.0)">2.0 m/s（实测限速）</button>
+            <button type="button" onclick="applyQuickMaxVel(2.2)">2.2 m/s（竞赛）</button>
           </div>
         </div>
       </div>
@@ -239,15 +266,23 @@
               <option value="">当前运行会话（立即刷盘最新体素）</option>
             </select>
           </label>
-          <label>保存到 maps/ 下的地图名称
-            <input id="save-map-name" placeholder="留空自动按时间命名，如 scan_rmul_01">
+          <label>保存到 maps/custom/ 下的地图名称
+            <input id="save-map-name" placeholder="留空自动按时间命名，如 sim_room">
           </label>
           <button type="submit" class="ok">立即保存建图到 maps/</button>
         </form>
         <div id="save-map-result" class="muted" style="margin-top:8px"></div>
         <div class="btn-row" id="save-map-next" hidden>
-          <button type="button" class="primary" onclick="openSavedMapInTerrain()">去地形标注打开刚保存的地图</button>
+          <button type="button" class="ok" onclick="autoGenerateSavedMapTerrain()">一键自动生成平地地形（免涂抹直接开跑）</button>
+          <button type="button" class="primary" onclick="openSavedMapInTerrain()">去地形标注打开（含地面 3D / 画虚拟洞坡）</button>
+          <button type="button" id="btn-apply-saved-custom" onclick="applySavedCustomMapPreset()" hidden>立即应用此地图并切入自建场地实测</button>
           <button type="button" onclick="fillSavedMapToStitch()">填入下方 180° 对称拼接</button>
+        </div>
+        <div class="field-action" style="margin-top:10px;align-items:flex-end">
+          <label>为已有自扫地图目录一键生成地形（自动识别平地/墙体/250mm模拟洞）
+            <select id="auto-terrain-map-select"></select>
+          </label>
+          <button type="button" class="primary" onclick="autoGenerateSelectedMapTerrain()">一键自动生成地形</button>
         </div>
       </div>
 
@@ -590,7 +625,7 @@
       <div class="card" style="margin-bottom:14px">
         <h3>
           常用参数快速更改（实时生效并同步写入 navigation.yaml）
-          <span id="cfg-qp-pill" class="badge">障碍 ≤ 0.21m · 匹配 ≤ 0.50m</span>
+          <span id="cfg-qp-pill" class="badge">障碍 ≤ 0.21m · 匹配 ≤ 0.50m · 限速 2.2m/s</span>
         </h3>
         <div class="grid grid-2">
           <div class="quick-param-box">
@@ -620,6 +655,21 @@
               <button type="button" onclick="applyQuickMatchHeight(0.80)">0.80m</button>
               <button type="button" onclick="applyQuickMatchHeight(1.00)">1.00m</button>
             </div>
+          </div>
+        </div>
+        <div class="quick-param-box" style="margin-top:10px">
+          <div class="qp-head">
+            <strong>最大平移速度上限（实时生效）</strong>
+            <small>修改后更新 controller.max_vel_xy_mps 并立即推送至 MPPI 控制器</small>
+          </div>
+          <div class="btn-row" style="align-items:center">
+            <input id="cfg-qp-max-vel" type="number" step="0.1" min="0.25" max="3.50" value="2.20" style="width:92px">
+            <span class="muted">米/秒</span>
+            <button type="button" class="primary" onclick="submitQuickMaxVel('cfg-qp-max-vel')">应用</button>
+            <button type="button" onclick="applyQuickMaxVel(0.8)">0.8m/s</button>
+            <button type="button" onclick="applyQuickMaxVel(1.2)">1.2m/s</button>
+            <button type="button" onclick="applyQuickMaxVel(2.0)">2.0m/s</button>
+            <button type="button" onclick="applyQuickMaxVel(2.2)">2.2m/s</button>
           </div>
         </div>
       </div>
@@ -660,7 +710,26 @@
             <button class="ok" id="btn-run-sim" onclick="runSimSuite()">一键运行 6 场景闭环回归</button>
             <button onclick="refreshLogsAndReports()">刷新会话列表</button>
           </div>
-          <div id="logs-list" class="muted" style="margin-top:10px;max-height:220px;overflow:auto"></div>
+          <div id="logs-list" class="muted" style="margin-top:10px;max-height:170px;overflow:auto"></div>
+          <hr style="border:none;border-top:1px solid #263244;margin:12px 0">
+          <h4 style="margin:0 0 8px 0">真车 / 仿真 MCAP 录包离线回放（自动过滤旧 TF）</h4>
+          <div class="field-action" style="align-items:flex-end">
+            <label>选择可回放录包（logs/ 与 real_car_bag/）
+              <select id="replay-bag-select"></select>
+            </label>
+            <label style="max-width:110px">倍速
+              <select id="replay-rate-select">
+                <option value="0.5">0.5x</option>
+                <option value="1.0" selected>1.0x</option>
+                <option value="2.0">2.0x</option>
+              </select>
+            </label>
+          </div>
+          <div class="btn-row" style="align-items:center;margin-top:8px">
+            <button type="button" class="primary" onclick="startBagReplay()">一键启动录包回放</button>
+            <label class="check" style="margin:0"><input type="checkbox" id="replay-loop"> 循环回放</label>
+            <span class="muted">回放启动后将自动跳回总览页实时查看定位与规划状态机</span>
+          </div>
         </div>
         <div class="card">
           <h3>实时运行日志</h3>

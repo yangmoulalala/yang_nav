@@ -123,11 +123,11 @@ def load_surface(source, body):
     if source.is_dir():
         if (source / 'keyframes.txt').is_file() and (source / 'clouds').is_dir():
             return Project.from_cloud(load_keyframe_cloud(source), params, str(source))
-        for pcd_name in ('prior_low.pcd', 'map.pcd'):
+        for pcd_name in ('map_full.pcd', 'prior_low.pcd', 'map.pcd'):
             candidate = source / pcd_name
             if candidate.is_file():
                 return Project.from_cloud(read_pcd(candidate), params, str(candidate))
-        raise ValueError('建图目录需要包含 keyframes.txt 与 clouds/，或 prior_low.pcd / map.pcd，请选择具体的场地模型文件或建图目录。')
+        raise ValueError('建图目录需要包含 keyframes.txt 与 clouds/，或 map_full.pcd / prior_low.pcd / map.pcd，请选择具体的场地模型文件或建图目录。')
     suffix = source.suffix.lower()
     if source.is_file() and suffix == '.pcd':
         return Project.from_cloud(read_pcd(source), params, str(source))
@@ -378,6 +378,13 @@ class TerrainEditor:
                             item.archive and item.archive.resolve() in exported_targets):
                         raise ValueError('导出文件不能覆盖已打开的地形来源或工程文件')
                 publish_export(staging, destination)
+            # Keep existing .surf.npz archive synchronized with exported edits (e.g. set_origin) so re-opening preserves them
+            if document.archive is not None and document.dirty:
+                try:
+                    project.save(document.archive)
+                    document.dirty = False
+                except Exception:
+                    pass
             return dict(message=f'地形已导出到 {destination.relative_to(WORKSPACE)}，共 {len(zones)} 个方向区域，'
                                 f'{meta["unannotated_cells"]} 格未标注，{meta["blocked_cells"]} 格禁止通行',
                         output=str(destination.relative_to(WORKSPACE)))

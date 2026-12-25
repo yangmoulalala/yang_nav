@@ -24,6 +24,10 @@ def main() -> int:
     if shm_xml.is_file():
         env.setdefault("FASTRTPS_DEFAULT_PROFILES_FILE", str(shm_xml))
     env["PYTHONPATH"] = str(ROOT) + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    nav_cfg_path = ROOT / "config" / "navigation.yaml"
+    sim_cfg_path = ROOT / "config" / "sim.yaml"
+    orig_nav_cfg = nav_cfg_path.read_text(encoding="utf-8") if nav_cfg_path.is_file() else None
+    orig_sim_cfg = sim_cfg_path.read_text(encoding="utf-8") if sim_cfg_path.is_file() else None
     proc = subprocess.Popen(
         [sys.executable, "-m", "tools.web_ui.server", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(ROOT),
@@ -58,7 +62,8 @@ def main() -> int:
             assert "总览与定位匹配" in html and "三色低空匹配叠加图" in html
             assert "离线地图优化" in html and "自动日志与录包" in html
             assert "启动 Gazebo 仿真" in html and "启动轻量仿真" not in html
-            assert 'id="sim-arena-select"' in html and 'value="rmul"' in html and 'value="rmuc"' in html
+            assert 'id="sim-arena-select"' in html and 'value="rmul"' in html and 'value="rmuc"' in html and 'value="custom_room"' in html
+            assert "自建场地实测" in html and "无先验直跑 / 纯建图" in html and "一键启动录包回放" in html
             assert "地图点选/拖拽设初值" in html
             assert 'id="pose-x"' not in html and 'id="pose-y"' not in html and 'id="pose-yaw"' not in html
             assert "实时建图模式与保存建图" in html and "立即保存建图到 maps/" in html
@@ -88,14 +93,16 @@ def main() -> int:
             with urllib.request.urlopen(req, timeout=8) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
 
-        # Verify persistent quick_params API (obs_z_max_m + match_z_max_m)
-        st_code, qp_set = post_json("/api/v2/quick_params", {"obs_z_max_m": 0.30, "match_z_max_m": 0.80})
+        # Verify persistent quick_params API (obs_z_max_m + match_z_max_m + max_vel_xy_mps)
+        st_code, qp_set = post_json("/api/v2/quick_params", {"obs_z_max_m": 0.30, "match_z_max_m": 0.80, "max_vel_xy_mps": 2.0})
         assert st_code == 200 and abs(qp_set["quick_params"]["obs_z_max_m"] - 0.30) < 1e-3
         assert abs(qp_set["quick_params"]["match_z_max_m"] - 0.80) < 1e-3
-        st_code, qp_rst = post_json("/api/v2/quick_params", {"obs_z_max_m": 0.21, "match_z_max_m": 0.50})
+        assert abs(qp_set["quick_params"]["max_vel_xy_mps"] - 2.0) < 1e-3
+        st_code, qp_rst = post_json("/api/v2/quick_params", {"obs_z_max_m": 0.21, "match_z_max_m": 0.50, "max_vel_xy_mps": 2.2})
         assert st_code == 200 and abs(qp_rst["quick_params"]["obs_z_max_m"] - 0.21) < 1e-3
         assert abs(qp_rst["quick_params"]["match_z_max_m"] - 0.50) < 1e-3
-        print("[PASS] POST /api/v2/quick_params obs_z_max_m & match_z_max_m persisted and restored")
+        assert abs(qp_rst["quick_params"]["max_vel_xy_mps"] - 2.2) < 1e-3
+        print("[PASS] POST /api/v2/quick_params obs_z_max_m, match_z_max_m & max_vel_xy_mps persisted and restored")
 
         # Verify persistent auto_record toggle API (False -> True)
         for enabled in (False, True):
@@ -103,11 +110,11 @@ def main() -> int:
             assert st_code == 200 and res.get("auto_record") is enabled
         print("[PASS] POST /api/v2/auto_record toggle False->True persisted")
 
-        # Verify persistent sim_arena selector API (rmuc -> rmul) and invalid rejection
+        # Verify persistent sim_arena selector API (rmuc -> custom_room -> rmul) and invalid rejection
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/sim_arena", timeout=5) as r:
             orig_arena = json.loads(r.read().decode("utf-8")).get("sim_arena", "rmul")
         try:
-            for arena in ("rmuc", "rmul"):
+            for arena in ("rmuc", "custom_room", "rmul"):
                 st_code, res = post_json("/api/v2/sim_arena", {"arena": arena})
                 assert st_code == 200 and res.get("sim_arena") == arena
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/state", timeout=5) as r:
@@ -118,9 +125,95 @@ def main() -> int:
                 raise AssertionError("Expected HTTP 400 for invalid sim_arena")
             except urllib.error.HTTPError as err:
                 assert err.code == 400
-            print("[PASS] GET/POST /api/v2/sim_arena rmuc<->rmul persisted & invalid rejected")
+            print("[PASS] GET/POST /api/v2/sim_arena rmuc<->custom_room<->rmul persisted & invalid rejected")
         finally:
             post_json("/api/v2/sim_arena", {"arena": orig_arena})
+
+        # Verify scene presets (no_prior_test -> custom_map_test -> rmul_race)
+        st_code, pr_np = post_json("/api/v2/preset", {"preset": "no_prior_test"})
+        assert st_code == 200 and pr_np["switches"]["use_prior_terrain_map"] is False
+        assert abs(pr_np["quick_params"]["max_vel_xy_mps"] - 2.0) < 1e-3
+        assert abs(pr_np["quick_params"]["obs_z_max_m"] - 0.45) < 1e-3
+        assert pr_np["sim_arena"] == "custom_room"
+        st_code, pr_cust = post_json("/api/v2/preset", {"preset": "custom_map_test"})
+        assert st_code == 200 and pr_cust["switches"]["allow_free_prior_ray_clear"] is True
+        st_code, pr_rmul = post_json("/api/v2/preset", {"preset": "rmul_race"})
+        assert st_code == 200 and pr_rmul["switches"]["use_prior_terrain_map"] is True
+        assert pr_rmul["switches"]["allow_free_prior_ray_clear"] is False
+        assert abs(pr_rmul["quick_params"]["max_vel_xy_mps"] - 2.2) < 1e-3
+        print("[PASS] POST /api/v2/preset no_prior_test, custom_map_test (free_prior_clear=True) & rmul_race (False) verified")
+
+        # Verify save_current_map + one-click auto_terrain on a Z-shifted (+0.31m) synthetic scanned room
+        # (reproduces RMUC elevated-deck Z pollution!) + in-place set_origin & export without nested folder
+        tmp_room = ROOT / "maps/custom/_smoke_unfamiliar_room"
+        try:
+            sys.path.insert(0, str(ROOT / "src/navigation/nav_terrain"))
+            import numpy as np
+            from nav_terrain.point_cloud import read_pcd
+            from nav_terrain.terrain_v2 import _write_pcd_xyz_binary
+            z_bias = 0.31
+            xs, ys = np.meshgrid(np.arange(0.0, 5.0, 0.05), np.arange(0.0, 4.0, 0.05))
+            floor_pts = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, z_bias)])
+            # Duplicate floor slightly within 1cm for 2-point cloud_surface support
+            floor_pts2 = floor_pts + np.array([0.0, 0.0, 0.01])
+            # Perimeter walls (z=z_bias + 0.15..0.45)
+            wx = np.arange(0.0, 5.0, 0.05)
+            wall_s = np.vstack([np.column_stack([wx, np.zeros_like(wx), np.full_like(wx, z_bias + z)]) for z in (0.15, 0.30, 0.45)])
+            wall_n = np.vstack([np.column_stack([wx, np.full_like(wx, 4.0), np.full_like(wx, z_bias + z)]) for z in (0.15, 0.30, 0.45)])
+            # Homemade 250mm cardboard tunnel roof over x in [2.2, 2.7], y in [2.5, 3.4]
+            tx, ty = np.meshgrid(np.arange(2.2, 2.7, 0.05), np.arange(2.5, 3.4, 0.05))
+            roof_pts = np.column_stack([tx.ravel(), ty.ravel(), np.full(tx.size, z_bias + 0.25)])
+            room_pts = np.vstack([floor_pts, floor_pts2, wall_s, wall_n, roof_pts])
+            tmp_room.mkdir(parents=True, exist_ok=True)
+            _write_pcd_xyz_binary(tmp_room / "map_full.pcd", room_pts)
+            st_code, at_res = post_json("/api/v2/map/auto_terrain", {"map_dir": "maps/custom/_smoke_unfamiliar_room"})
+            assert st_code == 200 and at_res.get("ok") is True
+            assert abs(float(at_res["z_floor_m"])) < 0.02, f"Expected z_floor normalized to 0, got {at_res['z_floor_m']}"
+            assert at_res["flat_cells"] > 2000 and at_res["obstacle_cells"] > 50 and at_res["tunnel_cells"] > 20
+            assert (tmp_room / "terrain.bin").is_file() and (tmp_room / "auto_terrain.surf.npz").is_file()
+            assert (tmp_room / "prior_low.pcd").is_file()
+            prior_arr = read_pcd(tmp_room / "prior_low.pcd")
+            assert len(prior_arr) > 50 and float(prior_arr[:, 2].min()) >= 0.075, (
+                f"Floor leaked into prior_low.pcd! min_z={float(prior_arr[:, 2].min()):.3f}"
+            )
+            # Open auto_terrain.surf.npz -> set_origin -> export in-place -> verify no nested dir & synced origin/prior
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/terrain", timeout=5) as r:
+                t_init = json.loads(r.read().decode("utf-8"))
+            st_code, to_res = post_json("/api/terrain/open", {
+                "revision": t_init["revision"],
+                "source": "maps/custom/_smoke_unfamiliar_room/auto_terrain.surf.npz",
+                "target": "map",
+                "params": {},
+            })
+            assert st_code == 200
+            orig_origin = list(to_res["state"]["project"]["origin"])
+            trev = to_res["state"]["revision"]
+            st_code, tso_res = post_json("/api/terrain/set_origin", {
+                "revision": trev, "x": 1.0, "y": 1.0, "yaw_deg": 0.0,
+            })
+            assert st_code == 200
+            trev = tso_res["state"]["revision"]
+            st_code, texp_res = post_json("/api/terrain/export", {
+                "revision": trev, "output": "maps/custom/_smoke_unfamiliar_room",
+            })
+            assert st_code == 200 and texp_res.get("output") == "maps/custom/_smoke_unfamiliar_room"
+            assert not (tmp_room / "auto_terrain_terrain").exists(), "Unexpected nested auto_terrain_terrain folder!"
+            tmeta = json.loads((tmp_room / "terrain.json").read_text(encoding="utf-8"))
+            assert abs((tmeta["origin"][0] - orig_origin[0]) - (-1.0)) < 0.06, f"origin shift X wrong: {orig_origin} -> {tmeta['origin']}"
+            assert abs((tmeta["origin"][1] - orig_origin[1]) - (-1.0)) < 0.06, f"origin shift Y wrong: {orig_origin} -> {tmeta['origin']}"
+            prior_after = read_pcd(tmp_room / "prior_low.pcd")
+            assert len(prior_after) > 50 and float(prior_after[:, 2].min()) >= 0.075
+            assert float(prior_after[:, 0].min()) < -0.5, "prior_low.pcd was not transformed by set_origin!"
+            # Verify select_map auto re-enables use_prior_terrain_map even if previously in pure-mapping mode
+            post_json("/api/v2/mapping_mode", {"enabled": True})
+            st_code, sel_res = post_json("/api/v2/select_map", {"map_dir": "maps/custom/_smoke_unfamiliar_room"})
+            assert st_code == 200 and sel_res["current"]["name"].startswith("custom_")
+            assert sel_res["switches"]["use_prior_terrain_map"] is True
+            print(f"[PASS] POST /api/v2/map/auto_terrain + Z-norm + floor-strip + in-place set_origin/export -> "
+                  f"(flat={at_res['flat_cells']}, obs={at_res['obstacle_cells']}, tunnel={at_res['tunnel_cells']}, "
+                  f"prior_min_z={float(prior_after[:, 2].min()):.3f})")
+        finally:
+            shutil.rmtree(tmp_room, ignore_errors=True)
 
         # Verify pure mapping mode toggle & switch persistence (True -> False)
         st_code, r_on = post_json("/api/v2/mapping_mode", {"enabled": True})
@@ -135,22 +228,25 @@ def main() -> int:
             assert s2.get("mapping_mode") is False and s2["switches"]["use_prior_terrain_map"] is True
         print("[PASS] POST /api/v2/mapping_mode & /api/v2/switches persisted True->False")
 
-        # Verify save_current_map API (create synthetic session auto_map if none exists, save to maps/, then clean up)
+        # Verify save_current_map API (saves cleanly into maps/custom/<name>/ without duplicate map.pcd)
         tmp_sess = ROOT / "logs/_smoke_map_session"
         tmp_auto = tmp_sess / "auto_map"
         prior_src = ROOT / "maps/rmul/RMUL2027_3V3_V1.0.0_terrain/prior_low.pcd"
-        saved_dir = ROOT / "maps/smoke_saved_map"
+        saved_dir = ROOT / "maps/custom/smoke_saved_map"
         if prior_src.is_file():
             tmp_auto.mkdir(parents=True, exist_ok=True)
             shutil.copy2(prior_src, tmp_auto / "prior_low.pcd")
+            shutil.copy2(prior_src, tmp_auto / "map_full.pcd")
             try:
                 st_code, r_save = post_json("/api/v2/map/save_current", {
                     "name": "smoke_saved_map",
                     "session": "_smoke_map_session",
                 })
                 assert st_code == 200 and r_save.get("ok") is True and r_save.get("points", 0) > 1000
-                assert (saved_dir / "prior_low.pcd").is_file() and (saved_dir / "map.pcd").is_file()
-                print(f"[PASS] POST /api/v2/map/save_current -> {r_save['pcd_path']} ({r_save['points']} pts)")
+                assert r_save.get("map_dir") == "maps/custom/smoke_saved_map"
+                assert (saved_dir / "prior_low.pcd").is_file() and (saved_dir / "map_full.pcd").is_file()
+                assert not (saved_dir / "map.pcd").exists(), "Duplicate legacy map.pcd must not be created!"
+                print(f"[PASS] POST /api/v2/map/save_current -> {r_save['pcd_path']} ({r_save['points']} pts, no duplicate map.pcd)")
             finally:
                 shutil.rmtree(tmp_sess, ignore_errors=True)
                 shutil.rmtree(saved_dir, ignore_errors=True)
@@ -185,6 +281,7 @@ def main() -> int:
             ("/api/v2/terrain_catalog", "application/json"),
             ("/api/v2/reports", "application/json"),
             ("/api/v2/logs", "application/json"),
+            ("/api/v2/replay_bags", "application/json"),
             ("/api/v2/diag_export", "application/zip"),
             ("/api/v2/prior_preview", "application/json"),
             ("/api/terrain", "application/json"),
@@ -323,6 +420,10 @@ def main() -> int:
             proc.wait(timeout=3)
         except Exception:
             proc.kill()
+        if orig_nav_cfg is not None:
+            nav_cfg_path.write_text(orig_nav_cfg, encoding="utf-8")
+        if orig_sim_cfg is not None:
+            sim_cfg_path.write_text(orig_sim_cfg, encoding="utf-8")
 
 
 if __name__ == "__main__":

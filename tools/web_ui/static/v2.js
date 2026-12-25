@@ -122,6 +122,15 @@ let posePickMode = false;
 let poseDrag = null;        // { canvasId, x, y, yaw, moved }
 let lastPickedPose = null;  // { x, y, yaw }
 let lastSavedMapPcd = '';
+let lastSavedMapFullPcd = '';
+let lastSavedMapDir = '';
+let lastSavedSurfNpz = '';
+
+function isNoPriorMode() {
+  if (!lastState) return false;
+  if (lastState.switches && lastState.switches.use_prior_terrain_map === false) return true;
+  return !!lastState.mapping_mode;
+}
 
 async function apiGet(url) {
   const r = await fetch(url);
@@ -185,10 +194,22 @@ async function loadSelectableMaps() {
     selectableMaps = res.maps || [];
     const cur = (res.current || {}).prior_map_dir || '';
     const sel = element('active-map-select');
-    if (!sel) return;
-    sel.replaceChildren(...selectableMaps.map((m) => new Option(m.label, m.map_dir)));
-    if (cur && selectableMaps.some((m) => m.map_dir === cur)) {
-      sel.value = cur;
+    if (sel) {
+      sel.replaceChildren(...selectableMaps.map((m) => new Option(m.label, m.map_dir)));
+      if (cur && selectableMaps.some((m) => m.map_dir === cur)) {
+        sel.value = cur;
+      }
+    }
+    const autoSel = element('auto-terrain-map-select');
+    if (autoSel) {
+      const prev = autoSel.value;
+      const pcdMaps = selectableMaps.filter((m) => m.has_prior);
+      autoSel.replaceChildren(...pcdMaps.map((m) => new Option(m.label, m.map_dir)));
+      if (prev && pcdMaps.some((m) => m.map_dir === prev)) {
+        autoSel.value = prev;
+      } else if (lastSavedMapDir && pcdMaps.some((m) => m.map_dir === lastSavedMapDir)) {
+        autoSel.value = lastSavedMapDir;
+      }
     }
   } catch (e) {}
 }
@@ -206,8 +227,9 @@ async function applySelectedMap() {
     const running = lastState && lastState.stack_running;
     message(
       `已切换地图为 ${r.current.prior_map_dir}（${r.current.length_m}×${r.current.width_m} 米）` +
-      (running ? '；请点击「停止系统」后重新启动以在运行中的导航节点生效' : '')
+      (running ? '，并已实时热重载到运行中的定位与导航节点' : '')
     );
+    pollState();
   } catch (e) {
     message(e.message, true);
   }
@@ -300,6 +322,37 @@ function recomputeStaticBounds() {
 }
 
 function mapViewBounds() {
+  if (isNoPriorMode()) {
+    const nav = (lastState && lastState.navigation) || {};
+    const loc = (lastState && lastState.localization) || {};
+    const navPos = nav.pos || {};
+    const locPose = loc.pose || {};
+    const rx = Number.isFinite(Number(navPos.x)) ? Number(navPos.x) : (Number.isFinite(Number(locPose.x)) ? Number(locPose.x) : 0);
+    const ry = Number.isFinite(Number(navPos.y)) ? Number(navPos.y) : (Number.isFinite(Number(locPose.y)) ? Number(locPose.y) : 0);
+    let minX = rx - 4.5, maxX = rx + 4.5, minY = ry - 4.5, maxY = ry + 4.5;
+    const include = (pts) => {
+      if (!Array.isArray(pts)) return;
+      for (let i = 0; i < pts.length; i++) {
+        const px = Number(pts[i][0]), py = Number(pts[i][1]);
+        if (!Number.isFinite(px) || !Number.isFinite(py) || Math.abs(px) > 200 || Math.abs(py) > 200) continue;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+    };
+    include(nav.obs_dyn);
+    include(nav.obs_static);
+    include(nav.path);
+    const goal = nav.goal;
+    if (goal && goal.has && Number.isFinite(Number(goal.x)) && Number.isFinite(Number(goal.y))) {
+      minX = Math.min(minX, Number(goal.x) - 0.8);
+      maxX = Math.max(maxX, Number(goal.x) + 0.8);
+      minY = Math.min(minY, Number(goal.y) - 0.8);
+      maxY = Math.max(maxY, Number(goal.y) + 0.8);
+    }
+    return [minX - 0.5, maxX + 0.5, minY - 0.5, maxY + 0.5];
+  }
   if (!cachedStaticBounds) recomputeStaticBounds();
   let [minX, maxX, minY, maxY] = cachedStaticBounds;
   const pose = lastState && lastState.localization && lastState.localization.pose;
@@ -370,18 +423,27 @@ function drawArenaBase(ctx, w, h) {
     const py = oy - y * s;
     ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(w, py); ctx.stroke();
   }
-  const x0 = ox + ax0 * s, y0 = oy - ay1 * s;
-  const x1 = ox + ax1 * s, y1 = oy - ay0 * s;
-  ctx.strokeStyle = '#38bdf888';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  const noPrior = isNoPriorMode();
+  if (!noPrior) {
+    const x0 = ox + ax0 * s, y0 = oy - ay1 * s;
+    const x1 = ox + ax1 * s, y1 = oy - ay0 * s;
+    ctx.strokeStyle = '#38bdf888';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
 
-  // 灰色低空先验场地墙体
-  ctx.fillStyle = '#94a3b866';
-  for (let i = 0; i < priorPoints.length; i++) {
-    const px = ox + priorPoints[i][0] * s;
-    const py = oy - priorPoints[i][1] * s;
-    ctx.fillRect(px - 1, py - 1, 2.2, 2.2);
+    // 灰色低空先验场地墙体
+    ctx.fillStyle = '#94a3b866';
+    for (let i = 0; i < priorPoints.length; i++) {
+      const px = ox + priorPoints[i][0] * s;
+      const py = oy - priorPoints[i][1] * s;
+      ctx.fillRect(px - 1, py - 1, 2.2, 2.2);
+    }
+  } else {
+    ctx.save();
+    ctx.fillStyle = '#38bdf8cc';
+    ctx.font = 'bold 12px sans-serif';
+    ctx.fillText('无先验实时感知视图（已隐藏旧官方地图 · 点击任意处下发目标）', 12, 20);
+    ctx.restore();
   }
 
   // 原点 (0, 0) 与 +X / +Y 坐标轴指示
@@ -451,19 +513,21 @@ function drawOverviewMap(state) {
   const yawG = Number.isFinite(Number(navPos.yaw_gimbal)) ? Number(navPos.yaw_gimbal) : (Number.isFinite(Number(locPose.yaw)) ? Number(locPose.yaw) : 0);
   const yawB = Number.isFinite(Number(navPos.yaw_base)) ? Number(navPos.yaw_base) : yawG;
 
-  // 1. 矮洞提前缩头触发框（淡紫色半透明）
-  ctx.fillStyle = '#a855f733';
-  for (const pt of (terrainOverlay.trigger_pts || [])) {
-    const [px, py, s] = worldToCanvas(pt[0], pt[1], w, h);
-    const sz = Math.max(3, 0.12 * s);
-    ctx.fillRect(px - sz / 2, py - sz / 2, sz, sz);
-  }
-  // 2. 250mm 真实矮洞区域（亮橙色）
-  ctx.fillStyle = '#f59e0b88';
-  for (const pt of (terrainOverlay.tunnel_pts || [])) {
-    const [px, py, s] = worldToCanvas(pt[0], pt[1], w, h);
-    const sz = Math.max(3.5, 0.10 * s);
-    ctx.fillRect(px - sz / 2, py - sz / 2, sz, sz);
+  if (!isNoPriorMode()) {
+    // 1. 矮洞提前缩头触发框（淡紫色半透明）
+    ctx.fillStyle = '#a855f733';
+    for (const pt of (terrainOverlay.trigger_pts || [])) {
+      const [px, py, s] = worldToCanvas(pt[0], pt[1], w, h);
+      const sz = Math.max(3, 0.12 * s);
+      ctx.fillRect(px - sz / 2, py - sz / 2, sz, sz);
+    }
+    // 2. 250mm 真实矮洞区域（亮橙色）
+    ctx.fillStyle = '#f59e0b88';
+    for (const pt of (terrainOverlay.tunnel_pts || [])) {
+      const [px, py, s] = worldToCanvas(pt[0], pt[1], w, h);
+      const sz = Math.max(3.5, 0.10 * s);
+      ctx.fillRect(px - sz / 2, py - sz / 2, sz, sz);
+    }
   }
 
   // 3. 实时障碍地图：融合静态/墙体障碍（深红） + 动态实时障碍（亮红）
@@ -600,7 +664,10 @@ function updateBlocker(state) {
   const loc = state.localization || {};
   const ch = state.chassis || {};
 
-  if (terrainOverlay && terrainOverlay.frame_mismatch) {
+  if (state.map_sync_mismatch) {
+    bar.className = 'blocker-bar bad';
+    bar.textContent = '当前阻断诊断：运行中导航节点加载的地图与当前所选地图不一致（可能是旧版本节点未热重载），请点击「应用地图」或重启系统！';
+  } else if (terrainOverlay && terrainOverlay.frame_mismatch) {
     bar.className = 'blocker-bar bad';
     bar.textContent = `当前阻断诊断：${terrainOverlay.frame_mismatch_msg}`;
   } else if (!state.stack_running) {
@@ -711,7 +778,7 @@ async function pollState() {
       ? `${zhGrade(conf)} · 内点率 ${(Number(lm.inlier_ratio || 0) * 100).toFixed(0)}% · 均方根误差 ${Number(lm.rmse_m || 0).toFixed(3)} 米`
       : '等待首次低空匹配';
     element('loc-age').textContent = sensorOk ? `${Number(loc.sensor_age_s || 0).toFixed(2)} 秒` : '超时无数据';
-    const amText = `${loc.auto_map_voxels || 0} 体素（已安全落盘 ${loc.auto_map_flushes || 0} 次）`;
+    const amText = `低空 ${loc.auto_map_voxels || 0} / 全3D ${loc.auto_map_full_voxels || 0} 体素（已安全落盘 ${loc.auto_map_flushes || 0} 次）`;
     element('loc-automap').textContent = amText;
     if (element('map-live-voxels')) element('map-live-voxels').textContent = amText;
     if (element('map-live-path') && loc.auto_map_path) element('map-live-path').textContent = loc.auto_map_path;
@@ -724,11 +791,20 @@ async function pollState() {
       element('sw-prior').checked = !!effSw.use_prior_terrain_map;
       element('sw-startup').checked = !!effSw.match_on_startup;
       element('sw-cont').checked = !!effSw.continuous_match_correction;
+      const fpcEl = element('sw-free-prior-clear');
+      if (fpcEl && effSw.allow_free_prior_ray_clear !== undefined) {
+        fpcEl.checked = !!effSw.allow_free_prior_ray_clear;
+      }
     }
+    const noPriorNow = isNoPriorMode();
+    if (element('btn-goal-1')) element('btn-goal-1').textContent = noPriorNow ? '测试目标：前方 +2.0m' : '测试目标：敌方对角';
+    if (element('btn-goal-2')) element('btn-goal-2').textContent = noPriorNow ? '测试目标：左侧 +2.0m' : '测试目标：场中 / 洞口';
+    if (element('btn-goal-spawn')) element('btn-goal-spawn').textContent = noPriorNow ? '返回原点 (0,0)' : '返回己方出发点';
     const qp = st.quick_params;
     if (qp) {
       const obsVal = Number(qp.obs_z_max_m);
       const matchVal = Number(qp.match_z_max_m);
+      const velVal = Number(qp.max_vel_xy_mps);
       if (Number.isFinite(obsVal)) {
         for (const id of ['qp-obs-z', 'cfg-qp-obs-z']) {
           const inp = element(id);
@@ -741,7 +817,13 @@ async function pollState() {
           if (inp && document.activeElement !== inp) inp.value = matchVal.toFixed(2);
         }
       }
-      const qpText = `障碍 ≤ ${Number.isFinite(obsVal) ? obsVal.toFixed(2) : '-'}m · 匹配 ≤ ${Number.isFinite(matchVal) ? matchVal.toFixed(2) : '-'}m`;
+      if (Number.isFinite(velVal)) {
+        for (const id of ['qp-max-vel', 'cfg-qp-max-vel']) {
+          const inp = element(id);
+          if (inp && document.activeElement !== inp) inp.value = velVal.toFixed(2);
+        }
+      }
+      const qpText = `障碍 ≤ ${Number.isFinite(obsVal) ? obsVal.toFixed(2) : '-'}m · 匹配 ≤ ${Number.isFinite(matchVal) ? matchVal.toFixed(2) : '-'}m · 限速 ${Number.isFinite(velVal) ? velVal.toFixed(1) : '-'}m/s`;
       if (element('qp-status-pill')) element('qp-status-pill').textContent = qpText;
       if (element('cfg-qp-pill')) element('cfg-qp-pill').textContent = qpText;
     }
@@ -796,7 +878,8 @@ async function setSimArena(arena) {
   const val = String(arena || 'rmul').trim().toLowerCase();
   try {
     const r = await apiPost('/api/v2/sim_arena', { arena: val });
-    const label = r.sim_arena === 'rmuc' ? 'RMUC (7v7)' : 'RMUL (3v3)';
+    const labelMap = { rmul: 'RMUL (3v3)', rmuc: 'RMUC (7v7)', custom_room: '陌生房间 (10×8m 自定义)' };
+    const label = labelMap[r.sim_arena] || r.sim_arena;
     const running = lastState && lastState.stack_running;
     message(
       `已选择 Gazebo 仿真场地：${label}` +
@@ -878,6 +961,9 @@ async function sendGoal(x, y) {
 }
 
 async function sendGoalSpawn() {
+  if (isNoPriorMode()) {
+    return sendGoal(0.0, 0.0);
+  }
   const sp = (lastState && lastState.arena && Array.isArray(lastState.arena.spawn_pose_self) && lastState.arena.spawn_pose_self.length >= 2)
     ? lastState.arena.spawn_pose_self
     : [1.25, 1.25];
@@ -885,6 +971,18 @@ async function sendGoalSpawn() {
 }
 
 async function sendGoalPreset(kind) {
+  if (isNoPriorMode()) {
+    const pose = (lastState && lastState.localization && lastState.localization.pose) || {};
+    const rx = Number.isFinite(Number(pose.x)) ? Number(pose.x) : 0.0;
+    const ry = Number.isFinite(Number(pose.y)) ? Number(pose.y) : 0.0;
+    const yaw = Number.isFinite(Number(pose.yaw)) ? Number(pose.yaw) : 0.0;
+    if (kind === 'opposite') {
+      return sendGoal(rx + 2.0 * Math.cos(yaw), ry + 2.0 * Math.sin(yaw));
+    }
+    if (kind === 'tunnel_or_center') {
+      return sendGoal(rx - 2.0 * Math.sin(yaw), ry + 2.0 * Math.cos(yaw));
+    }
+  }
   const [ax0, ax1, ay0, ay1] = arenaBox();
   const spanX = ax1 - ax0;
   const spanY = ay1 - ay0;
@@ -898,6 +996,46 @@ async function sendGoalPreset(kind) {
     if (isRmul8x12) return sendGoal(7.45, 10.0);
     return sendGoal(0.5 * (ax0 + ax1), 0.5 * (ay0 + ay1));
   }
+}
+
+async function applyPreset(preset) {
+  try {
+    const sel = element('active-map-select');
+    const mapDir = (preset === 'custom_map_test' && sel) ? sel.value : '';
+    const r = await apiPost('/api/v2/preset', { preset, map_dir: mapDir });
+    await Promise.all([loadMapVisuals(), loadSelectableMaps()]);
+    const running = lastState && lastState.stack_running;
+    const reloadHint = (running && r.reloaded_live) ? '，已实时热重载地图到运行中的定位与导航节点' : '';
+    message(`已应用预设：${r.title}${reloadHint}`);
+    if (element('tab-config')?.classList.contains('active')) loadConfigs();
+    pollState();
+  } catch (e) {
+    message(e.message, true);
+  }
+}
+
+async function applyQuickMaxVel(val) {
+  const v = Number(val);
+  if (!Number.isFinite(v)) return message('请输入有效的最大平移速度（米/秒）', true);
+  try {
+    const r = await apiPost('/api/v2/quick_params', { max_vel_xy_mps: v });
+    const q = r.quick_params || {};
+    const eff = Number(q.max_vel_xy_mps ?? v);
+    for (const id of ['qp-max-vel', 'cfg-qp-max-vel']) {
+      if (element(id)) element(id).value = eff.toFixed(2);
+    }
+    message(`已更新最大平移速度上限为 ${eff.toFixed(2)} m/s（实时生效并写入配置）`);
+    if (element('tab-config')?.classList.contains('active')) loadConfigs();
+    pollState();
+  } catch (e) {
+    message(e.message, true);
+  }
+}
+
+async function submitQuickMaxVel(inputId = 'qp-max-vel') {
+  const inp = element(inputId);
+  if (!inp) return;
+  await applyQuickMaxVel(parseFloat(inp.value));
 }
 
 async function applyQuickObsHeight(val) {
@@ -955,10 +1093,12 @@ async function clearGoal() {
 
 async function pushSwitches() {
   try {
+    const fpcEl = element('sw-free-prior-clear');
     const r = await apiPost('/api/v2/switches', {
       use_prior_terrain_map: element('sw-prior').checked,
       match_on_startup: element('sw-startup').checked,
       continuous_match_correction: element('sw-cont').checked,
+      allow_free_prior_ray_clear: fpcEl ? !!fpcEl.checked : false,
     });
     message(r.mapping_mode ? '已切换至纯建图模式并写入配置' : '定位与先验开关已更新并保存');
     pollState();
@@ -1010,14 +1150,63 @@ async function saveCurrentMap(name = '', session = '') {
   try {
     const r = await apiPost('/api/v2/map/save_current', { name, session });
     lastSavedMapPcd = r.pcd_path || '';
-    const msg = `建图保存成功：${r.pcd_path}（${r.points || 0} 点，${r.size_kb || 0} KB）`;
+    lastSavedMapFullPcd = r.full_pcd_path || '';
+    lastSavedMapDir = r.map_dir || '';
+    lastSavedSurfNpz = '';
+    const fullNote = r.has_full_pcd ? ` + 全3D含地面图 (${r.full_points || 0} 点)` : '';
+    const msg = `建图保存成功：${r.map_dir}（低空 ${r.points || 0} 点${fullNote}，${r.size_kb || 0} KB）`;
     message(msg);
     if (element('save-map-result')) element('save-map-result').textContent = msg;
-    if (element('save-map-next')) element('save-map-next').hidden = !lastSavedMapPcd;
+    if (element('save-map-next')) element('save-map-next').hidden = !lastSavedMapDir;
+    if (element('btn-apply-saved-custom')) element('btn-apply-saved-custom').hidden = true;
     await Promise.all([loadSelectableMaps(), loadTerrainCatalog(), refreshMapSessions()]);
     return r;
   } catch (e) {
     if (element('save-map-result')) element('save-map-result').textContent = '保存失败：' + e.message;
+    message(e.message, true);
+  }
+}
+
+async function _runAutoTerrain(mapDir) {
+  if (!mapDir) return message('请先选择或保存一个地图目录', true);
+  try {
+    if (element('save-map-result')) element('save-map-result').textContent = `正在为 ${mapDir} 自动识别地面/墙体并生成 terrain.bin…`;
+    const r = await apiPost('/api/v2/map/auto_terrain', { map_dir: mapDir });
+    lastSavedMapDir = r.map_dir || mapDir;
+    lastSavedSurfNpz = r.surf_npz || '';
+    const tunnelNote = r.tunnel_cells > 0 ? `，自动识别限高洞 ${r.tunnel_cells} 格` : '';
+    const msg = `自动地形生成完成：${r.terrain_file}（平地 ${r.flat_cells} 格 / 障碍 ${r.obstacle_cells} 格${tunnelNote}，地面高度 ${r.z_floor_m}m）`;
+    message(msg);
+    if (element('save-map-result')) element('save-map-result').textContent = msg;
+    if (element('save-map-next')) element('save-map-next').hidden = false;
+    if (element('btn-apply-saved-custom')) element('btn-apply-saved-custom').hidden = false;
+    await Promise.all([loadSelectableMaps(), loadTerrainCatalog()]);
+    return r;
+  } catch (e) {
+    if (element('save-map-result')) element('save-map-result').textContent = '自动生成地形失败：' + e.message;
+    message(e.message, true);
+  }
+}
+
+async function autoGenerateSavedMapTerrain() {
+  await _runAutoTerrain(lastSavedMapDir);
+}
+
+async function autoGenerateSelectedMapTerrain() {
+  const sel = element('auto-terrain-map-select');
+  await _runAutoTerrain(sel ? sel.value : '');
+}
+
+async function applySavedCustomMapPreset() {
+  if (!lastSavedMapDir) return;
+  try {
+    const r = await apiPost('/api/v2/preset', { preset: 'custom_map_test', map_dir: lastSavedMapDir });
+    await Promise.all([loadMapVisuals(), loadSelectableMaps()]);
+    const running = lastState && lastState.stack_running;
+    message(`已切换到自定义地图 ${lastSavedMapDir} 并应用「${r.title}」` + (running ? '（已热重载到运行中节点）' : ''));
+    switchTab('overview');
+    pollState();
+  } catch (e) {
     message(e.message, true);
   }
 }
@@ -1031,8 +1220,9 @@ onSubmit('save-map-form', async () => {
 });
 
 function openSavedMapInTerrain() {
-  if (!lastSavedMapPcd) return;
-  document.dispatchEvent(new CustomEvent('terrain-map-source', { detail: lastSavedMapPcd }));
+  const src = lastSavedSurfNpz || lastSavedMapFullPcd || lastSavedMapPcd;
+  if (!src) return;
+  document.dispatchEvent(new CustomEvent('terrain-map-source', { detail: src }));
   switchTab('terrain');
 }
 
@@ -1170,7 +1360,10 @@ async function saveCurrentConfig() {
 }
 
 async function refreshLogsAndReports() {
-  const l = await apiGet('/api/v2/logs');
+  const [l, rb] = await Promise.all([
+    apiGet('/api/v2/logs'),
+    apiGet('/api/v2/replay_bags').catch(() => ({ bags: [] })),
+  ]);
   element('logs-list').innerHTML = (l.logs || []).length
     ? (l.logs || []).map(x => {
         const tags = [];
@@ -1180,6 +1373,18 @@ async function refreshLogsAndReports() {
         return `<div>会话 <strong>${x.name}</strong> · ${x.size_mb} MB${tags.length ? ' · ' + tags.join(' / ') : ''}</div>`;
       }).join('')
     : '暂无运行日志记录';
+
+  const replaySel = element('replay-bag-select');
+  if (replaySel) {
+    const prev = replaySel.value;
+    const bags = rb.bags || [];
+    if (bags.length) {
+      replaySel.replaceChildren(...bags.map(b => new Option(b.label, b.bag_path)));
+      if (prev && bags.some(b => b.bag_path === prev)) replaySel.value = prev;
+    } else {
+      replaySel.replaceChildren(new Option('暂无包含雷达与惯导的可回放录包', ''));
+    }
+  }
 
   const r = await apiGet('/api/v2/reports');
   const g = element('reports-gallery');
@@ -1198,6 +1403,22 @@ async function refreshLogsAndReports() {
     }
   }
   if (!g.innerHTML) g.innerHTML = '<div class="muted">暂无可视化评测报告，请点击「一键运行 6 场景闭环回归」生成。</div>';
+}
+
+async function startBagReplay() {
+  const sel = element('replay-bag-select');
+  const bagPath = sel ? sel.value : '';
+  if (!bagPath) return message('没有可回放的 MCAP 录包', true);
+  const rate = parseFloat((element('replay-rate-select') && element('replay-rate-select').value) || '1.0');
+  const loop = !!(element('replay-loop') && element('replay-loop').checked);
+  try {
+    const r = await apiPost('/api/v2/stack/replay', { bag_path: bagPath, rate, loop });
+    message(`${r.mode || '录包回放'}已启动，正在切换回总览页…`);
+    switchTab('overview');
+    pollState();
+  } catch (e) {
+    message(e.message, true);
+  }
 }
 
 // 赛场图（默认点击发目标点；开启点选初值模式时按下拖拽设初值）+ 三色匹配图（随时按下拖拽设初值）

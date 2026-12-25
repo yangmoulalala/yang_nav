@@ -16,14 +16,17 @@ from .v2_bridge import (
     WORKSPACE,
     RosV2Bridge,
     _is_under_workspace,
+    auto_generate_terrain,
     collect_terrain_catalog,
     ensure_configs,
     export_diag_zip,
     get_auto_record,
     get_nav_arena,
+    get_nav_switches,
     get_quick_params,
     get_sim_arena,
     list_logs,
+    list_replayable_bags,
     list_reports,
     list_selectable_maps,
     load_config_text,
@@ -31,6 +34,7 @@ from .v2_bridge import (
     save_config_text,
     select_active_map,
     set_auto_record,
+    set_nav_switches,
     set_sim_arena,
 )
 
@@ -125,6 +129,8 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(200, {'reports': list_reports()})
             if route == '/api/v2/logs':
                 return self.send_json(200, {'logs': list_logs()})
+            if route == '/api/v2/replay_bags':
+                return self.send_json(200, {'bags': list_replayable_bags()})
             if route == '/api/v2/diag_export':
                 sec = int((qs.get('seconds') or ['60'])[0])
                 return self.send_bytes(200, 'application/zip', export_diag_zip(sec), 'yang_nav_diag.zip')
@@ -208,12 +214,35 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 res = self.ctx.terrain.action(op, body)
                 if isinstance(res, dict):
                     res['state'] = self.ctx.terrain.snapshot()
+                    if op == 'export' and res.get('output'):
+                        exported_dir = str(res['output']).strip()
+                        cur_arena = get_nav_arena()
+                        # If the exported folder matches (or is inside) the active map, refresh config + hot-reload live nodes!
+                        if exported_dir == cur_arena.get('prior_map_dir') or (
+                            cur_arena.get('prior_map_dir') and exported_dir.startswith(cur_arena['prior_map_dir'] + '/')
+                        ):
+                            try:
+                                select_active_map(exported_dir)
+                                self.ctx.bridge.reload_running_map()
+                                res['reloaded_active_map'] = True
+                            except Exception:
+                                pass
                 return self.send_json(200, res)
             if route == '/api/v2/select_map':
-                return self.send_json(200, select_active_map(
+                sel_res = select_active_map(
                     str(body.get('map_dir', '')),
                     str(body.get('terrain_file', '')),
-                ))
+                )
+                if not get_nav_switches().get('use_prior_terrain_map', True):
+                    set_nav_switches({
+                        'use_prior_terrain_map': True,
+                        'match_on_startup': True,
+                        'continuous_match_correction': True,
+                    })
+                self.ctx.bridge.reload_running_map()
+                sel_res['reloaded_live'] = True
+                sel_res['switches'] = get_nav_switches()
+                return self.send_json(200, sel_res)
             if route == '/api/v2/auto_record':
                 return self.send_json(200, set_auto_record(bool(body.get('enabled', True))))
             if route == '/api/v2/sim_arena':
@@ -222,18 +251,25 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(200, self.ctx.bridge.apply_switches(body))
             if route == '/api/v2/quick_params':
                 return self.send_json(200, self.ctx.bridge.apply_quick_params(body))
+            if route == '/api/v2/preset':
+                return self.send_json(200, self.ctx.bridge.apply_scene_preset(
+                    str(body.get('preset', '')),
+                    str(body.get('map_dir', '')),
+                ))
             if route == '/api/v2/mapping_mode':
                 en = bool(body.get('enabled', True))
                 return self.send_json(200, self.ctx.bridge.apply_switches({
                     'use_prior_terrain_map': not en,
                     'match_on_startup': not en,
                     'continuous_match_correction': not en,
-                }))
+                }, reset_origin=en))
             if route == '/api/v2/map/save_current':
                 return self.send_json(200, self.ctx.bridge.save_current_map(
                     str(body.get('name', '')),
                     str(body.get('session', '')),
                 ))
+            if route == '/api/v2/map/auto_terrain':
+                return self.send_json(200, auto_generate_terrain(str(body.get('map_dir', ''))))
             if route == '/api/v2/stack/start':
                 mode = str(body.get('mode', 'gazebo'))
                 if 'transport' in body and 'mode' not in body:
@@ -243,6 +279,12 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                     mode=mode,
                     gui=bool(body.get('gui', True)),
                     arena=str(arena) if arena is not None else None,
+                ))
+            if route == '/api/v2/stack/replay':
+                return self.send_json(200, self.ctx.bridge.start_replay(
+                    str(body.get('bag_path', '')),
+                    float(body.get('rate', 1.0)),
+                    bool(body.get('loop', False)),
                 ))
             if route == '/api/v2/stack/stop':
                 return self.send_json(200, self.ctx.bridge.stop_stack())
