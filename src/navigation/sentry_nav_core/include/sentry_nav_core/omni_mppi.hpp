@@ -92,6 +92,8 @@ class OmniMppiController {
 public:
   OmniMppiController();
   void configure(const MppiConfig& cfg);
+  void setMaxVelXy(float max_vel_mps);
+  float maxVelXy() const { return cfg_.max_vel_xy_mps; }
   void resetWarmStart();
 
   MppiOutput solve(const MppiInput& in,
@@ -100,6 +102,8 @@ public:
 
 private:
   MppiConfig cfg_;
+  float base_tunnel_max_vel_mps_ = 1.8f;
+  float base_slope_max_vel_mps_ = 1.8f;
   std::vector<Eigen::Vector3f> warm_u_;  // (vx_world, vy_world, wr_chassis) per step
   Eigen::Vector2f vel_est_{0.f, 0.f};
   bool has_vel_est_ = false;

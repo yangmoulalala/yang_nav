@@ -384,3 +384,82 @@ TEST(NavNodeTest, FoldStateFaultAndGoalValidWorkOverRosTopics) {
   ASSERT_FALSE(cmds.empty());
   EXPECT_GT(twistSpeed(cmds.back()), 0.1);
 }
+
+TEST(NavNodeTest, HotReloadMapReplacesTerrainBinAndStaticObstacles) {
+  const std::string rmuc_terrain = std::filesystem::absolute("maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin").string();
+  const std::string rmul_terrain = std::filesystem::absolute("maps/rmul/RMUL2027_3V3_V1.0.0_terrain/terrain.bin").string();
+  if (!std::filesystem::exists(rmuc_terrain) || !std::filesystem::exists(rmul_terrain)) {
+    GTEST_SKIP() << "RMUC/RMUL terrain.bin not present";
+  }
+
+  RclcppGuard guard;
+  const auto session_dir = std::filesystem::temp_directory_path() / "sentry_nav_node_test_hot_reload";
+  std::filesystem::remove_all(session_dir);
+  const std::string cfg_path = writeTempConfig(
+      "sentry_nav_node_test_hot_reload.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: true\n"
+      "arena:\n"
+      "  length_m: 28.0\n"
+      "  width_m: 15.0\n"
+      "  terrain_file: " + rmuc_terrain + "\n"
+      "controller:\n"
+      "  odom_timeout_s: 0.50\n");
+  TempCleanup cleanup{cfg_path, session_dir};
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto nav_node = std::make_shared<sentry_nav_core::NavNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("nav_node_hot_reload_tester");
+
+  std::string last_status;
+  auto status_sub = tester->create_subscription<std_msgs::msg::String>(
+      "/nav/status_json", 20, [&](const std_msgs::msg::String::SharedPtr m) { last_status = m->data; });
+  auto cmd_json_pub = tester->create_publisher<std_msgs::msg::String>("/nav/command_json", 10);
+  auto odom_pub = tester->create_publisher<nav_msgs::msg::Odometry>("/localization/odometry", 20);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(nav_node);
+  exec.add_node(tester);
+
+  auto pump = [&](int ms) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      odom_pub->publish(makeOdom(4.44, 7.37, 0.35));
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  };
+  pump(250);
+  ASSERT_FALSE(last_status.empty());
+  EXPECT_NE(last_status.find("RMUC2027_V1.0.0_terrain"), std::string::npos) << last_status;
+
+  // Set a goal first so we also verify hot-reload clears stale old-map goals
+  std_msgs::msg::String goal_cmd;
+  goal_cmd.data = "{\"action\":\"set_goal\",\"x\":10.0,\"y\":7.0}";
+  cmd_json_pub->publish(goal_cmd);
+  pump(150);
+  EXPECT_NE(last_status.find("\"has\":true"), std::string::npos);
+
+  // Swap config YAML to RMUL and hot-reload
+  writeTempConfig(
+      "sentry_nav_node_test_hot_reload.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: true\n"
+      "arena:\n"
+      "  length_m: 8.0\n"
+      "  width_m: 12.0\n"
+      "  terrain_file: " + rmul_terrain + "\n"
+      "controller:\n"
+      "  odom_timeout_s: 0.50\n");
+  last_status.clear();
+  std_msgs::msg::String rel_cmd;
+  rel_cmd.data = "{\"action\":\"reload_map\"}";
+  cmd_json_pub->publish(rel_cmd);
+  pump(250);
+
+  ASSERT_FALSE(last_status.empty());
+  EXPECT_NE(last_status.find("RMUL2027_3V3_V1.0.0_terrain"), std::string::npos) << last_status;
+  EXPECT_NE(last_status.find("\"has\":false"), std::string::npos) << "Hot-reload must clear stale old-map goal!";
+}

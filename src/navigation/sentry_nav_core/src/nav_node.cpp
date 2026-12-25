@@ -128,7 +128,8 @@ void AsyncBlackboxWriter::loop() {
 }
 
 NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", options) {
-  const std::string cfg_path = declare_parameter<std::string>("navigation_config", "config/navigation.yaml");
+  config_path_ = declare_parameter<std::string>("navigation_config", "config/navigation.yaml");
+  const std::string& cfg_path = config_path_;
   const std::string session_dir = declare_parameter<std::string>("session_dir", "logs/latest");
   const std::string terrain_override = declare_parameter<std::string>("terrain_bin", "");
   const bool default_lock = declare_parameter<bool>("default_control_locked", false);
@@ -172,6 +173,7 @@ NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", o
   }
   if (!terrain_path.empty() && std::filesystem::exists(terrain_path)) {
     if (engine_.loadTerrainBin(terrain_path, &err)) {
+      loaded_terrain_path_ = terrain_path;
       const auto& tg = engine_.terrain();
       RCLCPP_INFO(get_logger(),
                   "Loaded 2.5D terrain.bin: %s (%dx%d @ %.3fm, origin=[%.3f, %.3f], span=[%.2f, %.2f])",
@@ -380,13 +382,67 @@ void NavNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
   } else if (action == "set_use_prior") {
     bool up = true;
     if (extractJsonBool(js, "use_prior_terrain_map", up)) engine_.setUsePriorTerrain(up);
-  } else if (action == "set_quick_params" || action == "set_obs_z_max") {
+    bool fpc = false;
+    if (extractJsonBool(js, "allow_free_prior_ray_clear", fpc)) {
+      engine_.setAllowFreePriorRayClear(fpc);
+      RCLCPP_INFO(get_logger(), "Live updated allow_free_prior_ray_clear -> %d", fpc ? 1 : 0);
+    }
+  } else if (action == "set_free_prior_clear") {
+    bool fpc = false;
+    if (extractJsonBool(js, "allow_free_prior_ray_clear", fpc)) {
+      engine_.setAllowFreePriorRayClear(fpc);
+      RCLCPP_INFO(get_logger(), "Live updated allow_free_prior_ray_clear -> %d", fpc ? 1 : 0);
+    }
+  } else if (action == "reload_map") {
+    reloadMapFromConfigLocked();
+  } else if (action == "set_quick_params" || action == "set_obs_z_max" || action == "set_max_vel") {
     double zmax = 0.0;
     if (extractJsonDouble(js, "obs_z_max_m", zmax) || extractJsonDouble(js, "normal_obs_z_max_m", zmax)) {
       engine_.setObsZMax(static_cast<float>(zmax));
       RCLCPP_INFO(get_logger(), "Live updated unified obs_z_max_m -> %.3fm", engine_.obsZMax());
     }
+    double vmax = 0.0;
+    if (extractJsonDouble(js, "max_vel_xy_mps", vmax)) {
+      engine_.setMaxVelXy(static_cast<float>(vmax));
+      RCLCPP_INFO(get_logger(), "Live updated max_vel_xy_mps -> %.2fm/s", engine_.maxVelXy());
+    }
   }
+}
+
+void NavNode::reloadMapFromConfigLocked() {
+  if (config_path_.empty() || !std::filesystem::exists(config_path_)) return;
+  std::string err;
+  if (!engine_.loadConfigYaml(config_path_, &err)) {
+    RCLCPP_WARN(get_logger(), "Hot-reload nav config failed: %s", err.c_str());
+    return;
+  }
+  const YAML::Node root = YAML::LoadFile(config_path_);
+  std::string terrain_path;
+  if (const auto ar = root["arena"]; ar && ar["terrain_file"]) {
+    std::filesystem::path tf(ar["terrain_file"].as<std::string>());
+    if (tf.extension() == ".msgpack") tf.replace_extension(".bin");
+    if (tf.is_relative()) {
+      const auto ws_root = std::filesystem::absolute(config_path_).parent_path().parent_path();
+      if (std::filesystem::exists(ws_root / tf)) tf = ws_root / tf;
+    }
+    terrain_path = tf.string();
+  }
+  if (!terrain_path.empty() && std::filesystem::exists(terrain_path)) {
+    if (engine_.loadTerrainBin(terrain_path, &err)) {
+      loaded_terrain_path_ = terrain_path;
+      const auto& tg = engine_.terrain();
+      RCLCPP_INFO(get_logger(),
+                  "Hot-reloaded 2.5D terrain.bin: %s (%dx%d @ %.3fm, origin=[%.3f, %.3f])",
+                  terrain_path.c_str(), tg.width(), tg.height(), tg.resolution(), tg.originX(), tg.originY());
+    } else {
+      RCLCPP_WARN(get_logger(), "Hot-reload terrain.bin failed (%s): %s", terrain_path.c_str(), err.c_str());
+    }
+  } else {
+    loaded_terrain_path_.clear();
+  }
+  // Clear active goal so robot never drives toward an old-map coordinate after hot-swapping maps!
+  has_goal_ = false;
+  goal_source_ = GoalSource::NONE;
 }
 
 void NavNode::onTimer50Hz() {
@@ -572,6 +628,10 @@ void NavNode::publishTelemetry(const NavStepOutput& out, const Eigen::Vector2f& 
      << "\"min_clearance_m\":" << out.min_clearance_m << ","
      << "\"mppi_ms\":" << out.mppi_ms << ","
      << "\"obs_z_max_m\":" << engine_.obsZMax() << ","
+     << "\"max_vel_xy_mps\":" << engine_.maxVelXy() << ","
+     << "\"use_prior_terrain_map\":" << (engine_.config().use_prior_terrain_map ? "true" : "false") << ","
+     << "\"allow_free_prior_ray_clear\":" << (engine_.allowFreePriorRayClear() ? "true" : "false") << ","
+     << "\"loaded_terrain_path\":\"" << loaded_terrain_path_ << "\","
      << "\"path\":[";
   const size_t pstep = std::max<size_t>(1, out.plan.path.size() / 80);
   bool first = true;

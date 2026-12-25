@@ -3123,3 +3123,257 @@ TEST(NavEngineTest, FoldFaultStopsMotionPreservesLintelDuckAndReroutesOutsideTun
   }
   EXPECT_GT(max_y, 6.5f);
 }
+
+TEST(NavEngineTest, NoPriorPersistsWallsAcrossShortBlindSpotAndRespectsLiveMaxVel) {
+  NavEngineConfig cfg;
+  cfg.use_prior_terrain_map = false;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  cfg.costmap.obstacle_ttl_s = 0.8f;
+  cfg.costmap.no_prior_obstacle_ttl_s = 5.0f;
+  cfg.costmap.normal_obs_z_max_m = 0.45f;
+  cfg.costmap.duck_obs_z_max_m = 0.45f;
+  cfg.mppi.max_vel_xy_mps = 2.2f;
+
+  NavEngine eng;
+  eng.configure(cfg);
+
+  // 1. Scan a wall at (3.0, 2.0) in no-prior mode at t=1.0s
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(1.5, 2.0, 0.0, 0.05);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(6.5f, 2.0f);
+  in.has_new_cloud = true;
+  for (int i = 0; i < 4; ++i) {
+    in.cloud_in_gimbal.emplace_back(1.5f, -0.05f + 0.03f * i, 0.15f);
+  }
+  eng.step(in);
+  int wc = 0, wr = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(3.0f, 2.0f, wc, wr));
+  ASSERT_TRUE(eng.costmap().isCellDynamicOccupied(wc, wr));
+
+  // 2. At t=3.0s (well beyond 0.8s dynamic TTL, within 5.0s no-prior wall TTL),
+  //    wall must stay remembered when not penetrated by rays!
+  in.now_s = 3.0;
+  in.has_new_cloud = false;
+  in.cloud_in_gimbal.clear();
+  eng.step(in);
+  EXPECT_TRUE(eng.costmap().isCellDynamicOccupied(wc, wr))
+      << "No-prior mode must retain corner wall memory beyond 0.8s when unpenetrated!";
+
+  // 3. A penetrating ray hitting 4.5m behind (3.0, 2.0) clears it immediately at t=3.2s!
+  in.now_s = 3.2;
+  in.has_new_cloud = true;
+  in.cloud_in_gimbal = {Eigen::Vector3f(3.0f, 0.0f, 0.15f)};
+  eng.step(in);
+  EXPECT_FALSE(eng.costmap().isCellDynamicOccupied(wc, wr))
+      << "3D penetrating ray must still clear moving obstacles immediately in no-prior mode!";
+
+  // 4. Live max_vel_xy_mps cap clamps commanded translational speed dynamically
+  eng.setMaxVelXy(0.80f);
+  EXPECT_NEAR(eng.maxVelXy(), 0.80f, 1e-4f);
+  in.now_s = 3.4;
+  in.has_new_cloud = false;
+  in.cloud_in_gimbal.clear();
+  NavStepOutput capped;
+  for (int k = 0; k < 25; ++k) {
+    in.now_s += 0.05;
+    capped = eng.step(in);
+    in.vel_map = Eigen::Vector2f(capped.vx_gimbal, capped.vy_gimbal);
+  }
+  const float spd_capped = std::hypot(capped.vx_gimbal, capped.vy_gimbal);
+  EXPECT_GT(spd_capped, 0.35f);
+  EXPECT_LE(spd_capped, 0.86f);
+}
+
+// Regression for live custom_room deadlock at an ~0.87m diagonal corner-to-corner pinch:
+// 1) A single flat wall or convex outer corner must stay FREE_CRUISE (no false SLOPE_ALIGN);
+// 2) An ~0.87m diagonal corner pinch between two offset obstacles must switch to SLOPE_ALIGN
+//    (3-DOF aligned square) via medial-ridge detection and pass cleanly without stalling!
+TEST(NavEngineTest, DiagonalCornerPinchTriggersSlopeAlignAndPassesWithoutStalling) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(200, 160, 0.05f, 0.0f, 0.0f);
+  // Two offset boxes whose corners form an ~0.87m diagonal pinch around (5.20, 1.50):
+  // SW box [2.50..4.90, 0.85..1.35] (NE corner at (4.90, 1.35))
+  // NE wall [5.55..6.00, 1.80..4.80] (SW corner at (5.55, 1.80))
+  // Corner-to-corner gap = hypot(0.65, 0.45) = 0.79m (plus ~0.08m diagonal chamfer -> ~0.87m)
+  tg.setRect(2.50f, 0.85f, 4.90f, 1.35f, TERRAIN_OBSTACLE, 0.40f, 0.0f, 0.0f);
+  tg.setRect(5.55f, 1.80f, 6.00f, 4.80f, TERRAIN_OBSTACLE, 0.40f, 0.0f, 0.0f);
+  // Also place a far-side wall to force the path through the diagonal pinch
+  tg.setRect(6.00f, 4.40f, 9.95f, 4.80f, TERRAIN_OBSTACLE, 0.40f, 0.0f, 0.0f);
+
+  // 1. Single-wall open approach far from the pinch must remain FREE_CRUISE
+  {
+    NavStepInput in;
+    in.now_s = 0.5;
+    in.T_odom_gimbal = pose2d(7.5, 2.0, 0.0, 0.05);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(7.5f, 3.2f);
+    const NavStepOutput out = eng.step(in);
+    EXPECT_EQ(out.passage_mode, PassageMode::FREE_CRUISE);
+  }
+
+  // 2. Closed-loop traversal from (5.55, 1.10) through the ~0.87m diagonal pinch toward (3.20, 4.00)
+  Eigen::Vector2f pos(5.55f, 1.10f);
+  Eigen::Vector2f vel(0.0f, 0.0f);
+  float yaw_base = 0.35f;  // misaligned initial chassis yaw
+  const float dt = 0.02f;
+  bool entered_slope_align = false;
+  bool ever_stuck = false;
+  for (int i = 0; i < 350; ++i) {  // 7.0s rollout
+    NavStepInput in;
+    in.now_s = 1.0 + i * dt;
+    in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0, 0.05);
+    in.yaw_enc_rad = -yaw_base;
+    in.vel_map = vel;
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(3.20f, 4.00f);
+    in.has_new_cloud = false;
+    const NavStepOutput out = eng.step(in);
+    if (out.passage_mode == PassageMode::SLOPE_ALIGN) entered_slope_align = true;
+    if (out.nav_state == "ESCAPE_STUCK") ever_stuck = true;
+    const Eigen::Vector2f cmd(out.vx_gimbal, out.vy_gimbal);
+    vel += (cmd - vel) * (dt / 0.08f);
+    pos += vel * dt;
+    yaw_base += out.wr_radps * dt;
+    if (pos.x() < 4.40f && pos.y() > 2.20f) break;
+  }
+
+  EXPECT_TRUE(entered_slope_align) << "Diagonal ~0.87m corner pinch must trigger SLOPE_ALIGN (3-DOF aligned square)!";
+  EXPECT_FALSE(ever_stuck) << "Must glide through diagonal pinch without hitting ESCAPE_STUCK! pos=("
+                           << pos.x() << "," << pos.y() << ")";
+  EXPECT_LT(pos.x(), 4.50f) << "Robot stalled before clearing diagonal pinch! pos=("
+                            << pos.x() << "," << pos.y() << ")";
+  EXPECT_GT(pos.y(), 2.00f) << "Robot stalled before clearing diagonal pinch! pos=("
+                            << pos.x() << "," << pos.y() << ")";
+}
+
+// Tiered physical prior-obstacle ray-clearing verification:
+// 1) Raised physical box (z=0.42m) is NOT cleared by 1 frame or high rays (z=0.50m > obs_z_max),
+//    IS cleared for BOTH MPPI and global A* after >=3 frames & >=confirm_s of 3D obstacle-band rays,
+//    and restores in 1 frame when a real hit returns (or immediately when toggled OFF).
+// 2) Flat manual virtual no-go zone (z=0.00m), bare elevation cliff (z=0.30m drop-off), and outer
+//    perimeter wall (hard_safety_occ_) are NEVER cleared even under sustained obstacle-band rays!
+TEST(NavEngineTest, TieredPhysicalPriorRayClearingClearsMovedBoxButProtectsCliffsOuterWallAndVirtualNoGo) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  cfg.costmap.normal_obs_z_max_m = 0.21f;
+  cfg.costmap.duck_obs_z_max_m = 0.21f;
+  cfg.costmap.allow_free_prior_ray_clear = true;
+  cfg.costmap.prior_clear_confirm_s = 0.30f;
+  cfg.costmap.prior_clear_hold_s = 3.0f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(200, 160, 0.05f, 0.0f, 0.0f);
+  // (A) Moved physical box: z=0.42m (> floor 0.00m + 0.08m)
+  tg.setRect(3.20f, 3.60f, 3.80f, 4.40f, TERRAIN_OBSTACLE, 0.42f, 0.0f, 0.0f);
+  // (B) Flat manual virtual no-go zone: painted on flat z=0.00m floor!
+  tg.setRect(3.20f, 1.60f, 3.80f, 2.40f, TERRAIN_OBSTACLE, 0.00f, 0.0f, 0.0f);
+  // (C) Bare vertical drop-off cliff: 0.30m flat plateau with unguarded OBSTACLE edge at z=0.30m
+  tg.setRect(6.00f, 5.50f, 9.00f, 7.20f, TERRAIN_FLAT, 0.30f, 1e6f, 0.0f);
+  tg.setRect(5.90f, 5.50f, 6.05f, 7.20f, TERRAIN_OBSTACLE, 0.30f, 0.0f, 0.0f);
+  // (D) Arena outer perimeter wall (attached to west arena boundary x=0.0 -> hard_safety_occ_)
+  tg.setRect(0.00f, 0.00f, 0.25f, 8.00f, TERRAIN_OBSTACLE, 1.00f, 0.0f, 0.0f);
+
+  auto runRayFrames = [&](float rx, float ry, float hit_x, float hit_y, float hit_z_map,
+                          int n_frames, double& t_now, float robot_floor_z = 0.0f) {
+    for (int i = 0; i < n_frames; ++i) {
+      t_now += 0.10;
+      NavStepInput in;
+      in.now_s = t_now;
+      in.T_odom_gimbal = pose2d(rx, ry, 0.0, robot_floor_z + 0.05f);
+      in.has_goal = true;
+      in.goal_xy = Eigen::Vector2f(rx + 2.5f, ry);
+      in.has_new_cloud = true;
+      // Sensor is at (rx, ry, robot_floor_z + 0.05); publish behind-wall ray hits
+      const float dz = hit_z_map - (robot_floor_z + 0.05f);
+      for (int k = -4; k <= 4; ++k) {
+        in.cloud_in_gimbal.emplace_back(hit_x - rx, (hit_y - ry) + 0.05f * k, dz);
+      }
+      eng.step(in);
+    }
+  };
+
+  double t = 1.0;
+  int cb = 0, rb = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(3.50f, 4.00f, cb, rb));
+
+  // 1. Single frame of obstacle-band rays through Moved Box (A) must NOT clear it yet!
+  runRayFrames(2.20f, 4.00f, 5.50f, 4.00f, 0.12f, 1, t);
+  EXPECT_TRUE(eng.costmap().isCellOccupied(cb, rb, false));
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(cb, rb));
+
+  // 2. High rays (z=0.50m > obs_z_max=0.21m) across 6 frames must NOT clear Moved Box (A)!
+  t += 0.50;
+  runRayFrames(2.20f, 4.00f, 5.50f, 4.00f, 0.50f, 6, t);
+  EXPECT_TRUE(eng.costmap().isCellOccupied(cb, rb, false));
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(cb, rb));
+
+  // 3. Sustained 6 frames (0.6s >= 0.30s) of obstacle-band rays (z=0.12m) CLEAR Moved Box (A) for MPPI & A*!
+  runRayFrames(2.20f, 4.00f, 5.50f, 4.00f, 0.12f, 6, t);
+  EXPECT_FALSE(eng.costmap().isCellOccupied(cb, rb, false)) << "Moved physical box must be cleared for MPPI!";
+  EXPECT_FALSE(eng.costmap().isCellStaticBaseOccupied(cb, rb)) << "Moved physical box must be cleared for global A*!";
+
+  // 4. Putting the box back (real LiDAR hits at x=3.50, y=4.00, z=0.14m) restores occupancy IMMEDIATELY!
+  t += 0.10;
+  {
+    NavStepInput in;
+    in.now_s = t;
+    in.T_odom_gimbal = pose2d(2.20, 4.00, 0.0, 0.05);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(5.0f, 4.0f);
+    in.has_new_cloud = true;
+    for (int k = 0; k < 4; ++k) {
+      in.cloud_in_gimbal.emplace_back(1.30f, 0.0f, 0.09f);  // hits (3.50, 4.00, z=0.14m)
+    }
+    eng.step(in);
+  }
+  EXPECT_TRUE(eng.costmap().isCellOccupied(cb, rb, false)) << "Returning obstacle hit must restore immediately!";
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(cb, rb)) << "Returning obstacle hit must restore prior cell!";
+
+  // 5. Re-clear Box (A), then disable allow_free_prior_ray_clear live -> must restore instantly!
+  t += 1.0;  // let dyn hit expire
+  runRayFrames(2.20f, 4.00f, 5.50f, 4.00f, 0.12f, 6, t);
+  ASSERT_FALSE(eng.costmap().isCellStaticBaseOccupied(cb, rb));
+  eng.setAllowFreePriorRayClear(false);
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(cb, rb));
+  eng.setAllowFreePriorRayClear(true);
+
+  // 6. Flat manual virtual no-go zone (B) must NEVER be cleared!
+  int cv = 0, rv = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(3.50f, 2.00f, cv, rv));
+  runRayFrames(2.20f, 2.00f, 5.50f, 2.00f, 0.12f, 8, t);
+  EXPECT_TRUE(eng.costmap().isCellOccupied(cv, rv, false)) << "Flat manual virtual no-go zone must NEVER be cleared!";
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(cv, rv));
+
+  // 7. Bare vertical drop-off cliff (C) must NEVER be cleared!
+  int cc = 0, rc = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(5.98f, 6.30f, cc, rc));
+  runRayFrames(6.80f, 6.30f, 4.20f, 6.30f, 0.42f, 8, t, /*robot_floor_z=*/0.30f);
+  EXPECT_TRUE(eng.costmap().isCellOccupied(cc, rc, false)) << "Bare vertical cliff must NEVER be cleared!";
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(cc, rc));
+
+  // 8. Outer perimeter wall (D) must NEVER be cleared!
+  int cw = 0, rw = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(0.15f, 4.00f, cw, rw));
+  runRayFrames(1.50f, 4.00f, -0.40f, 4.00f, 0.12f, 8, t);
+  EXPECT_TRUE(eng.costmap().isCellOccupied(cw, rw, false)) << "Outer arena perimeter wall must NEVER be cleared!";
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(cw, rw));
+}

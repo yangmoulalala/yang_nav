@@ -58,7 +58,11 @@ perception:
   local_grid_size_m: 10.0         # 以车为中心的实时局部栅格边长 (m)
   grid_resolution_m: 0.05         # 局部与 ESDF 栅格分辨率 (m)
   obstacle_ttl_s: 0.8             # 动态障碍老化时间 (s)（配合射线穿透提前秒消）
+  no_prior_obstacle_ttl_s: 6.0    # 无先验模式静态墙体记忆保留时长 (s)（动态人/车仍由 3D 射线穿透秒消）
   near_override_radius_m: 3.0     # 近场实时点云与穿透射线覆盖先验静态墙半径 (m)
+  allow_free_prior_ray_clear: false  # 允许3D障碍带射线持续穿透后临时清除已搬走的实体先验障碍（竞赛默认关，自建场地可开；绝不擦除悬崖/外边界/平地虚拟禁区）
+  prior_clear_confirm_s: 0.40     # 实体先验障碍连续被穿透确认时长 (s)（且需 >=3 帧）
+  prior_clear_hold_s: 4.0         # 确认清除后的保持时长 (s)（一旦重新扫到障碍立即恢复）
   obs_z_min_m: 0.06               # 相对地面最小障碍高度 (m)
   normal_obs_z_max_m: 0.21        # 统一障碍检测高度上限 (m)（无论缩头与否默认 21cm，可在 WebUI 快速调节）
   duck_obs_z_max_m: 0.21          # 缩头障碍检测高度上限 (m)（与常态同步，250mm 洞顶透明，洞壁留存）

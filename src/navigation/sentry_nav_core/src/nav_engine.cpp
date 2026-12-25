@@ -39,7 +39,22 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
   if (const auto pc = root["perception"]) {
     c.costmap.grid_resolution_m = pc["grid_resolution_m"].as<float>(0.05f);
     c.costmap.obstacle_ttl_s = pc["obstacle_ttl_s"].as<float>(0.8f);
+    if (pc["no_prior_obstacle_ttl_s"]) {
+      const float v = pc["no_prior_obstacle_ttl_s"].as<float>(c.costmap.no_prior_obstacle_ttl_s);
+      if (std::isfinite(v) && v >= 0.2f) c.costmap.no_prior_obstacle_ttl_s = v;
+    }
     c.costmap.near_override_radius_m = pc["near_override_radius_m"].as<float>(3.0f);
+    if (pc["allow_free_prior_ray_clear"]) {
+      c.costmap.allow_free_prior_ray_clear = pc["allow_free_prior_ray_clear"].as<bool>(false);
+    }
+    if (pc["prior_clear_confirm_s"]) {
+      const float v = pc["prior_clear_confirm_s"].as<float>(c.costmap.prior_clear_confirm_s);
+      if (std::isfinite(v) && v >= 0.0f) c.costmap.prior_clear_confirm_s = v;
+    }
+    if (pc["prior_clear_hold_s"]) {
+      const float v = pc["prior_clear_hold_s"].as<float>(c.costmap.prior_clear_hold_s);
+      if (std::isfinite(v) && v >= 0.5f) c.costmap.prior_clear_hold_s = v;
+    }
     c.costmap.obs_z_min_m = pc["obs_z_min_m"].as<float>(0.06f);
     c.costmap.normal_obs_z_max_m = pc["normal_obs_z_max_m"].as<float>(0.21f);
     c.costmap.duck_obs_z_max_m = pc["duck_obs_z_max_m"].as<float>(c.costmap.normal_obs_z_max_m);
@@ -154,6 +169,13 @@ bool NavEngine::loadTerrainBin(const std::string& bin_path, std::string* error) 
   if (std::abs(terrain_.tunnelDuckMargin() - cfg_.tunnel_duck_margin_m) > 1e-4f) {
     terrain_.rebuildTunnelDuck(cfg_.tunnel_duck_margin_m);
   }
+  costmap_.invalidateStaticCache();
+  last_plan_.path.clear();
+  last_replan_s_ = -1e9;
+  holding_goal_ = false;
+  resetStuckState();
+  resetTunnelTimeoutState(true);
+  mppi_.resetWarmStart();
   return true;
 }
 
@@ -176,9 +198,10 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
   const bool in_slope_align = (passage_mode_ == PassageMode::SLOPE_ALIGN);
   const float eff_slope_lead = in_slope_align ? slope_stay_lead : slope_lead;
   const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
-  const float narrow_enter_sd = r_circ + 0.04f;
-  // +0.10m half-width hysteresis (>= 2 ESDF cells @ 0.05m) prevents real-LiDAR 1-cell jitter & corridor-override feedback flicker.
-  const float narrow_exit_sd = r_circ + 0.14f;
+  // Close the dead zone between FREE_CRUISE safe_margin (r_circ + 0.09m = 0.51m) and narrow-corridor
+  // 3-DOF aligned-square handoff (enter at r_circ + 0.07m = 0.49m, exit with +0.09m hysteresis at 0.58m).
+  const float narrow_enter_sd = r_circ + 0.07f;
+  const float narrow_exit_sd = r_circ + 0.16f;
   const float eff_narrow_sd = in_slope_align ? narrow_exit_sd : narrow_enter_sd;
   const float narrow_min_sd = 0.5f * cfg_.costmap.chassis_width_m - 0.05f;
   const bool costmap_ready = (costmap_.width() > 1 && costmap_.height() > 1);
@@ -193,8 +216,10 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
     }
     return max_half;
   };
-  // Two-sided narrow corridor check: rejects single walls and convex approach corners (where opposite side is open),
-  // and only triggers when opposing obstacles actually confine free width below 2 * max_sd!
+  // Two-sided narrow corridor & diagonal corner-pinch check:
+  // Rejects single walls and convex outer corners (where ESDF rises into open space on one side),
+  // while catching both straight chutes (ray width < 2*max_sd) and corner-to-corner diagonal pinches
+  // (where 1D rays can slip past a corner tip, yet ESDF strictly drops on BOTH sides of a medial ridge!).
   auto isTwoSidedNarrow = [&](const Eigen::Vector2f& p, const Eigen::Vector2f& normal_hint, float max_sd) -> bool {
     if (!costmap_ready) return false;
     const float sd = costmap_.signedDistance(p.x(), p.y());
@@ -202,26 +227,40 @@ PassageMode NavEngine::updatePassageMode(const Eigen::Vector2f& pos_xy, float sp
     const float max_half = max_sd + 0.25f;
     const float max_width = 2.0f * max_sd;
     float best_w = 1e9f;
-    bool tested = false;
+    Eigen::Vector2f probe_axes[6];
+    int num_axes = 0;
     if (normal_hint.squaredNorm() > 0.25f) {
-      const Eigen::Vector2f u = normal_hint.normalized();
-      best_w = std::min(best_w, rayDistToWall(p, u, max_half) + rayDistToWall(p, -u, max_half));
-      tested = true;
+      probe_axes[num_axes++] = normal_hint.normalized();
     }
     const Eigen::Vector2f grad = costmap_.signedGradient(p.x(), p.y());
     if (grad.norm() > 0.15f) {
-      const Eigen::Vector2f u = grad.normalized();
-      best_w = std::min(best_w, rayDistToWall(p, u, max_half) + rayDistToWall(p, -u, max_half));
-      tested = true;
+      probe_axes[num_axes++] = grad.normalized();
     }
-    if (!tested) {
-      static constexpr float kAxes[4][2] = {{1.f, 0.f}, {0.f, 1.f}, {0.70710678f, 0.70710678f}, {-0.70710678f, 0.70710678f}};
-      for (const auto& a : kAxes) {
-        const Eigen::Vector2f u(a[0], a[1]);
-        best_w = std::min(best_w, rayDistToWall(p, u, max_half) + rayDistToWall(p, -u, max_half));
+    static constexpr float kAxes[4][2] = {{1.f, 0.f}, {0.f, 1.f}, {0.70710678f, 0.70710678f}, {-0.70710678f, 0.70710678f}};
+    for (const auto& a : kAxes) {
+      probe_axes[num_axes++] = Eigen::Vector2f(a[0], a[1]);
+    }
+    for (int k = 0; k < num_axes; ++k) {
+      const Eigen::Vector2f& u = probe_axes[k];
+      best_w = std::min(best_w, rayDistToWall(p, u, max_half) + rayDistToWall(p, -u, max_half));
+    }
+    if (best_w < max_width && best_w > 2.0f * narrow_min_sd) {
+      return true;
+    }
+    // Medial-ridge pinch check along cross-section axes: true only when BOTH +/- sides drop in ESDF!
+    const int ridge_axes = std::min(num_axes, 4);
+    for (int k = 0; k < ridge_axes; ++k) {
+      const Eigen::Vector2f& u = probe_axes[k];
+      for (float delta : {0.15f, 0.22f}) {
+        const float sd_p = costmap_.signedDistance(p.x() + u.x() * delta, p.y() + u.y() * delta);
+        const float sd_m = costmap_.signedDistance(p.x() - u.x() * delta, p.y() - u.y() * delta);
+        if (sd_p < sd - 0.02f && sd_m < sd - 0.02f &&
+            (sd_p + sd_m + 2.0f * delta) < max_width + 0.06f) {
+          return true;
+        }
       }
     }
-    return best_w < max_width && best_w > 2.0f * narrow_min_sd;
+    return false;
   };
 
   size_t start_i = 0;
@@ -519,7 +558,20 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   };
 
   // 0. Manual WebUI Emergency Control Lock (ONLY reason to pause TX!)
+  // Still refresh costmap when odom is fresh so operators can inspect live static/dynamic obstacles & hot-reloaded maps
+  // BEFORE unlocking chassis transmission on a real robot.
   if (in.emergency_locked) {
+    if (in.odom_fresh) {
+      const Eigen::Isometry3d T_mg_lk = in.T_map_odom * in.T_odom_gimbal;
+      const float yaw_b_lk = yawOf(T_mg_lk.linear()) - in.yaw_enc_rad;
+      const bool duck_lk = (passage_mode_ == PassageMode::TUNNEL_DUCK);
+      const bool allow_corr_lk =
+          (passage_mode_ == PassageMode::TUNNEL_DUCK || passage_mode_ == PassageMode::SLOPE_ALIGN);
+      costmap_.update(in.now_s, in.T_map_odom, in.T_odom_gimbal, yaw_b_lk,
+                      in.cloud_in_gimbal, &terrain_, cfg_.use_prior_terrain_map, duck_lk,
+                      in.has_new_cloud, in.has_cloud_pose ? &in.T_odom_gimbal_cloud : nullptr,
+                      in.sensor_origin_in_gimbal, allow_corr_lk);
+    }
     out.pause_tx_for_lock = true;
     out.nav_state = "EMERGENCY_LOCKED";
     out.detail = "WebUI control lock active";

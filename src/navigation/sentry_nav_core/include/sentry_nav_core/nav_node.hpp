@@ -64,6 +64,7 @@ private:
   void onGoalValid(const std_msgs::msg::Bool::SharedPtr msg);
   void onGoalPoint(const geometry_msgs::msg::PointStamped::SharedPtr msg);
   void onCommandJson(const std_msgs::msg::String::SharedPtr msg);
+  void reloadMapFromConfigLocked();
   void publishTelemetry(const NavStepOutput& out, const Eigen::Vector2f& pos_xy,
                         float yaw_gimbal, float yaw_base);
 
@@ -73,6 +74,8 @@ private:
   std::string map_frame_ = "map";
   std::string odom_frame_ = "lio_odom";
   std::string gimbal_frame_ = "gimbal_nav";
+  std::string config_path_;
+  std::string loaded_terrain_path_;
   double odom_timeout_s_ = 0.50;
   double fold_state_timeout_s_ = 0.50;
 

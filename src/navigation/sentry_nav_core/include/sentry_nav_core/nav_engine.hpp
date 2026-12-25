@@ -182,6 +182,16 @@ public:
     cfg_.costmap.duck_obs_z_max_m = costmap_.obsZMax();
   }
   float obsZMax() const { return costmap_.obsZMax(); }
+  void setMaxVelXy(float max_vel_mps) {
+    mppi_.setMaxVelXy(max_vel_mps);
+    cfg_.mppi.max_vel_xy_mps = mppi_.maxVelXy();
+  }
+  float maxVelXy() const { return mppi_.maxVelXy(); }
+  void setAllowFreePriorRayClear(bool enabled) {
+    costmap_.setAllowFreePriorRayClear(enabled);
+    cfg_.costmap.allow_free_prior_ray_clear = costmap_.allowFreePriorRayClear();
+  }
+  bool allowFreePriorRayClear() const { return costmap_.allowFreePriorRayClear(); }
 
   /// Single 50Hz deterministic step: input latest state + goal -> output gimbal_nav velocity & yaw_mode.
   NavStepOutput step(const NavStepInput& in);

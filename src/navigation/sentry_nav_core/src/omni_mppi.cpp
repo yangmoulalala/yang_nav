@@ -104,12 +104,22 @@ OmniMppiController::OmniMppiController() : rng_(20270303u) {
 
 void OmniMppiController::configure(const MppiConfig& cfg) {
   cfg_ = cfg;
+  base_tunnel_max_vel_mps_ = cfg_.tunnel_max_vel_mps;
+  base_slope_max_vel_mps_ = cfg_.slope_max_vel_mps;
   warm_u_.assign(std::max(1, cfg_.horizon_steps), Eigen::Vector3f::Zero());
   vel_est_.setZero();
   has_vel_est_ = false;
   last_vel_cmd_.setZero();
   has_last_vel_cmd_ = false;
   last_wr_cmd_ = 0.0f;
+}
+
+void OmniMppiController::setMaxVelXy(float max_vel_mps) {
+  if (!std::isfinite(max_vel_mps)) return;
+  const float clamped = std::clamp(max_vel_mps, 0.25f, 4.0f);
+  cfg_.max_vel_xy_mps = clamped;
+  cfg_.tunnel_max_vel_mps = std::min(base_tunnel_max_vel_mps_, clamped);
+  cfg_.slope_max_vel_mps = std::min(base_slope_max_vel_mps_, clamped);
 }
 
 void OmniMppiController::resetWarmStart() {

@@ -96,6 +96,13 @@ void LocalCostmap::resizeMapGrid(float xmin, float xmax, float ymin, float ymax)
   static_base_occ_.assign(n, 0);
   hard_safety_occ_.assign(n, 0);
   tunnel_override_allowed_.assign(n, 0);
+  physical_prior_erasable_.assign(n, 0);
+  prior_clear_state_.assign(n, PriorClearState{});
+  confirmed_prior_cleared_.assign(n, 0);
+  prev_confirmed_prior_cleared_.assign(n, 0);
+  planning_static_occ_.assign(n, 0);
+  planning_static_esdf_.assign(n, 10.0f);
+  has_confirmed_prior_clear_ = false;
   static_occ_.assign(n, 0);
   dyn_occ_.assign(n, 0);
   fused_occ_.assign(n, 0);
@@ -155,6 +162,18 @@ void LocalCostmap::setObsZMax(float z_max_m) {
     }
   }
   esdf_cache_valid_ = false;
+}
+
+void LocalCostmap::setAllowFreePriorRayClear(bool enabled) {
+  if (cfg_.allow_free_prior_ray_clear == enabled) return;
+  cfg_.allow_free_prior_ray_clear = enabled;
+  if (!enabled) {
+    std::fill(prior_clear_state_.begin(), prior_clear_state_.end(), PriorClearState{});
+    std::fill(confirmed_prior_cleared_.begin(), confirmed_prior_cleared_.end(), 0);
+    std::fill(prev_confirmed_prior_cleared_.begin(), prev_confirmed_prior_cleared_.end(), 0);
+    has_confirmed_prior_clear_ = false;
+    esdf_cache_valid_ = false;
+  }
 }
 
 void LocalCostmap::computeDualSignedEdt(const std::vector<uint8_t>& occ,
@@ -255,12 +274,17 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
       static_base_occ_[idx] = s_occ;
       hard_safety_occ_[idx] = h_occ;
       tunnel_override_allowed_[idx] = 0;
+      physical_prior_erasable_[idx] = 0;
+      prior_clear_state_[idx] = PriorClearState{};
+      confirmed_prior_cleared_[idx] = 0;
+      prev_confirmed_prior_cleared_[idx] = 0;
       soft_nogo_[idx] = nogo;
       unknown_mask_[idx] = unk;
       tunnel_mask_[idx] = (active && prior_terrain->inTunnelTrigger(wx, wy)) ? 1 : 0;
       tunnel_body_mask_[idx] = (active && prior_terrain->labelAt(wx, wy) == TERRAIN_TUNNEL) ? 1 : 0;
     }
   }
+  has_confirmed_prior_clear_ = false;
   if (active) {
     // Flood-fill exterior TERRAIN_UNKNOWN connected to outside_arena / grid border:
     // - Exterior unknown is treated as hard out-of-bounds safety obstacle (never passable).
@@ -406,6 +430,30 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
     static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
     static constexpr float kCliffOffs[5] = {-0.20f, -0.10f, 0.0f, 0.10f, 0.20f};
 
+    // Estimate median FLAT floor elevation so deep interiors of scanned physical boxes/obstacles
+    // (whose local +-0.20m window doesn't touch passable cells) can still be distinguished cleanly
+    // from flat-ground manual virtual no-go zones (whose elevation equals floor!).
+    float modal_flat_z = 0.0f;
+    {
+      std::vector<float> flat_zs;
+      flat_zs.reserve(static_cast<size_t>(width_) * height_ / 4);
+      for (int r = 0; r < height_; r += 2) {
+        const float wy = origin_y_ + (r + 0.5f) * res_;
+        for (int c = 0; c < width_; c += 2) {
+          const float wx = origin_x_ + (c + 0.5f) * res_;
+          if (prior_terrain->labelAt(wx, wy) == TERRAIN_FLAT) {
+            const float z = prior_terrain->groundZAt(wx, wy, std::numeric_limits<float>::quiet_NaN());
+            if (std::isfinite(z)) flat_zs.push_back(z);
+          }
+        }
+      }
+      if (!flat_zs.empty()) {
+        const size_t mid = flat_zs.size() / 2;
+        std::nth_element(flat_zs.begin(), flat_zs.begin() + mid, flat_zs.end());
+        modal_flat_z = flat_zs[mid];
+      }
+    }
+
     for (int r = 0; r < height_; ++r) {
       const float wy = origin_y_ + (r + 0.5f) * res_;
       for (int c = 0; c < width_; ++c) {
@@ -413,29 +461,10 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
         if (!static_base_occ_[idx]) continue;
         const bool in_tmask = (tunnel_mask_[idx] != 0);
         const int depth_lim = in_tmask ? max_wall_depth_cells : tight_wall_depth_cells;
-
-        // Fast reject deep interior obstacle cells that don't face any free corridor within depth_lim
-        bool near_free = false;
-        if (in_tmask) {
-          near_free = true;
-        } else {
-          for (const auto& dir : kDirs) {
-            for (int s = 1; s <= depth_lim; ++s) {
-              const int nc = c + dir[0] * s;
-              const int nr = r + dir[1] * s;
-              if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) break;
-              if (!static_base_occ_[static_cast<size_t>(nr) * width_ + nc]) {
-                near_free = true;
-                break;
-              }
-            }
-            if (near_free) break;
-          }
-        }
-        if (!near_free) continue;
         const float wx = origin_x_ + (c + 0.5f) * res_;
 
-        // Inspect local elevation profile: distinguish flat walls, raised physical walls, and bare drop-off cliffs.
+        // Inspect local elevation profile: distinguish flat walls, raised physical walls,
+        // manual flat virtual no-go zones, and bare drop-off cliffs.
         float z_pass_min = 1e9f;
         float z_pass_max = -1e9f;
         float z_flat_min = 1e9f;
@@ -477,6 +506,36 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
         }
         // Bare elevation cliff / drop-off (no physical wall rising above upper floor): NEVER erasable!
         if (has_elev_cliff && !is_raised_physical_wall) continue;
+
+        // Tiered physical prior-obstacle ray-clearing eligibility:
+        // Strictly excludes outer perimeter/exterior/flat-cliffs (hard_safety_occ_) and flat-ground manual
+        // virtual no-go zones (where obstacle elevation stays within <8cm of floor); includes both borders
+        // and deep interiors of genuine raised physical obstacles (moved boxes, dynamic-obstacle smears).
+        const float z_floor_ref = (z_pass_max >= z_pass_min) ? z_pass_max : modal_flat_z;
+        if (!hard_safety_occ_[idx] && (z_obs_max > -1e8f) && (z_obs_max >= z_floor_ref + 0.08f)) {
+          physical_prior_erasable_[idx] = 1;
+        }
+
+        // Fast reject deep interior obstacle cells that don't face any free corridor within depth_lim
+        // for narrow-corridor/tunnel MPPI drift override.
+        bool near_free = false;
+        if (in_tmask) {
+          near_free = true;
+        } else {
+          for (const auto& dir : kDirs) {
+            for (int s = 1; s <= depth_lim; ++s) {
+              const int nc = c + dir[0] * s;
+              const int nr = r + dir[1] * s;
+              if (nc < 0 || nc >= width_ || nr < 0 || nr >= height_) break;
+              if (!static_base_occ_[static_cast<size_t>(nr) * width_ + nc]) {
+                near_free = true;
+                break;
+              }
+            }
+            if (near_free) break;
+          }
+        }
+        if (!near_free) continue;
 
         // Case (b): Side wall bounding a narrow corridor (passable span between two opposing walls)
         bool bounds_narrow_corridor = false;
@@ -727,6 +786,9 @@ void LocalCostmap::update(double now_s,
   }
 
   const float z_obs_max = ducked ? cfg_.duck_obs_z_max_m : cfg_.normal_obs_z_max_m;
+  const double eff_obstacle_ttl_s =
+      last_use_prior_ ? static_cast<double>(cfg_.obstacle_ttl_s)
+                      : static_cast<double>(std::max(cfg_.obstacle_ttl_s, cfg_.no_prior_obstacle_ttl_s));
   const float half_self = 0.5f * cfg_.chassis_width_m + cfg_.self_filter_margin_m;
   const float cb = static_cast<float>(std::cos(-yaw_base_map));
   const float sb = static_cast<float>(std::sin(-yaw_base_map));
@@ -840,7 +902,7 @@ void LocalCostmap::update(double now_s,
           if (odomToCell(qx, qy, oc, orow)) {
             const size_t oidx = static_cast<size_t>(orow) * odom_w_ + oc;
             if (d < max_d_dyn &&
-                odom_dyn_[oidx].last_hit_s > now_s - cfg_.obstacle_ttl_s &&
+                odom_dyn_[oidx].last_hit_s > now_s - eff_obstacle_ttl_s &&
                 qz_rel <= odom_dyn_[oidx].z_top + 0.03f) {
               odom_dyn_[oidx].last_hit_s = -1e9;
               odom_dyn_[oidx].z_top = 0.0f;
@@ -912,7 +974,7 @@ void LocalCostmap::update(double now_s,
         }
         cell.last_raw_s = now_s;
         if (spatial_confirm || temporal_confirm) {
-          const bool expired = (now_s - cell.last_hit_s > cfg_.obstacle_ttl_s);
+          const bool expired = (now_s - cell.last_hit_s > eff_obstacle_ttl_s);
           cell.last_hit_s = now_s;
           cell.z_top = expired ? ch.z_max : std::max(cell.z_top, ch.z_max);
         }
@@ -931,6 +993,10 @@ void LocalCostmap::update(double now_s,
   const Eigen::Matrix2f R_om = T_odom_map.linear().topLeftCorner<2, 2>().cast<float>();
   const Eigen::Vector2f t_om = T_odom_map.translation().head<2>().cast<float>();
   const float near_r2 = cfg_.near_override_radius_m * cfg_.near_override_radius_m;
+  const bool free_clear_en = last_use_prior_ && cfg_.allow_free_prior_ray_clear;
+  const double confirm_s = std::max(0.0, static_cast<double>(cfg_.prior_clear_confirm_s));
+  const double hold_s = std::max(0.5, static_cast<double>(cfg_.prior_clear_hold_s));
+  bool any_confirmed_clear = false;
 
   for (int r = 0; r < height_; ++r) {
     const float wy = origin_y_ + (r + 0.5f) * res_;
@@ -944,16 +1010,59 @@ void LocalCostmap::update(double now_s,
       const Eigen::Vector2f p_odom = R_om * Eigen::Vector2f(wx, wy) + t_om;
       uint8_t d_occ = 0;
       bool ray_cleared = false;
+      bool fresh_ray_clear = false;
       int oc = 0, orow = 0;
       if (odomToCell(p_odom.x(), p_odom.y(), oc, orow)) {
         const size_t oidx = static_cast<size_t>(orow) * odom_w_ + oc;
-        if (now_s - odom_dyn_[oidx].last_hit_s <= cfg_.obstacle_ttl_s) {
+        if (now_s - odom_dyn_[oidx].last_hit_s <= eff_obstacle_ttl_s) {
           d_occ = 1;
         }
         if (s_occ && now_s - odom_cleared_s_[oidx] <= cfg_.obstacle_ttl_s) {
           ray_cleared = true;
+          if (now_s - odom_cleared_s_[oidx] <= 0.35) {
+            fresh_ray_clear = true;
+          }
         }
       }
+
+      // Tiered physical prior-obstacle ray-clearing (when enabled, e.g. custom_map_test):
+      // Raised physical prior obstacles (never outer walls, bare cliffs, or flat virtual no-go zones)
+      // that are continuously penetrated by 3D obstacle-band rays across >=3 frames & >=prior_clear_confirm_s
+      // are temporarily freed for BOTH MPPI and global A*, and instantly restore if any LiDAR hit returns!
+      uint8_t conf_clear = 0;
+      if (free_clear_en && s_occ && physical_prior_erasable_[idx] &&
+          !y_out && wx >= arena_xmin_ && wx <= arena_xmax_) {
+        auto& st = prior_clear_state_[idx];
+        // Handle backward clock rewind cleanly (e.g. bag replay loop)
+        if (now_s < st.last_ray_s - 1e-4 || now_s < st.confirmed_until_s - hold_s - 0.5) {
+          st = PriorClearState{};
+        }
+        if (d_occ) {
+          st = PriorClearState{};
+        } else if (ingest_new_cloud && fresh_ray_clear) {
+          const float dx = wx - robot_map_xy.x();
+          const float dy = wy - robot_map_xy.y();
+          if (dx * dx + dy * dy <= near_r2) {
+            if (st.streak_frames == 0 || (now_s - st.last_ray_s) > 0.35) {
+              st.streak_start_s = now_s;
+              st.streak_frames = 1;
+            } else {
+              ++st.streak_frames;
+            }
+            st.last_ray_s = now_s;
+            if (st.streak_frames >= 3 && (now_s - st.streak_start_s) + 1e-6 >= confirm_s) {
+              st.confirmed_until_s = now_s + hold_s;
+            }
+          }
+        }
+        if (!d_occ && now_s <= st.confirmed_until_s) {
+          conf_clear = 1;
+          any_confirmed_clear = true;
+          s_occ = 0;
+          static_occ_[idx] = 0;
+        }
+      }
+      confirmed_prior_cleared_[idx] = conf_clear;
 
       // Near-field 3.0m live override: erase shifted prior tunnel/narrow-corridor physical walls when
       // entering/traversing in 3-DOF passage modes (TUNNEL_DUCK or SLOPE_ALIGN) and rays cleanly pass through!
@@ -970,6 +1079,20 @@ void LocalCostmap::update(double now_s,
 
       dyn_occ_[idx] = d_occ;
       fused_occ_[idx] = (s_occ || d_occ) ? 1 : 0;
+    }
+  }
+
+  // Update global-planning static ESDF ONLY when confirmed physical prior clears actually change!
+  if (any_confirmed_clear != has_confirmed_prior_clear_ ||
+      (any_confirmed_clear && confirmed_prior_cleared_ != prev_confirmed_prior_cleared_)) {
+    has_confirmed_prior_clear_ = any_confirmed_clear;
+    prev_confirmed_prior_cleared_ = confirmed_prior_cleared_;
+    if (has_confirmed_prior_clear_) {
+      planning_static_occ_.resize(static_base_occ_.size());
+      for (size_t i = 0; i < static_base_occ_.size(); ++i) {
+        planning_static_occ_[i] = (static_base_occ_[i] && !confirmed_prior_cleared_[i]) ? 1 : 0;
+      }
+      computeDualSignedEdt(planning_static_occ_, planning_static_esdf_);
     }
   }
 
@@ -1068,7 +1191,8 @@ float LocalCostmap::signedDistance(float x, float y) const {
 }
 
 float LocalCostmap::staticSignedDistance(float x, float y) const {
-  return sampleEsdf(static_signed_esdf_, x, y, last_use_prior_);
+  return sampleEsdf(has_confirmed_prior_clear_ ? planning_static_esdf_ : static_signed_esdf_,
+                    x, y, last_use_prior_);
 }
 
 float LocalCostmap::hardSafetySignedDistance(float x, float y) const {
@@ -1164,7 +1288,8 @@ bool LocalCostmap::isCellOccupied(int col, int row, bool ignore_dynamic) const {
 
 bool LocalCostmap::isCellStaticBaseOccupied(int col, int row) const {
   if (col < 0 || col >= width_ || row < 0 || row >= height_) return false;
-  return static_base_occ_[static_cast<size_t>(row) * width_ + col] != 0;
+  const size_t idx = static_cast<size_t>(row) * width_ + col;
+  return static_base_occ_[idx] != 0 && (!has_confirmed_prior_clear_ || confirmed_prior_cleared_[idx] == 0);
 }
 
 bool LocalCostmap::isCellHardSafetyOccupied(int col, int row) const {
@@ -1223,13 +1348,17 @@ float LocalCostmap::cellTraversalCost(int col, int row, bool ignore_dynamic) con
   if (soft_nogo_[idx]) cost += cfg_.no_go_soft_cost;
   cost += tactical_mask_.cellSoftCost(col, row);
 
-  // Global planning ALWAYS respects immutable static_base_occ_ & static_signed_esdf_:
-  // near-field LiDAR ray-clearing (for local MPPI drift tolerance) must NEVER punch a hole in prior walls/forbidden zones!
+  // Global planning respects static_base_occ_ & static_signed_esdf_ (or planning_static_esdf_ when
+  // tiered physical prior ray-clearing has confirmed a moved physical obstacle in custom venues):
+  // single-frame near-field tunnel drift ray-clearing NEVER punches holes in prior walls/forbidden zones!
   // Inside actual TERRAIN_TUNNEL cells, skip dynamic obstacle avoidance so narrow tunnels never reroute/stall on jitter.
   const bool in_tunnel_body = (tunnel_body_mask_[idx] != 0);
+  const bool eff_static_occ = (static_base_occ_[idx] != 0) &&
+                              (!has_confirmed_prior_clear_ || confirmed_prior_cleared_[idx] == 0);
+  const float eff_static_esdf = has_confirmed_prior_clear_ ? planning_static_esdf_[idx] : static_signed_esdf_[idx];
   const float d = (ignore_dynamic || in_tunnel_body)
-                      ? static_signed_esdf_[idx]
-                      : std::min(static_signed_esdf_[idx], signed_esdf_[idx]);
+                      ? eff_static_esdf
+                      : std::min(eff_static_esdf, signed_esdf_[idx]);
   const float half_w = 0.5f * cfg_.chassis_width_m;
   const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.chassis_width_m;  // 0.420m spinning circle in FREE_CRUISE
   if (!ignore_dynamic && !in_tunnel_body && dyn_occ_[idx]) {
@@ -1240,10 +1369,10 @@ float LocalCostmap::cellTraversalCost(int col, int row, bool ignore_dynamic) con
                               : std::max(cfg_.dynamic_block_cost, 650.0f);
     cost += dyn_pen + std::max(0.0f, -d) * 300.0f;
   }
-  if (static_base_occ_[idx]) {
+  if (eff_static_occ) {
     // High soft cost (not infinity!) so A* never punches through static walls/cliffs/forbidden zones,
     // yet NEVER aborts if start itself is inside!
-    cost += 5000.0f + std::max(0.0f, -static_signed_esdf_[idx]) * 4000.0f;
+    cost += 5000.0f + std::max(0.0f, -eff_static_esdf) * 4000.0f;
     if (hard_safety_occ_[idx]) {
       cost += 2000.0f + std::max(0.0f, -hard_safety_esdf_[idx]) * 4000.0f;
     }

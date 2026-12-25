@@ -18,7 +18,14 @@ struct CostmapConfig {
   float chassis_width_m = 0.594f;
   float self_filter_margin_m = 0.04f;
   float obstacle_ttl_s = 0.8f;
+  float no_prior_obstacle_ttl_s = 6.0f;  // Longer wall memory in no-prior mode (still ray-cleared immediately!)
   float near_override_radius_m = 3.0f;
+  // Tiered physical prior-obstacle ray-clearing (OFF by default for official CAD races; ON in custom_map_test):
+  // Only raised physical prior obstacles (not outer perimeter, not bare cliffs, not flat virtual no-go zones)
+  // may be temporarily cleared after sustained multi-frame 3D obstacle-band ray penetration without hits.
+  bool allow_free_prior_ray_clear = false;
+  float prior_clear_confirm_s = 0.40f;
+  float prior_clear_hold_s = 4.0f;
   float obs_z_min_m = 0.06f;
   float normal_obs_z_max_m = 0.21f;
   float duck_obs_z_max_m = 0.21f;
@@ -49,9 +56,13 @@ struct MovingObstacle {
 class LocalCostmap {
 public:
   void configure(const CostmapConfig& cfg);
+  void invalidateStaticCache() { static_cache_valid_ = false; esdf_cache_valid_ = false; }
   /// Live-update unified obstacle height ceiling (applies regardless of ducked state) and purge stale higher cells.
   void setObsZMax(float z_max_m);
   float obsZMax() const { return cfg_.normal_obs_z_max_m; }
+  /// Live-toggle tiered physical prior-obstacle ray-clearing (clears temporary overrides immediately when disabled).
+  void setAllowFreePriorRayClear(bool enabled);
+  bool allowFreePriorRayClear() const { return cfg_.allow_free_prior_ray_clear; }
 
   /// Update live dynamic layer (in continuous odom frame, mapped cleanly via T_map_odom),
   /// fuse with cached prior TerrainGrid, track moving dynamic clusters, and rebuild true Signed ESDF.
@@ -182,6 +193,21 @@ private:
   // Only flat tunnel-jamb OBS cells within ~0.55m of TERRAIN_TUNNEL (never vertical cliffs or general forbidden zones)
   // are eligible for near-field ray-clearing drift override when ducked.
   std::vector<uint8_t> tunnel_override_allowed_;
+  // Raised physical prior obstacles (excluding hard_safety_occ_, bare cliffs, and flat manual virtual no-go zones)
+  // eligible for multi-frame 3D ray-clearing when cfg_.allow_free_prior_ray_clear == true.
+  std::vector<uint8_t> physical_prior_erasable_;
+  struct PriorClearState {
+    double streak_start_s = -1e9;
+    double last_ray_s = -1e9;
+    double confirmed_until_s = -1e9;
+    int streak_frames = 0;
+  };
+  std::vector<PriorClearState> prior_clear_state_;
+  std::vector<uint8_t> confirmed_prior_cleared_;
+  std::vector<uint8_t> prev_confirmed_prior_cleared_;
+  std::vector<uint8_t> planning_static_occ_;
+  std::vector<float> planning_static_esdf_;
+  bool has_confirmed_prior_clear_ = false;
 
   // Map-frame fused layers rebuilt each tick
   std::vector<uint8_t> static_occ_;
