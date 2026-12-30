@@ -132,6 +132,8 @@ private:
     bool reset_required_ = false;
     // 输入回调或估计线程登记中断，由串行恢复回调消费。
     std::atomic<bool> pending_input_restart_{false};
+    // 物理速度/跳变熔断触发时强制执行冷重置，彻底清除已发散的 IMU 零偏、姿态与协方差。
+    std::atomic<bool> pending_cold_restart_{false};
     // 停止和普通失败禁止自动重试，新会话启动时解除。
     std::atomic<bool> allow_input_restart_{true};
     // 处理线程锁存普通失败，串行控制回调发布一次对应会话通知。

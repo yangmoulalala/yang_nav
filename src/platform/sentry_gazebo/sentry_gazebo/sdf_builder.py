@@ -76,10 +76,13 @@ ARENAS = {
 
 def spawn_of(arena, team=None):
     """(x, y, yaw) spawn of ``team`` on ``arena``; ``None`` keeps the arena's own spawn."""
+    if arena not in ARENAS:
+        raise ValueError(f'unknown arena {arena!r}; expected one of {sorted(ARENAS)}')
     cfg = ARENAS[arena]
     if arena == 'custom_room':
         return tuple(cfg['spawn'])
-    return A.team_spawn(cfg['spawn'], cfg['spawn_team'], team or cfg['spawn_team'],
+    eff_team = cfg['spawn_team'] if team is None else team
+    return A.team_spawn(cfg['spawn'], cfg['spawn_team'], eff_team,
                         cfg['centre'])
 
 

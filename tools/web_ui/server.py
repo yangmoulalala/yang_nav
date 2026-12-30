@@ -7,7 +7,9 @@ import json
 import math
 import mimetypes
 from pathlib import Path
+import signal
 import sys
+import threading
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .terrain import TerrainEditor, preview_archive
@@ -37,6 +39,7 @@ from .v2_bridge import (
     set_auto_record,
     set_nav_switches,
     set_sim_arena,
+    strict_bool,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
@@ -256,7 +259,7 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 sel_res['switches'] = get_nav_switches()
                 return self.send_json(200, sel_res)
             if route == '/api/v2/auto_record':
-                return self.send_json(200, set_auto_record(bool(body.get('enabled', True))))
+                return self.send_json(200, set_auto_record(strict_bool(body.get('enabled', True), True, 'enabled')))
             if route == '/api/v2/sim_arena':
                 return self.send_json(200, set_sim_arena(str(body.get('arena', ''))))
             if route == '/api/v2/switches':
@@ -269,7 +272,7 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                     str(body.get('map_dir', '')),
                 ))
             if route == '/api/v2/mapping_mode':
-                en = bool(body.get('enabled', True))
+                en = strict_bool(body.get('enabled', True), True, 'enabled')
                 return self.send_json(200, self.ctx.bridge.apply_switches({
                     'use_prior_terrain_map': not en,
                     'match_on_startup': not en,
@@ -289,14 +292,14 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 arena = body.get('arena')
                 return self.send_json(200, self.ctx.bridge.start_stack(
                     mode=mode,
-                    gui=bool(body.get('gui', True)),
+                    gui=strict_bool(body.get('gui', True), True, 'gui'),
                     arena=str(arena) if arena is not None else None,
                 ))
             if route == '/api/v2/stack/replay':
                 return self.send_json(200, self.ctx.bridge.start_replay(
                     str(body.get('bag_path', '')),
-                    float(body.get('rate', 1.0)),
-                    bool(body.get('loop', False)),
+                    body.get('rate', 1.0),
+                    strict_bool(body.get('loop', False), False, 'loop'),
                 ))
             if route == '/api/v2/stack/stop':
                 return self.send_json(200, self.ctx.bridge.stop_stack())
@@ -340,6 +343,8 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 if body.get('center_x') is not None and body.get('center_y') is not None:
                     cx = float(body['center_x'])
                     cy = float(body['center_y'])
+                    if not (math.isfinite(cx) and math.isfinite(cy) and abs(cx) <= 1e4 and abs(cy) <= 1e4):
+                        raise ValueError('中心点坐标 center_x/center_y 必须是有效有限数值')
                     cmd.extend(['--center-x', f'{cx:.4f}', '--center-y', f'{cy:.4f}'])
                 else:
                     ov = load_terrain_overlay()
@@ -386,6 +391,21 @@ def main(argv=None) -> int:
     ctx = WebAppContext()
     handler_cls = type('BoundV2Handler', (V2RequestHandler,), {'ctx': ctx})
     httpd = _DaemonThreadingHTTPServer((args.host, args.port), handler_cls)
+
+    shutdown_started = threading.Event()
+
+    def _on_term_signal(signum, _frame):
+        if not shutdown_started.is_set():
+            shutdown_started.set()
+            print(f'[yang_nav v2 控制台] 收到退出信号 ({signum})，正在安全关闭子进程组…', flush=True)
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, _on_term_signal)
+        except Exception:
+            pass
+
     print(f'[yang_nav v2 控制台] 已启动：http://{args.host}:{args.port}')
     try:
         httpd.serve_forever()

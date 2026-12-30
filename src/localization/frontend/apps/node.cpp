@@ -480,6 +480,7 @@ void OdometryNode::recoverInput() {
     try {
         closeInput(InputQueue::CloseMode::Cancel);
         pending_input_restart_ = false;
+        const bool force_cold = pending_cold_restart_.exchange(false, std::memory_order_acq_rel);
         if (!allow_input_restart_)
             return;
         if (!has_posterior_) {
@@ -488,6 +489,17 @@ void OdometryNode::recoverInput() {
             publishSession();
         } else if (coordinated_reset_) {
             reset_required_ = true;
+            publishSession();
+        } else if (force_cold) {
+            if (epoch_ == std::numeric_limits<std::uint64_t>::max())
+                throw std::overflow_error("front-end epoch exhausted during physical-fuse cold restart");
+            ++epoch_;
+            RCLCPP_WARN(get_logger(),
+                        "Physical fuse tripped; executing clean cold re-init (epoch %lu) to purge "
+                        "diverged IMU biases/attitude/covariance",
+                        static_cast<unsigned long>(epoch_));
+            installColdInput(prepareInput());
+            startInput();
             publishSession();
         } else {
             if (epoch_ == std::numeric_limits<std::uint64_t>::max())
@@ -584,6 +596,7 @@ void OdometryNode::collect(bool flush) {
             has_last_valid_pos_ = false;
             last_valid_pos_.setZero();
             last_valid_time_ = 0;
+            pending_cold_restart_.store(true, std::memory_order_release);
             interruptInput(reason.str());
             return false;
         }

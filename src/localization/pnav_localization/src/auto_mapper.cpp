@@ -49,8 +49,11 @@ void AutoMapper::integrate(const PointList& points_in_map, const Eigen::Vector3f
 
   // Pass 1: Accumulate strictly field-internal hits first (marks last_hit_frame = cur_frame so
   // grazing / behind-edge rays in the SAME frame can never self-erase a voxel hit in this frame!)
+  constexpr float kMaxVoxelCoordM = 1.0e4f;
   for (const auto& p : points_in_map) {
     if (!p.allFinite()) continue;
+    if (std::abs(p.x()) > kMaxVoxelCoordM || std::abs(p.y()) > kMaxVoxelCoordM ||
+        std::abs(p.z()) > kMaxVoxelCoordM) continue;
     if (p.z() < cfg_.z_min_m || p.z() > cfg_.z_max_m) continue;
     const float dx_s = p.x() - sensor_in_map.x();
     const float dy_s = p.y() - sensor_in_map.y();
@@ -126,6 +129,7 @@ PointList AutoMapper::snapshot(int min_hits) const {
 }
 
 bool AutoMapper::flushNow(std::string* error) {
+  std::lock_guard<std::mutex> flk(flush_mtx_);
   std::string out_path;
   {
     std::lock_guard<std::mutex> lk(mtx_);

@@ -633,6 +633,9 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
 }
 
 void LocalCostmap::updateMovingObstacleTracks(double now_s, const Eigen::Vector2f& robot_xy) {
+  if (!std::isfinite(now_s) || !robot_xy.allFinite() || width_ <= 0 || height_ <= 0) {
+    return;
+  }
   if (last_track_s_ > 0.0 && now_s < last_track_s_ - 1e-4) {
     moving_obstacles_.clear();
     last_track_s_ = -1.0;
@@ -646,10 +649,13 @@ void LocalCostmap::updateMovingObstacleTracks(double now_s, const Eigen::Vector2
   const int r_cells = static_cast<int>(std::ceil(5.5f / res_));
   int rc = 0, rr = 0;
   worldToCell(robot_xy.x(), robot_xy.y(), rc, rr);
-  const int c0 = std::max(0, rc - r_cells);
-  const int c1 = std::min(width_ - 1, rc + r_cells);
-  const int r0 = std::max(0, rr - r_cells);
-  const int r1 = std::min(height_ - 1, rr + r_cells);
+  // Clamp cell indices cleanly before +/- r_cells to prevent signed integer overflow on extreme coords.
+  const int rc_clamped = std::clamp(rc, -r_cells, width_ + r_cells);
+  const int rr_clamped = std::clamp(rr, -r_cells, height_ + r_cells);
+  const int c0 = std::max(0, rc_clamped - r_cells);
+  const int c1 = std::min(width_ - 1, rc_clamped + r_cells);
+  const int r0 = std::max(0, rr_clamped - r_cells);
+  const int r1 = std::min(height_ - 1, rr_clamped + r_cells);
   if (c1 < c0 || r1 < r0) {
     moving_obstacles_.clear();
     last_track_s_ = now_s;
@@ -762,7 +768,15 @@ void LocalCostmap::update(double now_s,
                           const Eigen::Vector3f& sensor_origin_in_gimbal,
                           bool allow_corridor_override,
                           float spin_sweep_rad) {
-  if (width_ <= 0 || height_ <= 0) return;
+  if (width_ <= 0 || height_ <= 0 || !std::isfinite(now_s) || !std::isfinite(yaw_base_map) ||
+      !T_map_odom.translation().allFinite() || !T_map_odom.linear().allFinite() ||
+      !T_odom_gimbal.translation().allFinite() || !T_odom_gimbal.linear().allFinite()) {
+    return;
+  }
+  if (T_odom_gimbal_cloud != nullptr &&
+      (!T_odom_gimbal_cloud->translation().allFinite() || !T_odom_gimbal_cloud->linear().allFinite())) {
+    T_odom_gimbal_cloud = nullptr;
+  }
 
   // Handle backward clock rewind (e.g. bag replay --loop or Gazebo reset) cleanly so TTLs never freeze!
   if (last_update_s_ > -1e8 && now_s < last_update_s_ - 1e-4) {
@@ -1226,8 +1240,20 @@ void LocalCostmap::update(double now_s,
 }
 
 bool LocalCostmap::worldToCell(float x, float y, int& col, int& row) const {
-  col = static_cast<int>(std::floor((x - origin_x_) / res_));
-  row = static_cast<int>(std::floor((y - origin_y_) / res_));
+  if (!std::isfinite(x) || !std::isfinite(y) || res_ <= 0.0f) {
+    col = -1;
+    row = -1;
+    return false;
+  }
+  const float fx = std::floor((x - origin_x_) / res_);
+  const float fy = std::floor((y - origin_y_) / res_);
+  if (!std::isfinite(fx) || !std::isfinite(fy) || fx < -1e7f || fx > 1e7f || fy < -1e7f || fy > 1e7f) {
+    col = -1;
+    row = -1;
+    return false;
+  }
+  col = static_cast<int>(fx);
+  row = static_cast<int>(fy);
   return col >= 0 && col < width_ && row >= 0 && row < height_;
 }
 

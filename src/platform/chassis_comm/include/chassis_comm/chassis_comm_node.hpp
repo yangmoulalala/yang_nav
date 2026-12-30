@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <mutex>
@@ -37,7 +38,8 @@ private:
 
   std::mutex serial_mtx_;
   int serial_fd_ = -1;
-  double last_reconnect_s_ = -1e9;
+  bool has_reconnect_attempt_ = false;
+  std::chrono::steady_clock::time_point last_reconnect_tp_{};
   UplinkParser parser_;
 
   // Simulation encoder & fold state (used when transport_ == "sim")
@@ -51,7 +53,8 @@ private:
   bool pause_tx_for_lock_ = false;
   uint64_t tx_frames_ = 0;
   uint64_t rx_frames_ = 0;
-  double last_rx_s_ = -1e9;
+  bool has_rx_ = false;
+  std::chrono::steady_clock::time_point last_rx_tp_{};
 
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr yaw_mode_sub_;

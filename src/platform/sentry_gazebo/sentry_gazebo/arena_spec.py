@@ -513,14 +513,26 @@ def normalize_dynamic_obstacles(raw_list, default_floor_z=0.01, speed_scale=1.0)
         if not wps:
             continue
         sz = item.get('size', DYNAMIC_OBSTACLE_SIZE)
-        size = (float(sz[0]), float(sz[1]), float(sz[2]))
+        raw_size = (float(sz[0]), float(sz[1]), float(sz[2]))
+        if not all(math.isfinite(v) and v > 0.0 for v in raw_size):
+            size = tuple(DYNAMIC_OBSTACLE_SIZE)
+        else:
+            size = raw_size
         rgba_raw = item.get('rgba', (0.95, 0.42, 0.10, 1.0))
-        rgba = tuple(float(c) for c in rgba_raw[:4])
-        if len(rgba) < 4:
-            rgba = rgba + (1.0,) * (4 - len(rgba))
-        speed = max(0.0, float(item.get('speed', 0.8)) * scale)
-        pause_s = max(0.0, float(item.get('pause_s', 0.5)))
-        floor_z = float(item.get('floor_z', default_floor_z))
+        rgba_vals = [float(c) for c in rgba_raw[:4]]
+        if len(rgba_vals) < 4:
+            rgba_vals.extend([1.0] * (4 - len(rgba_vals)))
+        rgba = tuple(
+            max(0.0, min(1.0, c)) if math.isfinite(c) else d
+            for c, d in zip(rgba_vals, (0.95, 0.42, 0.10, 1.0))
+        )
+        raw_speed = float(item.get('speed', 0.8))
+        raw_scale = scale if math.isfinite(scale) else 1.0
+        speed = max(0.0, raw_speed * raw_scale) if math.isfinite(raw_speed) else 0.8
+        raw_pause = float(item.get('pause_s', 0.5))
+        pause_s = max(0.0, raw_pause) if math.isfinite(raw_pause) else 0.5
+        raw_floor = float(item.get('floor_z', default_floor_z))
+        floor_z = raw_floor if math.isfinite(raw_floor) else float(default_floor_z)
         seen.add(name)
         out.append({
             'name': name,

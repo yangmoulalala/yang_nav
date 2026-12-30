@@ -1451,6 +1451,7 @@ async function startBagReplay() {
 // 赛场图（默认点击发目标点；开启点选初值模式时按下拖拽设初值）+ 三色匹配图（随时按下拖拽设初值）
 function eventToWorld(canvas, e) {
   const rect = canvas.getBoundingClientRect();
+  if (!(rect.width > 0 && rect.height > 0)) return [0, 0];
   const cx = (e.clientX - rect.left) * (canvas.width / rect.width);
   const cy = (e.clientY - rect.top) * (canvas.height / rect.height);
   return canvasToWorld(cx, cy, canvas.width, canvas.height);

@@ -121,15 +121,69 @@ def _prepare_mid360_config_json(bringup_share: Path, hw_cfg_path: str, out_dir: 
     return str(out_path)
 
 
+_MCAP_MAGIC = b'\x89MCAP0\r\n'
+
+
+def _is_sealed_mcap(path: Path) -> bool:
+    """Return True iff path is a complete sealed MCAP file (starts and ends with 8-byte MCAP magic)."""
+    try:
+        sz = path.stat().st_size
+        if sz < 16:
+            return False
+        with path.open('rb') as fh:
+            if fh.read(8) != _MCAP_MAGIC:
+                return False
+            fh.seek(-8, os.SEEK_END)
+            return fh.read(8) == _MCAP_MAGIC
+    except OSError:
+        return False
+
+
+def _reindex_mcap_bag_if_needed(bag_dir: Path) -> bool:
+    """Recover power-cut MCAP bags: quarantine unsealed trailing *.mcap and rebuild metadata.yaml."""
+    if (bag_dir / 'metadata.yaml').is_file():
+        return True
+    mcaps = sorted(bag_dir.glob('*.mcap'))
+    if not mcaps:
+        return False
+    sealed = [p for p in mcaps if _is_sealed_mcap(p)]
+    if not sealed:
+        return False
+    # Quarantine empty/unsealed trailing segments from SIGKILL/power-cut so ros2 bag reindex succeeds cleanly.
+    for p in mcaps:
+        if p not in sealed:
+            try:
+                p.rename(p.with_suffix('.mcap.incomplete'))
+            except OSError:
+                pass
+    try:
+        subprocess.run(
+            ['ros2', 'bag', 'reindex', '-s', 'mcap', str(bag_dir)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f'Power-cut MCAP bag under {bag_dir} is missing metadata.yaml and auto-reindex failed: {exc}'
+        ) from exc
+    return (bag_dir / 'metadata.yaml').is_file()
+
+
 def _resolve_replay_bag(raw_bag: str, workspace: Path) -> tuple[Path, set[str]]:
-    """Resolve bag directory (accepts either <session> or <session>/bag) and inspect recorded topics."""
+    """Resolve bag directory (accepts either <session> or <session>/bag), auto-reindexing power-cut MCAP bags."""
     if not raw_bag:
         raise RuntimeError('mode:=replay requires bag:=<bag_or_session_dir>')
     p = Path(raw_bag).expanduser()
     if not p.is_absolute():
         p = (workspace / p).resolve()
-    if (p / 'bag' / 'metadata.yaml').is_file():
+    if (p / 'bag' / 'metadata.yaml').is_file() or (
+        (p / 'bag').is_dir() and any((p / 'bag').glob('*.mcap'))
+    ):
         p = p / 'bag'
+    _reindex_mcap_bag_if_needed(p)
     meta_path = p / 'metadata.yaml'
     if not meta_path.is_file():
         raise RuntimeError(f'Replay bag metadata.yaml not found under: {p}')
@@ -426,7 +480,7 @@ def _build_launch(context):
                 'bash', '-lc',
                 f'mkdir -p {shlex.quote(session_dir)} && exec ros2 bag record {sim_flag}-s mcap '
                 f'--storage-preset-profile zstd_fast -d {default_seg_s} -o {shlex.quote(session_dir + "/bag")} '
-                '/lidar/points /lidar_mid360/imu /livox/imu /localization/odometry '
+                '--topics /lidar/points /lidar_mid360/imu /livox/imu /localization/odometry '
                 '/localization/status_json /nav/status_json /nav/path /cmd_vel '
                 '/chassis/yaw_mode /chassis/big_yaw /chassis/fold_state /chassis/goal_valid /chassis/status_json /tf /tf_static',
             ],

@@ -281,3 +281,33 @@ def test_legacy_surf_without_source_transform_still_aligns_prior_low_pcd(tmp_pat
 def yaml_load(p):
     import yaml
     return yaml.safe_load(Path(p).read_text())
+
+
+def test_lzf_and_terrain_bin_reject_corrupt_inputs(tmp_path):
+    import struct
+    from nav_terrain.point_cloud import _lzf_decompress
+    from nav_terrain.terrain_v2 import read_terrain_bin
+
+    # Negative back-reference and output overflow must raise ValueError, never silently corrupt data
+    with pytest.raises(ValueError):
+        _lzf_decompress(b'\x20\x05', 8)
+    with pytest.raises(ValueError):
+        _lzf_decompress(b'\x04ABCDE', 3)
+    with pytest.raises(ValueError):
+        _lzf_decompress(b'', 1024 * 1024 * 1024)
+
+    # Truncated header, zero dimensions, and truncated payload must raise ValueError
+    p_short = tmp_path / 'short.bin'
+    p_short.write_bytes(b'PNAVTRN2')
+    with pytest.raises(ValueError):
+        read_terrain_bin(p_short)
+
+    p_zero = tmp_path / 'zero.bin'
+    p_zero.write_bytes(struct.pack('<8sIIIffff', b'PNAVTRN2', 2, 0, 0, 0.05, 0.0, 0.0, 1.0))
+    with pytest.raises(ValueError):
+        read_terrain_bin(p_zero)
+
+    p_trunc = tmp_path / 'trunc.bin'
+    p_trunc.write_bytes(struct.pack('<8sIIIffff', b'PNAVTRN2', 2, 10, 10, 0.05, 0.0, 0.0, 1.0) + b'\x00' * 10)
+    with pytest.raises(ValueError):
+        read_terrain_bin(p_trunc)

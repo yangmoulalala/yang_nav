@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <termios.h>
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
@@ -54,6 +55,10 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
 
   cmd_vel_sub_ = create_subscription<geometry_msgs::msg::Twist>(
       "/cmd_vel", 20, [this](const geometry_msgs::msg::Twist::ConstSharedPtr m) {
+        if (!std::isfinite(m->linear.x) || !std::isfinite(m->linear.y) || !std::isfinite(m->angular.z)) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Ignoring non-finite /cmd_vel message");
+          return;
+        }
         DownlinkCmd cmd;
         bool pause_tx = false;
         {
@@ -71,6 +76,12 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
       });
   yaw_mode_sub_ = create_subscription<std_msgs::msg::UInt8>(
       "/chassis/yaw_mode", 20, [this](const std_msgs::msg::UInt8::ConstSharedPtr m) {
+        if (m->data > WIRE_TUNNEL_DUCK) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                               "Ignoring invalid /chassis/yaw_mode=%u (valid 0..%u)",
+                               static_cast<unsigned>(m->data), static_cast<unsigned>(WIRE_TUNNEL_DUCK));
+          return;
+        }
         std::lock_guard<std::mutex> lk(mtx_);
         latest_cmd_.yaw_mode = m->data;
       });
@@ -81,12 +92,14 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
       });
   odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
       "/localization/odometry", 20, [this](const nav_msgs::msg::Odometry::ConstSharedPtr m) {
+        if (!std::isfinite(m->pose.pose.position.x) || !std::isfinite(m->pose.pose.position.y)) return;
         std::lock_guard<std::mutex> lk(mtx_);
         latest_cmd_.self_x = static_cast<float>(m->pose.pose.position.x);
         latest_cmd_.self_y = static_cast<float>(m->pose.pose.position.y);
       });
   sim_goal_sub_ = create_subscription<geometry_msgs::msg::PointStamped>(
       "/chassis/sim_goal_xy", 10, [this](const geometry_msgs::msg::PointStamped::ConstSharedPtr m) {
+        if (!std::isfinite(m->point.x) || !std::isfinite(m->point.y)) return;
         std::lock_guard<std::mutex> lk(mtx_);
         latest_fb_.goal_valid = 1;
         latest_fb_.goal_x = static_cast<float>(m->point.x);
@@ -120,9 +133,13 @@ void ChassisCommNode::closeSerial() {
 
 void ChassisCommNode::openSerialIfNeeded() {
   if (transport_ == "sim" || serial_fd_ >= 0) return;
-  const double t = now().seconds();
-  if (t >= last_reconnect_s_ && t - last_reconnect_s_ < reconnect_interval_s_) return;
-  last_reconnect_s_ = t;
+  const auto steady_now = std::chrono::steady_clock::now();
+  if (has_reconnect_attempt_ &&
+      std::chrono::duration<double>(steady_now - last_reconnect_tp_).count() < reconnect_interval_s_) {
+    return;
+  }
+  last_reconnect_tp_ = steady_now;
+  has_reconnect_attempt_ = true;
 
   int fd = ::open(serial_port_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (fd < 0) return;
@@ -174,30 +191,34 @@ void ChassisCommNode::transmitDownlink(const DownlinkCmd& cmd) {
 
 void ChassisCommNode::onRxTimer() {
   const double t = now().seconds();
+  const auto steady_now = std::chrono::steady_clock::now();
   if (transport_ == "sim") {
-    const double dt = (last_sim_t_ > 0.0) ? std::min(0.05, t - last_sim_t_) : 0.005;
+    const double dt = (last_sim_t_ > 0.0 && t >= last_sim_t_) ? std::min(0.05, t - last_sim_t_) : 0.005;
     last_sim_t_ = t;
     UplinkFeedback fb;
     {
       std::lock_guard<std::mutex> lk(mtx_);
-      const float omega = (latest_cmd_.yaw_mode == WIRE_FREE_SPIN) ? 4.712f : latest_cmd_.wr_radps;
-      sim_yaw_enc_ = std::atan2(std::sin(sim_yaw_enc_ - omega * static_cast<float>(dt)),
-                                std::cos(sim_yaw_enc_ - omega * static_cast<float>(dt)));
-      latest_fb_.yaw_enc_rad = sim_yaw_enc_;
+      if (!pause_tx_for_lock_) {
+        const float omega = (latest_cmd_.yaw_mode == WIRE_FREE_SPIN) ? 4.712f : latest_cmd_.wr_radps;
+        sim_yaw_enc_ = std::atan2(std::sin(sim_yaw_enc_ - omega * static_cast<float>(dt)),
+                                  std::cos(sim_yaw_enc_ - omega * static_cast<float>(dt)));
+        latest_fb_.yaw_enc_rad = sim_yaw_enc_;
 
-      constexpr float kSimFoldDurationS = 0.40f;
-      const float step = static_cast<float>(dt) / kSimFoldDurationS;
-      if (latest_cmd_.yaw_mode == WIRE_TUNNEL_DUCK) {
-        sim_fold_progress_ = std::min(1.0f, sim_fold_progress_ + step);
-        latest_fb_.fold_state = (sim_fold_progress_ >= 1.0f) ? WIRE_FOLD_FOLDED : WIRE_FOLD_FOLDING;
-      } else {
-        sim_fold_progress_ = std::max(0.0f, sim_fold_progress_ - step);
-        latest_fb_.fold_state = (sim_fold_progress_ <= 0.0f) ? WIRE_FOLD_UNFOLDED : WIRE_FOLD_UNFOLDING;
+        constexpr float kSimFoldDurationS = 0.40f;
+        const float step = static_cast<float>(dt) / kSimFoldDurationS;
+        if (latest_cmd_.yaw_mode == WIRE_TUNNEL_DUCK) {
+          sim_fold_progress_ = std::min(1.0f, sim_fold_progress_ + step);
+          latest_fb_.fold_state = (sim_fold_progress_ >= 1.0f) ? WIRE_FOLD_FOLDED : WIRE_FOLD_FOLDING;
+        } else {
+          sim_fold_progress_ = std::max(0.0f, sim_fold_progress_ - step);
+          latest_fb_.fold_state = (sim_fold_progress_ <= 0.0f) ? WIRE_FOLD_UNFOLDED : WIRE_FOLD_UNFOLDING;
+        }
       }
 
       fb = latest_fb_;
       ++rx_frames_;
-      last_rx_s_ = t;
+      has_rx_ = true;
+      last_rx_tp_ = steady_now;
     }
     std_msgs::msg::Float32 ym;
     ym.data = fb.yaw_enc_rad;
@@ -230,12 +251,32 @@ void ChassisCommNode::onRxTimer() {
     std::lock_guard<std::mutex> slk(serial_mtx_);
     openSerialIfNeeded();
     if (serial_fd_ < 0) return;
+    struct pollfd pfd{};
+    pfd.fd = serial_fd_;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, 0);
+    if (pr < 0) {
+      if (errno != EINTR) closeSerial();
+      return;
+    }
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+      RCLCPP_WARN(get_logger(), "Serial RX hangup/error (revents=0x%x); closing port for reconnect",
+                  static_cast<unsigned>(pfd.revents));
+      closeSerial();
+      return;
+    }
+    if (!(pfd.revents & POLLIN)) return;
     n = ::read(serial_fd_, buf, sizeof(buf));
     if (n < 0) {
       if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) closeSerial();
       return;
     }
-    if (n == 0) return;
+    if (n == 0) {
+      // Non-blocking poll(POLLIN) + read()==0 indicates EOF/disconnect on USB-CDC or PTY peer.
+      RCLCPP_WARN(get_logger(), "Serial RX EOF; closing port for reconnect");
+      closeSerial();
+      return;
+    }
     frames = parser_.feed(buf, static_cast<size_t>(n));
   }
   for (auto fb : frames) {
@@ -247,7 +288,8 @@ void ChassisCommNode::onRxTimer() {
       std::lock_guard<std::mutex> lk(mtx_);
       latest_fb_ = fb;
       ++rx_frames_;
-      last_rx_s_ = t;
+      has_rx_ = true;
+      last_rx_tp_ = steady_now;
     }
     std_msgs::msg::Float32 ym;
     ym.data = fb.yaw_enc_rad;
@@ -283,9 +325,11 @@ void ChassisCommNode::publishStatusJson() {
     bad_crc = parser_.badCrcCount();
   }
   std::lock_guard<std::mutex> lk(mtx_);
-  const double now_s = now().seconds();
-  const bool online = (transport_ == "sim") ||
-                      (fd_open && now_s >= last_rx_s_ && (now_s - last_rx_s_) < rx_timeout_s_);
+  const auto steady_now = std::chrono::steady_clock::now();
+  const double rx_age_s =
+      has_rx_ ? std::chrono::duration<double>(steady_now - last_rx_tp_).count() : 1e9;
+  const bool online = (transport_ == "sim") || (fd_open && rx_age_s >= 0.0 && rx_age_s < rx_timeout_s_);
+  auto safeF = [](float v) { return std::isfinite(v) ? v : 0.0f; };
   os << "{"
      << "\"transport\":\"" << transport_ << "\","
      << "\"port\":\"" << serial_port_ << "\","
@@ -294,16 +338,16 @@ void ChassisCommNode::publishStatusJson() {
      << "\"tx_frames\":" << tx_frames_ << ","
      << "\"rx_frames\":" << rx_frames_ << ","
      << "\"bad_crc\":" << bad_crc << ","
-     << "\"yaw_enc\":" << latest_fb_.yaw_enc_rad << ","
+     << "\"yaw_enc\":" << safeF(latest_fb_.yaw_enc_rad) << ","
      << "\"fold_state\":" << static_cast<int>(latest_fb_.fold_state) << ","
      << "\"fold_state_name\":\"" << foldStateName(latest_fb_.fold_state) << "\","
      << "\"goal_valid\":" << static_cast<int>(latest_fb_.goal_valid) << ","
-     << "\"goal_x\":" << latest_fb_.goal_x << ","
-     << "\"goal_y\":" << latest_fb_.goal_y << ","
+     << "\"goal_x\":" << safeF(latest_fb_.goal_x) << ","
+     << "\"goal_y\":" << safeF(latest_fb_.goal_y) << ","
      << "\"tx\":{\"yaw_mode\":" << static_cast<int>(latest_cmd_.yaw_mode)
-     << ",\"vx\":" << latest_cmd_.vx_gimbal
-     << ",\"vy\":" << latest_cmd_.vy_gimbal
-     << ",\"wr\":" << latest_cmd_.wr_radps << "}"
+     << ",\"vx\":" << safeF(latest_cmd_.vx_gimbal)
+     << ",\"vy\":" << safeF(latest_cmd_.vy_gimbal)
+     << ",\"wr\":" << safeF(latest_cmd_.wr_radps) << "}"
      << "}";
   std_msgs::msg::String sm;
   sm.data = os.str();

@@ -457,10 +457,22 @@ def write_terrain_bin(
 def read_terrain_bin(path: Path) -> dict:
     """Read terrain.bin back into numpy arrays (used in Python tests and light_sim)."""
     raw = Path(path).read_bytes()
+    if len(raw) < HEADER_STRUCT.size:
+        raise ValueError(f'Truncated terrain.bin header ({len(raw)}B < {HEADER_STRUCT.size}B): {path}')
     magic, version, w, h, res, ox, oy, margin = HEADER_STRUCT.unpack_from(raw, 0)
     if magic != MAGIC or version != 2:
         raise ValueError(f'Invalid terrain.bin header: magic={magic!r}, version={version}')
     n = w * h
+    if n == 0 or n > 40_000_000:
+        raise ValueError(f'Invalid terrain.bin grid dimensions: {w}x{h}')
+    if not (math.isfinite(res) and res > 1e-4 and math.isfinite(ox) and math.isfinite(oy)
+            and math.isfinite(margin) and 0.0 <= margin <= 10.0):
+        raise ValueError(
+            f'Invalid terrain.bin header floats: res={res}, origin=({ox},{oy}), margin={margin}'
+        )
+    expected_len = HEADER_STRUCT.size + 14 * n
+    if len(raw) < expected_len:
+        raise ValueError(f'Truncated terrain.bin payload ({len(raw)}B < {expected_len}B): {path}')
     off = HEADER_STRUCT.size
     label = np.frombuffer(raw, np.uint8, n, off).reshape(h, w).copy(); off += n
     trigger = np.frombuffer(raw, np.uint8, n, off).reshape(h, w).copy(); off += n
@@ -492,7 +504,9 @@ def export_v2(
     meta['frame'] = 'self_field'
     if extra_meta:
         meta.update(extra_meta)
-    (out / 'terrain.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False))
+    tmp_json = out / '.terrain.json.tmp'
+    tmp_json.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding='utf-8')
+    tmp_json.replace(out / 'terrain.json')
     preview = np.zeros((tmap.height, tmap.width, 3), dtype=np.uint8)
     for k, rgb in V2_COLORS.items():
         preview[tmap.terrain == k] = rgb

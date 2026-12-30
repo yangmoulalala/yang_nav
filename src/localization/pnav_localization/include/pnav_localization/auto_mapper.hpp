@@ -83,6 +83,7 @@ private:
 
   AutoMapperConfig cfg_;
   mutable std::mutex mtx_;
+  mutable std::mutex flush_mtx_;
   std::unordered_map<VoxelKey, Cell, VoxelKeyHash> cells_;
   uint32_t frame_id_{0};
   std::atomic<bool> running_{false};

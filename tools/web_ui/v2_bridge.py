@@ -31,11 +31,59 @@ SIM_ARENAS = ('rmul', 'rmuc', 'custom_room')
 FASTDDS_SHM_PROFILE = CONFIG_DIR / 'fastdds_shm.xml'
 
 _CONFIG_WRITE_LOCK = threading.Lock()
+_CONFIG_CACHE_LOCK = threading.Lock()
+_YAML_CACHE: dict[str, tuple[int, int, dict]] = {}
 _QUOTA_LOCK = threading.Lock()
+
+_ALLOWED_LOC_ACTIONS = frozenset({
+    'reset_spawn', 'apply_pose', 'apply_candidate', 'trigger_match',
+    'set_switches', 'reload_map', 'reset_zero', 'set_quick_params',
+    'flush_auto_map', 'clear_auto_map',
+})
+_ALLOWED_NAV_ACTIONS = frozenset({
+    'set_goal', 'clear_goal', 'set_lock', 'set_use_prior',
+    'set_free_prior_clear', 'reload_map', 'set_quick_params',
+    'set_obs_z_max', 'set_max_vel',
+})
+
+
+def strict_bool(value, default: bool | None = None, name: str = '布尔参数') -> bool:
+    """Strictly parse boolean inputs (rejecting truthy string 'false' or numbers)."""
+    if value is None:
+        if default is not None:
+            return default
+        raise ValueError(f'{name} 不能为空')
+    if type(value) is bool:
+        return value
+    raise ValueError(f'{name} 必须是布尔值 (true/false)，收到 {value!r}')
+
+
+def _strict_finite_float(value, name: str, lo: float | None = None, hi: float | None = None) -> float:
+    if type(value) is bool or not isinstance(value, (int, float)):
+        raise ValueError(f'{name} 必须是有限数字，收到 {value!r}')
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f'{name} 不能为 NaN/Inf')
+    if lo is not None and v < lo:
+        raise ValueError(f'{name} 不能小于 {lo}')
+    if hi is not None and v > hi:
+        raise ValueError(f'{name} 不能大于 {hi}')
+    return v
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dfd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 def _write_text_atomic(dst: Path, content: str) -> None:
-    """Power-safe atomic text write using unique temp file + fsync + os.replace."""
+    """Power-safe atomic text write using unique temp file + fsync(file) + os.replace + fsync(dir)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{dst.name}.', suffix='.tmp', dir=str(dst.parent))
     try:
@@ -44,6 +92,9 @@ def _write_text_atomic(dst: Path, content: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, dst)
+        _fsync_dir(dst.parent)
+        with _CONFIG_CACHE_LOCK:
+            _YAML_CACHE.pop(str(dst.resolve()), None)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -52,10 +103,117 @@ def _write_text_atomic(dst: Path, content: str) -> None:
         raise
 
 
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    """Power-safe atomic binary file copy using unique temp file + fsync(file) + os.replace + fsync(dir)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{dst.name}.', suffix='.tmp', dir=str(dst.parent))
+    try:
+        with src.open('rb') as fin, os.fdopen(fd, 'wb') as fout:
+            shutil.copyfileobj(fin, fout, length=1024 * 1024)
+            fout.flush()
+            os.fsync(fout.fileno())
+        os.replace(tmp_name, dst)
+        _fsync_dir(dst.parent)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_yaml_cached(name: str) -> dict:
+    """mtime+size cached YAML loader for config/*.yaml (eliminates 4x disk YAML parse per 200ms state poll)."""
+    if name not in CONFIG_FILES:
+        raise ValueError(f'未知配置文件: {name}')
+    ensure_configs()
+    p = CONFIG_DIR / f'{name}.yaml'
+    if not p.is_file():
+        return {}
+    key = str(p.resolve())
+    st = p.stat()
+    with _CONFIG_CACHE_LOCK:
+        hit = _YAML_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            return hit[2]
+    parsed = yaml.safe_load(p.read_text(encoding='utf-8')) or {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    with _CONFIG_CACHE_LOCK:
+        _YAML_CACHE[key] = (st.st_mtime_ns, st.st_size, parsed)
+    return parsed
+
+
+def _clean_zombie_fastdds_shm() -> None:
+    """Best-effort cleanup of orphaned /dev/shm/fastrtps_* zombie segments without affecting live nodes."""
+    try:
+        fastdds_bin = shutil.which('fastdds') or '/opt/ros/jazzy/bin/fastdds'
+        if fastdds_bin and os.path.isfile(fastdds_bin):
+            subprocess.run(
+                [fastdds_bin, 'shm', 'clean'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+    except Exception:
+        pass
+
+
+_MCAP_MAGIC = b'\x89MCAP0\r\n'
+
+
+def _is_sealed_mcap(path: Path) -> bool:
+    """Return True iff path is a complete sealed MCAP segment (8-byte magic at both start and end)."""
+    try:
+        if path.stat().st_size < 16:
+            return False
+        with path.open('rb') as fh:
+            if fh.read(8) != _MCAP_MAGIC:
+                return False
+            fh.seek(-8, os.SEEK_END)
+            return fh.read(8) == _MCAP_MAGIC
+    except OSError:
+        return False
+
+
+def ensure_bag_metadata(bag_dir: Path) -> bool:
+    """Auto-reindex power-cut MCAP bags: quarantine unsealed trailing *.mcap and rebuild metadata.yaml."""
+    if (bag_dir / 'metadata.yaml').is_file():
+        return True
+    mcaps = sorted(bag_dir.glob('*.mcap'))
+    if not mcaps:
+        return False
+    sealed = [p for p in mcaps if _is_sealed_mcap(p)]
+    if not sealed:
+        return False
+    # Quarantine 0-byte / truncated in-flight trailing segment left by battery-pull/SIGKILL (never delete data).
+    for p in mcaps:
+        if p not in sealed:
+            try:
+                p.rename(p.with_suffix('.mcap.incomplete'))
+            except OSError:
+                pass
+    env = _apply_local_dds_env(os.environ.copy())
+    res = subprocess.run(
+        ['ros2', 'bag', 'reindex', '-s', 'mcap', str(bag_dir)],
+        cwd=str(WORKSPACE),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60.0,
+        check=False,
+    )
+    if res.returncode != 0 or not (bag_dir / 'metadata.yaml').is_file():
+        raise ValueError(f'断电录包自动重建索引失败（ros2 bag reindex）: {(res.stdout or "").strip()[-300:]}')
+    return True
+
+
 def _get_logs_dir() -> Path:
     """Resolve logs root from config/system.yaml (confined inside workspace)."""
     try:
-        cfg = yaml.safe_load(load_config_text('system')) or {}
+        cfg = _load_yaml_cached('system')
         raw = str((cfg.get('logging') or {}).get('logs_root', '') or '').strip()
         if raw:
             cand = (WORKSPACE / raw).resolve()
@@ -113,9 +271,8 @@ def save_config_text(name: str, content: str) -> dict:
 
 
 def get_nav_arena() -> dict:
-    ensure_configs()
     try:
-        cfg = yaml.safe_load(load_config_text('navigation')) or {}
+        cfg = _load_yaml_cached('navigation')
         arena = cfg.get('arena') or {}
         sp = arena.get('spawn_pose_self') or [1.25, 1.25, 1.5708]
         if not isinstance(sp, (list, tuple)) or len(sp) != 3:
@@ -440,9 +597,8 @@ def load_terrain_overlay() -> dict:
 
 
 def get_nav_switches() -> dict:
-    ensure_configs()
     try:
-        cfg = yaml.safe_load(load_config_text('navigation')) or {}
+        cfg = _load_yaml_cached('navigation')
         sw = cfg.get('switches') or {}
         pc = cfg.get('perception') or {}
         return {
@@ -467,7 +623,7 @@ def set_nav_switches(updates: dict) -> dict:
         cur = get_nav_switches()
         for k in ('use_prior_terrain_map', 'match_on_startup', 'continuous_match_correction', 'allow_free_prior_ray_clear'):
             if k in updates:
-                cur[k] = bool(updates[k])
+                cur[k] = strict_bool(updates[k], name=k)
         lines = p.read_text(encoding='utf-8').splitlines()
         found_free_clear = False
         for i, line in enumerate(lines):
@@ -507,9 +663,8 @@ def set_nav_switches(updates: dict) -> dict:
 
 def get_quick_params() -> dict:
     """读取常用快速调节参数：障碍物最大高度、匹配过滤高度与最大平移速度上限。"""
-    ensure_configs()
     try:
-        cfg = yaml.safe_load(load_config_text('navigation')) or {}
+        cfg = _load_yaml_cached('navigation')
         pc = cfg.get('perception') or {}
         mt = cfg.get('matcher') or {}
         ct = cfg.get('controller') or {}
@@ -531,22 +686,16 @@ def set_quick_params(updates: dict) -> dict:
     cur = get_quick_params()
     yaml_updates: dict[str, str] = {}
     if 'obs_z_max_m' in updates and updates['obs_z_max_m'] is not None:
-        val = float(updates['obs_z_max_m'])
-        if not math.isfinite(val) or not (0.10 <= val <= 2.00):
-            raise ValueError('障碍物最大高度必须在 0.10 ~ 2.00 米之间')
+        val = _strict_finite_float(updates['obs_z_max_m'], '障碍物最大高度', 0.10, 2.00)
         cur['obs_z_max_m'] = round(val, 3)
         yaml_updates['normal_obs_z_max_m'] = f'{cur["obs_z_max_m"]:.2f}'
         yaml_updates['duck_obs_z_max_m'] = f'{cur["obs_z_max_m"]:.2f}'
     if 'match_z_max_m' in updates and updates['match_z_max_m'] is not None:
-        val = float(updates['match_z_max_m'])
-        if not math.isfinite(val) or not (0.15 <= val <= 3.00):
-            raise ValueError('匹配过滤高度必须在 0.15 ~ 3.00 米之间')
+        val = _strict_finite_float(updates['match_z_max_m'], '匹配过滤高度', 0.15, 3.00)
         cur['match_z_max_m'] = round(val, 3)
         yaml_updates['match_z_max_m'] = f'{cur["match_z_max_m"]:.2f}'
     if 'max_vel_xy_mps' in updates and updates['max_vel_xy_mps'] is not None:
-        val = float(updates['max_vel_xy_mps'])
-        if not math.isfinite(val) or not (0.25 <= val <= 3.50):
-            raise ValueError('最大平移速度必须在 0.25 ~ 3.50 m/s 之间')
+        val = _strict_finite_float(updates['max_vel_xy_mps'], '最大平移速度', 0.25, 3.50)
         cur['max_vel_xy_mps'] = round(val, 2)
         yaml_updates['max_vel_xy_mps'] = f'{cur["max_vel_xy_mps"]:.2f}'
     if yaml_updates:
@@ -555,9 +704,8 @@ def set_quick_params(updates: dict) -> dict:
 
 
 def get_auto_record() -> bool:
-    ensure_configs()
     try:
-        cfg = yaml.safe_load(load_config_text('system')) or {}
+        cfg = _load_yaml_cached('system')
         return bool((cfg.get('logging') or {}).get('bag_auto_record', True))
     except Exception:
         return True
@@ -592,9 +740,8 @@ def set_auto_record(enabled: bool) -> dict:
 
 
 def get_sim_arena() -> str:
-    ensure_configs()
     try:
-        cfg = yaml.safe_load(load_config_text('sim')) or {}
+        cfg = _load_yaml_cached('sim')
         val = str(cfg.get('arena', '')).strip().lower()
         if val in SIM_ARENAS:
             return val
@@ -739,16 +886,17 @@ def list_reports() -> list[dict]:
 
 
 def list_replayable_bags() -> list[dict]:
-    """Scan logs/ and real_car_bag/ for MCAP bags containing LiDAR + IMU topics playable in mode:=replay."""
+    """Scan logs/ and real_car_bag/ for MCAP bags (including power-cut bags lacking metadata.yaml)."""
     out: list[dict] = []
     seen: set[Path] = set()
     roots = [
-        ('会话录包', LOGS_DIR),
+        ('会话录包', _get_logs_dir()),
         ('实车录包', WORKSPACE / 'real_car_bag'),
     ]
     for group_label, root in roots:
         if not root.is_dir():
             continue
+        # 1. Indexed bags with metadata.yaml
         candidates = sorted(root.rglob('metadata.yaml'), key=lambda p: p.stat().st_mtime, reverse=True)
         for meta_path in candidates:
             bag_dir = meta_path.parent.resolve()
@@ -781,7 +929,39 @@ def list_replayable_bags() -> list[dict]:
                     'duration_s': dur_s,
                     'segments': len(mcap_files),
                     'size_mb': size_mb,
+                    'needs_reindex': False,
                     'label': f'[{group_label}·{kind}] {rel}（{dur_s:.0f}s · {len(mcap_files)}片 · {size_mb:.1f} MB）',
+                })
+                if len(out) >= 40:
+                    return out
+            except Exception:
+                continue
+
+        # 2. Power-cut MCAP bags with sealed *.mcap files but missing metadata.yaml (auto-reindexed on replay)
+        mcap_dirs: dict[Path, list[Path]] = {}
+        for mf in root.rglob('*.mcap'):
+            if mf.is_file() and _is_sealed_mcap(mf):
+                bdir = mf.parent.resolve()
+                if bdir not in seen:
+                    mcap_dirs.setdefault(bdir, []).append(mf)
+        for bag_dir, mcap_files in sorted(
+            mcap_dirs.items(),
+            key=lambda kv: max(f.stat().st_mtime for f in kv[1]),
+            reverse=True,
+        ):
+            seen.add(bag_dir)
+            try:
+                size_mb = round(sum(f.stat().st_size for f in mcap_files) / (1024 * 1024), 2)
+                rel = str(bag_dir.relative_to(WORKSPACE))
+                out.append({
+                    'bag_path': rel,
+                    'group': group_label,
+                    'kind': '断电待索引',
+                    'duration_s': 0.0,
+                    'segments': len(mcap_files),
+                    'size_mb': size_mb,
+                    'needs_reindex': True,
+                    'label': f'[{group_label}·断电恢复] {rel}（{len(mcap_files)}片 · {size_mb:.1f} MB · 回放时自动补索引）',
                 })
                 if len(out) >= 40:
                     return out
@@ -893,11 +1073,13 @@ class RosV2Bridge:
         self._opt_status = '空闲'
         self._opt_output = ''
         self._stack_log: list[str] = []
+        self._pub_lock = threading.Lock()
         self._control_locked = False
         self._sim_mode_label = '未运行'
         self._running_sim_arena: str | None = None
         self._bag_recorder_alive = False
         self._shutdown_evt = threading.Event()
+        _clean_zombie_fastdds_shm()
         self._start_ros_thread()
         self._start_quota_thread()
 
@@ -1011,31 +1193,93 @@ class RosV2Bridge:
         except Exception:
             pass
 
+    @staticmethod
+    def _validate_loc_payload(payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError('定位控制指令必须是 JSON 对象')
+        action = payload.get('action')
+        if not isinstance(action, str) or action not in _ALLOWED_LOC_ACTIONS:
+            raise ValueError(f'未知定位控制指令 action={action!r}')
+        clean: dict = {'action': action}
+        if action == 'apply_pose':
+            clean['x'] = _strict_finite_float(payload.get('x'), 'x', -1e4, 1e4)
+            clean['y'] = _strict_finite_float(payload.get('y'), 'y', -1e4, 1e4)
+            if 'yaw' in payload and payload['yaw'] is not None:
+                clean['yaw'] = _strict_finite_float(payload.get('yaw'), 'yaw', -100.0, 100.0)
+        elif action == 'trigger_match':
+            if 'x' in payload and payload['x'] is not None:
+                clean['x'] = _strict_finite_float(payload.get('x'), 'x', -1e4, 1e4)
+            if 'y' in payload and payload['y'] is not None:
+                clean['y'] = _strict_finite_float(payload.get('y'), 'y', -1e4, 1e4)
+            if 'yaw' in payload and payload['yaw'] is not None:
+                clean['yaw'] = _strict_finite_float(payload.get('yaw'), 'yaw', -100.0, 100.0)
+            if 'auto_apply' in payload:
+                clean['auto_apply'] = strict_bool(payload['auto_apply'], name='auto_apply')
+        elif action == 'set_switches':
+            for bk in ('use_prior_terrain_map', 'match_on_startup', 'continuous_match_correction', 'reset_origin'):
+                if bk in payload:
+                    clean[bk] = strict_bool(payload[bk], name=bk)
+            for fk in ('match_z_min_m', 'match_z_max_m'):
+                if fk in payload and payload[fk] is not None:
+                    clean[fk] = _strict_finite_float(payload[fk], fk, -5.0, 10.0)
+        elif action == 'set_quick_params':
+            for fk in ('match_z_min_m', 'match_z_max_m'):
+                if fk in payload and payload[fk] is not None:
+                    clean[fk] = _strict_finite_float(payload[fk], fk, -5.0, 10.0)
+        return clean
+
+    @staticmethod
+    def _validate_nav_payload(payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError('导航控制指令必须是 JSON 对象')
+        action = payload.get('action')
+        if not isinstance(action, str) or action not in _ALLOWED_NAV_ACTIONS:
+            raise ValueError(f'未知导航控制指令 action={action!r}')
+        clean: dict = {'action': action}
+        if action == 'set_goal':
+            clean['x'] = _strict_finite_float(payload.get('x'), 'x', -1e4, 1e4)
+            clean['y'] = _strict_finite_float(payload.get('y'), 'y', -1e4, 1e4)
+        elif action == 'set_lock':
+            clean['locked'] = strict_bool(payload.get('locked'), name='locked')
+        elif action in ('set_use_prior', 'set_free_prior_clear'):
+            for bk in ('use_prior_terrain_map', 'allow_free_prior_ray_clear'):
+                if bk in payload:
+                    clean[bk] = strict_bool(payload[bk], name=bk)
+        elif action in ('set_quick_params', 'set_obs_z_max', 'set_max_vel'):
+            for fk in ('obs_z_max_m', 'normal_obs_z_max_m', 'max_vel_xy_mps'):
+                if fk in payload and payload[fk] is not None:
+                    clean[fk] = _strict_finite_float(payload[fk], fk, 0.05, 10.0)
+        return clean
+
     def publish_loc_cmd(self, payload: dict) -> dict:
-        with self._lock:
-            pub = self._loc_cmd_pub
-        if pub is not None:
-            from std_msgs.msg import String
-            m = String()
-            m.data = json.dumps(payload)
-            pub.publish(m)
-            return {'ok': True, 'sent': payload}
+        clean = self._validate_loc_payload(payload)
+        with self._pub_lock:
+            with self._lock:
+                pub = self._loc_cmd_pub
+            if pub is not None:
+                from std_msgs.msg import String
+                m = String()
+                m.data = json.dumps(clean)
+                pub.publish(m)
+                return {'ok': True, 'sent': clean}
         return {'ok': False, 'error': 'ROS 2 桥接未连接'}
 
     def publish_nav_cmd(self, payload: dict) -> dict:
-        with self._lock:
-            if payload.get('action') == 'set_lock':
-                self._control_locked = bool(payload.get('locked', False))
-            pub = self._nav_cmd_pub
-        if pub is not None:
-            from std_msgs.msg import String
-            m = String()
-            m.data = json.dumps(payload)
-            pub.publish(m)
-            return {'ok': True, 'sent': payload}
-        if payload.get('action') == 'set_lock':
-            return {'ok': True, 'local_only': True, 'sent': payload}
-        return {'ok': False, 'local_only': True, 'error': 'ROS 2 桥接未连接', 'sent': payload}
+        clean = self._validate_nav_payload(payload)
+        with self._pub_lock:
+            with self._lock:
+                if clean['action'] == 'set_lock':
+                    self._control_locked = clean['locked']
+                pub = self._nav_cmd_pub
+            if pub is not None:
+                from std_msgs.msg import String
+                m = String()
+                m.data = json.dumps(clean)
+                pub.publish(m)
+                return {'ok': True, 'sent': clean}
+        if clean['action'] == 'set_lock':
+            return {'ok': True, 'local_only': True, 'sent': clean}
+        return {'ok': False, 'local_only': True, 'error': 'ROS 2 桥接未连接', 'sent': clean}
 
     def apply_switches(self, updates: dict, reset_origin: bool = False) -> dict:
         cur = set_nav_switches(updates)
@@ -1226,12 +1470,12 @@ class RosV2Bridge:
 
         dst_dir.mkdir(parents=True, exist_ok=True)
         dst_prior = dst_dir / 'prior_low.pcd'
-        shutil.copy2(src_pcd, dst_prior)
+        _copy_file_atomic(src_pcd, dst_prior)
         dst_full_rel = ''
         full_pts_count = 0
         if src_full_pcd is not None and src_full_pcd.is_file():
             dst_full = dst_dir / 'map_full.pcd'
-            shutil.copy2(src_full_pcd, dst_full)
+            _copy_file_atomic(src_full_pcd, dst_full)
             dst_full_rel = str(dst_full.relative_to(WORKSPACE))
 
         pts_count = 0
@@ -1258,17 +1502,19 @@ class RosV2Bridge:
         }
 
     def start_stack(self, mode: str = 'gazebo', gui: bool = True, arena: str | None = None) -> dict:
+        ensure_configs()
+        logs_root = _get_logs_dir()
+        session_name = datetime.now().strftime('%Y%m%d_%H%M%S')
+        session_dir_path = logs_root / session_name
+        # Run log pruning & zombie FastDDS SHM cleanup OUTSIDE self._lock so /api/v2/state never stalls!
+        enforce_logs_quota(self._protected_log_paths() | {session_dir_path})
+        _clean_zombie_fastdds_shm()
         with self._lock:
             if self._stack_proc and self._stack_proc.poll() is None:
                 return {'ok': True, 'message': '导航栈已在运行中'}
-            ensure_configs()
-            logs_root = _get_logs_dir()
-            session_name = datetime.now().strftime('%Y%m%d_%H%M%S')
-            session_dir_path = logs_root / session_name
             session_dir = str(session_dir_path)
             self._active_session_dir = session_dir_path
             self._active_replay_bag = None
-            enforce_logs_quota({session_dir_path})
             nav_arena = get_nav_arena()
             _ensure_prior_pcd(WORKSPACE / nav_arena['prior_map_dir'])
 
@@ -1333,28 +1579,32 @@ class RosV2Bridge:
             }
 
     def start_replay(self, bag_path: str, rate: float = 1.0, loop: bool = False) -> dict:
+        raw = str(bag_path or '').strip()
+        if not raw:
+            raise ValueError('请选择要回放的 MCAP 录包目录')
+        bpath = (WORKSPACE / raw).resolve()
+        if not _is_under_workspace(bpath) or not bpath.exists():
+            raise ValueError(f'录包目录不存在或越界: {raw}')
+        if (bpath / 'bag' / 'metadata.yaml').is_file() or (
+            (bpath / 'bag').is_dir() and any((bpath / 'bag').glob('*.mcap'))
+        ):
+            bpath = bpath / 'bag'
+        if not (bpath / 'metadata.yaml').is_file():
+            if not ensure_bag_metadata(bpath):
+                raise ValueError(f'目录下未找到有效的 ROS 2 bag metadata.yaml 或 .mcap 文件: {raw}')
+        rate_val = max(0.1, min(5.0, _strict_finite_float(rate, '回放倍率', 0.01, 20.0)))
+        ensure_configs()
+        logs_root = _get_logs_dir()
+        session_name = datetime.now().strftime('replay_%Y%m%d_%H%M%S')
+        session_dir_path = logs_root / session_name
+        enforce_logs_quota(self._protected_log_paths() | {session_dir_path, bpath})
+        _clean_zombie_fastdds_shm()
         with self._lock:
             if self._stack_proc and self._stack_proc.poll() is None:
                 raise ValueError('导航栈正在运行中，请先点击「停止系统」后再启动录包回放')
-            raw = str(bag_path or '').strip()
-            if not raw:
-                raise ValueError('请选择要回放的 MCAP 录包目录')
-            bpath = (WORKSPACE / raw).resolve()
-            if not _is_under_workspace(bpath) or not bpath.exists():
-                raise ValueError(f'录包目录不存在或越界: {raw}')
-            if (bpath / 'bag' / 'metadata.yaml').is_file():
-                bpath = bpath / 'bag'
-            if not (bpath / 'metadata.yaml').is_file():
-                raise ValueError(f'目录下未找到有效的 ROS 2 bag metadata.yaml: {raw}')
-            rate_val = max(0.1, min(5.0, float(rate)))
-            ensure_configs()
-            logs_root = _get_logs_dir()
-            session_name = datetime.now().strftime('replay_%Y%m%d_%H%M%S')
-            session_dir_path = logs_root / session_name
             session_dir = str(session_dir_path)
             self._active_session_dir = session_dir_path
             self._active_replay_bag = bpath
-            enforce_logs_quota({session_dir_path, bpath})
             env = _apply_local_dds_env(os.environ.copy())
             self._control_locked = False
             self._running_sim_arena = None

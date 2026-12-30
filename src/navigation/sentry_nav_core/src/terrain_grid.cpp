@@ -270,9 +270,20 @@ void TerrainGrid::rebuildTunnelDist() {
 }
 
 bool TerrainGrid::worldToCell(float x, float y, int& col, int& row) const {
-  if (empty()) return false;
-  col = static_cast<int>(std::floor((x - origin_x_) / resolution_));
-  row = static_cast<int>(std::floor((y - origin_y_) / resolution_));
+  if (empty() || !std::isfinite(x) || !std::isfinite(y) || resolution_ <= 0.0f) {
+    col = -1;
+    row = -1;
+    return false;
+  }
+  const float fx = std::floor((x - origin_x_) / resolution_);
+  const float fy = std::floor((y - origin_y_) / resolution_);
+  if (!std::isfinite(fx) || !std::isfinite(fy) || fx < -1e7f || fx > 1e7f || fy < -1e7f || fy > 1e7f) {
+    col = -1;
+    row = -1;
+    return false;
+  }
+  col = static_cast<int>(fx);
+  row = static_cast<int>(fy);
   return col >= 0 && col < width_ && row >= 0 && row < height_;
 }
 

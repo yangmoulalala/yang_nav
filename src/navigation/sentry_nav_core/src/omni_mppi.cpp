@@ -131,14 +131,26 @@ void OmniMppiController::resetWarmStart() {
   last_wr_cmd_ = 0.0f;
 }
 
-MppiOutput OmniMppiController::solve(const MppiInput& in,
+MppiOutput OmniMppiController::solve(const MppiInput& in_raw,
                                      const std::vector<Eigen::Vector2f>& path,
                                      const LocalCostmap& costmap) {
   using clock = std::chrono::steady_clock;
   const auto t0 = clock::now();
 
   MppiOutput out;
-  if (path.empty()) return out;
+  if (path.empty() || !in_raw.pos_map.allFinite() || !std::isfinite(in_raw.yaw_base_map) ||
+      !std::isfinite(cfg_.dt_s) || cfg_.dt_s <= 1e-4f) {
+    return out;
+  }
+  MppiInput in = in_raw;
+  if (!std::isfinite(in.spin_rate_radps)) in.spin_rate_radps = 0.0f;
+  if (!std::isfinite(in.target_axis_rad)) {
+    in.use_axis_prior = false;
+    in.target_axis_rad = 0.0f;
+  }
+  if (!std::isfinite(in.goal_ram_radius_m) || in.goal_ram_radius_m < 0.0f) {
+    in.goal_ram_radius_m = 0.0f;
+  }
 
   const int H = std::max(1, cfg_.horizon_steps);
   const float dt = cfg_.dt_s;
@@ -682,6 +694,9 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
       u.z() = opt_yaw ? std::clamp(u.z(), -cfg_.max_wr_radps, cfg_.max_wr_radps) : 0.0f;
       warm_u_[t] = u;
     }
+  }
+  for (int t = 0; t < H; ++t) {
+    if (!warm_u_[t].allFinite()) warm_u_[t].setZero();
   }
 
   // Extract output command & rollout preview trajectory

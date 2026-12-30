@@ -3575,3 +3575,139 @@ TEST(NavEngineTest, ClearGoalExitsLookaheadDuckAndClockRewindRecoversCleanly) {
   EXPECT_GE(rewound.plan.path.size(), 2u);
   EXPECT_LT(rewound.vx_gimbal, -0.05f) << "After clock rewind, planner/controller must respond immediately!";
 }
+
+TEST(NavEngineTest, NonFinitePoseAndTimeSafelyYieldZeroVelocityAndRecover) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+
+  NavStepInput bad;
+  bad.now_s = std::numeric_limits<double>::quiet_NaN();
+  bad.T_odom_gimbal = pose2d(std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity(), 0.0);
+  bad.yaw_enc_rad = std::numeric_limits<float>::quiet_NaN();
+  bad.spin_rate_radps = std::numeric_limits<float>::infinity();
+  bad.vel_map = Eigen::Vector2f(std::numeric_limits<float>::quiet_NaN(), 0.0f);
+  bad.has_goal = true;
+  bad.goal_xy = Eigen::Vector2f(6.0f, 4.0f);
+  bad.has_new_cloud = false;
+  const NavStepOutput bad_out = eng.step(bad);
+  EXPECT_EQ(bad_out.nav_state, "IDLE");
+  EXPECT_TRUE(std::isfinite(bad_out.vx_gimbal) && bad_out.vx_gimbal == 0.0f);
+  EXPECT_TRUE(std::isfinite(bad_out.vy_gimbal) && bad_out.vy_gimbal == 0.0f);
+  EXPECT_TRUE(std::isfinite(bad_out.wr_radps) && bad_out.wr_radps == 0.0f);
+
+  // Subsequent valid tick must immediately drive cleanly with zero NaN contamination.
+  NavStepInput ok;
+  ok.now_s = 1.0;
+  ok.T_odom_gimbal = pose2d(2.0, 4.0, 0.0);
+  ok.has_goal = true;
+  ok.goal_xy = Eigen::Vector2f(6.0f, 4.0f);
+  ok.has_new_cloud = false;
+  const NavStepOutput ok_out = eng.step(ok);
+  EXPECT_EQ(ok_out.nav_state, "NAVIGATING");
+  EXPECT_TRUE(std::isfinite(ok_out.vx_gimbal) && ok_out.vx_gimbal > 0.1f);
+  EXPECT_TRUE(std::isfinite(ok_out.vy_gimbal));
+  EXPECT_TRUE(std::isfinite(ok_out.wr_radps));
+}
+
+TEST(NavEngineTest, ResetForMapReloadClearsStaleTacticalZones) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(2.0, 4.0, 0.0);
+  in.has_new_cloud = false;
+  eng.step(in);
+
+  ASSERT_TRUE(eng.costmap().setTacticalCircle("tunnel_ban_1", Eigen::Vector2f(5.0f, 4.0f), 1.0f, 1.0, 30.0, 60.0f));
+  EXPECT_GT(eng.costmap().tacticalMask().activeLayerCount(), 0u);
+
+  eng.resetForMapReload();
+  EXPECT_EQ(eng.costmap().tacticalMask().activeLayerCount(), 0u);
+}
+
+TEST(NavEngineTest, DualBlockedTunnelRetreatAlternatesInsteadOfDeadlocking) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.tunnel_timeout_s = 1.0f;
+  cfg.tunnel_retreat_timeout_s = 1.0f;
+  cfg.require_fold_feedback = false;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(5.0f, 0.0f, 6.4f, 3.55f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 4.45f, 6.4f, 8.0f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 3.60f, 6.4f, 4.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  NavStepInput in;
+  in.T_odom_gimbal = pose2d(5.7, 4.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(9.0f, 4.0f);
+  in.has_new_cloud = false;
+
+  bool saw_left_retreat = false;
+  bool saw_right_retreat = false;
+  for (int i = 0; i < 80; ++i) {
+    in.now_s = 1.0 + i * 0.05;
+    const NavStepOutput out = eng.step(in);
+    EXPECT_EQ(out.yaw_mode, YAW_TUNNEL_DUCK) << "Must NEVER unfold while trapped inside 250mm tunnel!";
+    if (out.tunnel_retreating && !out.plan.path.empty()) {
+      const float gx = out.plan.path.back().x();
+      if (gx < 5.0f) saw_left_retreat = true;
+      if (gx > 6.4f) saw_right_retreat = true;
+    }
+  }
+  EXPECT_TRUE(saw_left_retreat && saw_right_retreat)
+      << "Dual-blocked tunnel retreat must periodically alternate probing both mouths!";
+}
+
+TEST(NavEngineTest, MppiSurvivesNonFiniteTargetAxisWithoutPoisoningWarmStart) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(2.0, 4.0, 0.0);
+  in.has_new_cloud = false;
+  eng.step(in);
+
+  OmniMppiController mppi;
+  mppi.configure(cfg.mppi);
+  MppiInput mi;
+  mi.pos_map = Eigen::Vector2f(2.0f, 4.0f);
+  mi.mode = PassageMode::TUNNEL_DUCK;
+  mi.use_axis_prior = true;
+  mi.target_axis_rad = std::numeric_limits<float>::quiet_NaN();
+  const std::vector<Eigen::Vector2f> path = {{2.0f, 4.0f}, {4.0f, 4.0f}, {6.0f, 4.0f}};
+  const MppiOutput m1 = mppi.solve(mi, path, eng.costmap());
+  EXPECT_TRUE(m1.vel_world.allFinite());
+  EXPECT_TRUE(std::isfinite(m1.wr_radps));
+
+  mi.target_axis_rad = 0.0f;
+  const MppiOutput m2 = mppi.solve(mi, path, eng.costmap());
+  EXPECT_TRUE(m2.vel_world.allFinite() && m2.vel_world.x() > 0.1f);
+  EXPECT_TRUE(std::isfinite(m2.wr_radps));
+}

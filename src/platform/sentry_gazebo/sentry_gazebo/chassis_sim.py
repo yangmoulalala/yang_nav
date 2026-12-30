@@ -216,7 +216,9 @@ def main(args=None):
             else:
                 dt = min(0.05, now - self.last_fold_t)
             self.last_fold_t = now
-            if self.fold_state != FOLD_FAULT:
+            # Freeze mechanical fold actuator during emergency pause_tx or FOLD_FAULT so locking inside a 250mm tunnel
+            # can never unfold the robot into the ceiling.
+            if self.fold_state != FOLD_FAULT and not self.pause_tx:
                 if self.fold_duration_s <= 1e-3:
                     self.fold_progress = 1.0 if self.yaw_mode == 2 else 0.0
                     self.fold_state = FOLD_FOLDED if self.yaw_mode == 2 else FOLD_UNFOLDED

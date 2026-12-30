@@ -26,6 +26,8 @@ def _wrap_angle(a):
 
 
 def _clamp(v, lo, hi):
+    if not math.isfinite(v):
+        return lo if 0.0 < lo else (hi if 0.0 > hi else 0.0)
     return lo if v < lo else (hi if v > hi else v)
 
 
@@ -110,7 +112,8 @@ class PatrolTracker:
         vy_w = 0.0
         wz_w = 0.0
 
-        eff_speed = max(0.0, self.base_speed * max(0.0, float(speed_scale)))
+        scale_val = float(speed_scale) if math.isfinite(speed_scale) else 0.0
+        eff_speed = max(0.0, self.base_speed * max(0.0, scale_val))
         if not paused:
             tx, ty = self.waypoints[self.target_idx]
             dx = tx - cx

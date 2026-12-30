@@ -237,6 +237,12 @@ MatchResult LowBandMatcher::refineLocal(const PointList& source_leveled,
     res.summary = "no prior map loaded";
     return res;
   }
+  if (!initial_pose.translation().allFinite() || !initial_pose.linear().allFinite()) {
+    MatchResult res;
+    res.pose_map = Eigen::Isometry3d::Identity();
+    res.summary = "non-finite initial pose";
+    return res;
+  }
   const float sensor_z = static_cast<float>(initial_pose.translation().z());
   PointList src = filterSourceLowBand(source_leveled, sensor_z, z_min_override_m, z_max_override_m);
   if (impl_->terrain.valid()) {
@@ -249,6 +255,11 @@ MatchResult LowBandMatcher::refineLocalFiltered(const PointList& src,
                                                 const Eigen::Isometry3d& initial_pose,
                                                 double max_corr_override_m) const {
   MatchResult res;
+  if (!initial_pose.translation().allFinite() || !initial_pose.linear().allFinite()) {
+    res.pose_map = Eigen::Isometry3d::Identity();
+    res.summary = "non-finite initial pose";
+    return res;
+  }
   res.pose_map = initial_pose;
   if (!hasPrior()) {
     res.summary = "no prior map loaded";
@@ -466,14 +477,22 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
     double score;
   };
   std::vector<Hyp> hyps;
+  if (!hint_pose.translation().allFinite() || !hint_pose.linear().allFinite()) {
+    MatchResult res;
+    res.pose_map = Eigen::Isometry3d::Identity();
+    res.summary = "non-finite hint pose";
+    return res;
+  }
   const double hx = hint_pose.translation().x();
   const double hy = hint_pose.translation().y();
   const double hz = hint_pose.translation().z();
   const double hyaw = extractYaw(hint_pose.linear());
 
-  const double r = static_cast<double>(cfg_.search_radius_m);
+  const double r = std::clamp(static_cast<double>(cfg_.search_radius_m), 0.1, 20.0);
   const double xy_step = std::clamp(r / 4.0, 0.35, 0.65);
-  const double yaw_step_rad = static_cast<double>(cfg_.yaw_search_step_deg) * M_PI / 180.0;
+  const double safe_yaw_deg =
+      std::isfinite(cfg_.yaw_search_step_deg) ? std::clamp(static_cast<double>(cfg_.yaw_search_step_deg), 1.0, 90.0) : 10.0;
+  const double yaw_step_rad = safe_yaw_deg * M_PI / 180.0;
   const int n_yaw = full_yaw_sweep ? std::max(1, static_cast<int>(std::round(2.0 * M_PI / yaw_step_rad))) : 9;
   const double yaw_start = full_yaw_sweep ? 0.0 : (hyaw - 4.0 * yaw_step_rad);
 

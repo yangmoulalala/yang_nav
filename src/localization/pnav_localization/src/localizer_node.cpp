@@ -1064,8 +1064,9 @@ void LocalizerNode::onCommandJson(std_msgs::msg::String::ConstSharedPtr msg) {
     }
     const bool ok_x = extractJsonDouble(js, "x", x);
     const bool ok_y = extractJsonDouble(js, "y", y);
-    if (!ok_x || !ok_y || !std::isfinite(x) || !std::isfinite(y)) {
-      RCLCPP_WARN(get_logger(), "Ignoring apply_pose with missing/non-finite x or y");
+    if (!ok_x || !ok_y || !std::isfinite(x) || !std::isfinite(y) ||
+        std::abs(x) > 1.0e4 || std::abs(y) > 1.0e4) {
+      RCLCPP_WARN(get_logger(), "Ignoring apply_pose with missing/non-finite/out-of-range x or y");
       return;
     }
     if (js.find("\"yaw\"") != std::string::npos) {

@@ -81,3 +81,26 @@ def test_patrol_tracker_moves_pauses_reverses_and_stabilizes():
     # Runtime pause freezes horizontal motion immediately
     lin_p, _ = tr.compute_body_twist((1.0, 0.0, z_nom), (1.0, 0.0, 0.0, 0.0), t_now=4.0, paused=True)
     assert lin_p[0] == pytest.approx(0.0) and lin_p[1] == pytest.approx(0.0)
+
+
+def test_nonfinite_obstacle_inputs_and_invalid_arena_rejected(tmp_path):
+    from sentry_gazebo import prepare_world, sdf_builder
+
+    norm = A.normalize_dynamic_obstacles([{
+        'name': 'bad_floats',
+        'waypoints': [[1.0, 1.0], [2.0, 1.0]],
+        'floor_z': float('nan'),
+        'speed': float('inf'),
+        'pause_s': float('nan'),
+        'size': [float('nan'), 0.4, 0.4],
+        'rgba': [float('nan'), 0.5, 0.5, 1.0],
+    }])
+    assert len(norm) == 1
+    tr = PatrolTracker(norm[0])
+    lin, ang = tr.compute_body_twist((1.0, 1.0, 0.2), (1.0, 0.0, 0.0, 0.0), t_now=1.0, speed_scale=float('nan'))
+    assert all(math.isfinite(v) for v in lin + ang)
+
+    with pytest.raises(ValueError):
+        prepare_world.generate(tmp_path, tmp_path / 'dummy.urdf', arena='invalid_arena')
+    with pytest.raises(ValueError):
+        sdf_builder.spawn_of('rmul', team='')

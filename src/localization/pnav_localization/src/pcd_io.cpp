@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -184,7 +185,9 @@ bool writePcdAtomic(const std::string& path, const PointList& points, std::strin
       return false;
     }
   }
-  const fs::path tmp = dst.string() + ".tmp";
+  static std::atomic<uint64_t> tmp_seq{0};
+  const fs::path tmp = dst.string() + ".tmp." + std::to_string(::getpid()) + "." +
+                       std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
 
   std::ostringstream hdr;
   hdr << "# .PCD v0.7\nVERSION 0.7\nFIELDS x y z intensity\nSIZE 4 4 4 4\nTYPE F F F F\n"

@@ -43,6 +43,8 @@ def generate(gen_root, urdf, view=False, arena='rmul', team=None, dynamic_obstac
     if not link.exists():
         link.symlink_to((urdf.parent.parent / 'meshes').resolve(), target_is_directory=True)
 
+    if arena not in sdf_builder.ARENAS:
+        raise ValueError(f'unknown arena {arena!r}; expected one of {sorted(sdf_builder.ARENAS)}')
     world = gen_root / ('%s.sdf' % sdf_builder.ARENAS[arena]['world'])
     world.write_text(
         sdf_builder.build(str(urdf), view=view, arena=arena, team=team,
