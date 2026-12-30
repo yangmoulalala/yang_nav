@@ -2,7 +2,9 @@
 
 把单/双雷达合并成 ZLIO 需要的一路带逐点时间的点云。
 外参只从 tf2（URDF / robot_state_publisher）读取，本包不保存任何外参数值。
-组合启动时，后端在同一 TFMessage 中发布 `map → lio_odom → base_link`，前端关闭 TF 发布；本包只消费传感器外参。独立前端的可选 TF 发布见 [frontend/docs/parameters.md](../frontend/docs/parameters.md)。
+组合启动时，`pnav_localizer` 在同一 TFMessage 中发布 `map → lio_odom → gimbal_nav`，前端关闭 TF 发布；本包只消费传感器外参。独立前端的可选 TF 发布见 [frontend/docs/parameters.md](../frontend/docs/parameters.md)。
+
+可靠性保障：自动过滤非有限坐标与非有限时间戳、过滤离群零时间戳防 `uint32` `offset_time` 溢出；双雷达模式下若副雷达断流超过 `0.5 s`，自动降级发布主雷达单路点云，副雷达恢复后无缝切回双雷达同步融合。
 
 | 节点 | 可执行文件 | 作用 |
 | --- | --- | --- |
@@ -46,4 +48,4 @@ ros2 launch lidar_fusion merge.launch.py dual:=true use_sim_time:=true \
 ```
 
 `merge.launch.py` 接受 `params_file:=/abs/path.yaml`，默认用本包的 `config/example.yaml`。
-完整系统由 `bringup` include 该 launch，并传入 `bringup/config/common/lidar_fusion.yaml`。
+完整系统由 `nav_bringup/launch/navigation.launch.py` include 该 launch，并传入经 `bringup.configuration` 合成的 `lidar_fusion.yaml`。

@@ -56,9 +56,13 @@ void AutoMapper::integrate(const PointList& points_in_map, const Eigen::Vector3f
     const float dy_s = p.y() - sensor_in_map.y();
     if (dx_s * dx_s + dy_s * dy_s > max_r2) continue;
     if (use_roi && (p.x() < xmin || p.x() > xmax || p.y() < ymin || p.y() > ymax)) continue;
-    if (cells_.size() >= cfg_.max_voxels) continue;
 
-    auto& cell = cells_[toKey(p)];
+    // Look up existing voxels BEFORE enforcing max_voxels so already-mapped static walls
+    // still refresh last_hit_frame = cur_frame and cannot be eroded by Pass 2 at capacity.
+    const VoxelKey key = toKey(p);
+    auto it = cells_.find(key);
+    if (it == cells_.end() && cells_.size() >= cfg_.max_voxels) continue;
+    auto& cell = (it != cells_.end()) ? it->second : cells_[key];
     if (cell.hits < 50) {
       cell.sum += p;
       cell.hits += 1;

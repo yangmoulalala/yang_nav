@@ -1,13 +1,13 @@
 # yang_nav v2 系统、WebUI 与全链路断电安全归档配置模板
 
 ros:
-  localhost_only: true            # 使用纯共享内存 FastDDS（config/fastdds_shm.xml），零网络套接字隔离，兼顾实车双网卡与 WSL2 mirrored 模式
+  localhost_only: true            # 仅作历史说明：当前默认采用纯共享内存 FastDDS（config/fastdds_shm.xml）+ ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
   domain_id: 0
 
 web:
   host: "0.0.0.0"
   port: 8080
-  stream_fps: 10.0                # WebSocket 遥测与状态机推流帧率 (Hz)
+  stream_fps: 5.0                 # WebUI 遥测与状态机轮询刷新参考帧率 (Hz)
   default_control_locked: true    # 真车页面默认开启防误触操控锁
 
 logging:

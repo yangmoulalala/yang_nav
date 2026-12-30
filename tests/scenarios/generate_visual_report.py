@@ -61,16 +61,27 @@ def draw_terrain_bg(ax, terrain_dict, scenario_name):
         img[lab == 1] = [0.22, 0.28, 0.32]   # Wall
         img[lab == 7] = [0.25, 0.32, 0.71]   # Tunnel
         img[lab == 2] = [1.0, 0.60, 0.0]     # Slope
-        ax.imshow(img, origin='lower', extent=[ox, ox + w * res, oy, oy + h * res], alpha=0.85)
-        ax.set_xlim(-0.3, 12.3); ax.set_ylim(-0.3, 8.3)
+        x_hi = ox + w * res
+        y_hi = oy + h * res
+        ax.imshow(img, origin='lower', extent=[ox, x_hi, oy, y_hi], alpha=0.85)
+        ax.set_xlim(ox - 0.3, x_hi + 0.3); ax.set_ylim(oy - 0.3, y_hi + 0.3)
         if scenario_name == 'enemy_block_reroute':
-            for ey in (3.0, 4.0, 5.0):
-                ax.add_patch(patches.Circle((5.8, ey), 0.55, color='#d32f2f', alpha=0.75))
+            cx, cy = ox + 0.5 * (w * res), oy + 0.5 * (h * res)
+            if (w * res) < (h * res):  # 8x12m vertical self_field orientation
+                for ex in (cx - 1.0, cx, cx + 1.0):
+                    ax.add_patch(patches.Circle((ex, cy), 0.55, color='#d32f2f', alpha=0.75))
+            else:  # 12x8m horizontal orientation
+                for ey in (cy - 1.0, cy, cy + 1.0):
+                    ax.add_patch(patches.Circle((cx, ey), 0.55, color='#d32f2f', alpha=0.75))
 
 
 def main():
     out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else (REPO / 'tests' / 'reports' / 'phase2_sim')
-    terrain_path = REPO / 'maps' / 'cad_rmul' / 'terrain.bin'
+    terrain_path = Path(sys.argv[2]) if len(sys.argv) > 2 else (REPO / 'maps' / 'cad_rmul' / 'terrain.bin')
+    if not terrain_path.is_file():
+        fallback = REPO / 'maps' / 'rmul' / 'RMUL2027_3V3_V1.0.0_terrain' / 'terrain.bin'
+        if fallback.is_file():
+            terrain_path = fallback
     terrain_dict = read_terrain_bin(terrain_path) if terrain_path.is_file() else None
 
     scenarios = [
@@ -196,8 +207,21 @@ th{{background:#1e293b}}</style></head><body>
 <h2>3. Metrics Curves</h2><img src="metrics_curves.png">
 <h2>4. 40cm-Drift Tunnel Replay</h2><img src="replay.gif">
 </body></html>"""
-    (out_dir / 'report.html').write_text(html)
-    print(f'[report] Generated 4-piece visual report in {out_dir}')
+    summary = {}
+    for s in scenarios:
+        tr = traces[s]
+        if not tr:
+            continue
+        summary[s] = {
+            'frames': len(tr),
+            'final_goal_dist_m': round(float(tr[-1]['d_goal']), 4),
+            'max_mppi_ms': round(float(max(r['ms'] for r in tr)), 3),
+            'used_tunnel_duck': any(r['yaw_mode'] == 2 for r in tr),
+            'used_slope_lock': any(r['yaw_mode'] == 1 for r in tr),
+        }
+    (out_dir / 'summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
+    (out_dir / 'report.html').write_text(html, encoding='utf-8')
+    print(f'[report] Generated 4-piece visual report + summary.json in {out_dir}')
 
 
 if __name__ == '__main__':

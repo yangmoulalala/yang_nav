@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -25,16 +26,11 @@ struct MapPointView {
         return J * (*shared_pose_covariance) * J.transpose() + independent_covariance;
     }
 };
-/// 以单精度体素坐标和负向整数映射计算地图根键。
+/// 计算点所在体素的地图根键（对所有实数含负整数边界一致向下取整）。
 VoxelKey keyFor(const Vec3& point, double size) {
-    std::array<std::int64_t, 3> out;
-    for (int j = 0; j < 3; ++j) {
-        float q = point[j] / size;
-        if (q < 0)
-            q -= 1.;
-        out[j] = static_cast<std::int64_t>(q);
-    }
-    return {out[0], out[1], out[2]};
+    return {static_cast<std::int64_t>(std::floor(point[0] / size)),
+            static_cast<std::int64_t>(std::floor(point[1] / size)),
+            static_cast<std::int64_t>(std::floor(point[2] / size))};
 }
 }  // namespace
 struct VoxelMap::Impl {

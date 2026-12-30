@@ -84,7 +84,7 @@ def surfaces(cells, zs, ups, ncell, layers, eps=0.005):
                 found.append((z[i], np.inf))
             elif not up[j]:
                 found.append((z[i], z[j] - z[i]))
-        for k, (zz, cc) in enumerate(found[-layers:]):
+        for k, (zz, cc) in enumerate(found[:layers]):
             Z[k, cells[s]] = zz
             C[k, cells[s]] = cc
     return Z, C, top
@@ -199,14 +199,55 @@ def cloud_surface(points, p, log=print):
     zg, cl = np.full(w * h, np.nan), np.full(w * h, np.inf)
     last = ~same
     zg[key[last]] = z[last]
-    cand = np.nonzero((gap >= p.min_clear) & (support >= np.minimum(2, cnt[key])))[0]
-    _, first = np.unique(key[cand], return_index=True)
-    idx = cand[first]
+    strict_cand = np.nonzero((gap >= p.min_clear) & (support >= np.minimum(2, cnt[key])))[0]
+    _, first = np.unique(key[strict_cand], return_index=True)
+    idx = strict_cand[first]
     zg[key[idx]] = z[idx]
     cl[key[idx]] = gap[idx]
-    hm = zg.reshape(h, w).astype(np.float32)
-    hm, _ = fill_small_holes(hm, res, 0.3, int(0.5 / res ** 2))
+
+    # Rescue 5cm-voxelized tunnel floor cells (1 floor voxel + 1 roof voxel => cnt>=2, support==1):
+    # accept single-point floor candidates corroborated by >=2 neighbors in their 3x3 ring within 5cm.
+    # Isolated single-point stray noise under the floor has 0 corroborating neighbors and stays rejected.
+    single_cand = np.nonzero((gap >= p.min_clear) & (support == 1) & (cnt[key] >= 2))[0]
+    if single_cand.size > 0:
+        _, first_s = np.unique(key[single_cand], return_index=True)
+        s_idx = single_cand[first_s]
+        s_key = key[s_idx]
+        s_z = z[s_idx]
+        s_gap = gap[s_idx]
+        ref_z = np.full(w * h, np.nan, dtype=np.float64)
+        ref_z[key[idx]] = z[idx]
+        ref_z[s_key] = s_z
+        ref_2d = ref_z.reshape(h, w)
+        sr, sc = np.divmod(s_key, w)
+        nbr_matches = np.zeros(s_key.size, dtype=np.int32)
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                if dr == 0 and dc == 0:
+                    continue
+                nr = sr + dr
+                nc = sc + dc
+                inb = (nr >= 0) & (nr < h) & (nc >= 0) & (nc < w)
+                nz = np.full(s_key.size, np.nan, dtype=np.float64)
+                nz[inb] = ref_2d[nr[inb], nc[inb]]
+                nbr_matches += np.isfinite(nz) & (np.abs(nz - s_z) <= 0.05)
+        keep_single = (nbr_matches >= 2) & (~np.isfinite(cl[s_key]))
+        if keep_single.any():
+            zg[s_key[keep_single]] = s_z[keep_single]
+            cl[s_key[keep_single]] = s_gap[keep_single]
+
+    hm_raw = zg.reshape(h, w).astype(np.float32)
+    cl_2d = cl.reshape(h, w).astype(np.float32)
+    hm, filled_n = fill_small_holes(hm_raw, res, 0.3, int(0.5 / res ** 2))
+    if filled_n > 0:
+        filled_mask = (~np.isfinite(hm_raw)) & np.isfinite(hm)
+        fr, fc = np.nonzero(filled_mask)
+        for r, c in zip(fr, fc):
+            patch_cl = cl_2d[max(0, r - 1):min(h, r + 2), max(0, c - 1):min(w, c + 2)]
+            fin_cl = patch_cl[np.isfinite(patch_cl)]
+            if fin_cl.size >= 2:
+                cl_2d[r, c] = float(np.median(fin_cl))
     hm = bilateral(hm, 3, 0.03, 3.0)
     log('点云高程图 %d × %d @ %.3f m，%d 个点，有数据 %.1f %%，%d 格有顶棚'
-        % (w, h, res, len(q), 100.0 * np.isfinite(hm).mean(), int((cl < p.roof_height).sum())))
-    return Surface(hm, res, origin, cl.reshape(h, w).astype(np.float32))
+        % (w, h, res, len(q), 100.0 * np.isfinite(hm).mean(), int((cl_2d < p.roof_height).sum())))
+    return Surface(hm, res, origin, cl_2d)

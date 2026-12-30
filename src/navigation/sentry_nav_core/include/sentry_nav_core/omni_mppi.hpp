@@ -86,7 +86,7 @@ inline float effectiveSpinSweepRad(PassageMode mode, float spin_rate_radps, cons
 /// Standalone 50Hz C++20 Omni-MPPI controller:
 /// - Fixed-world frame (map) rollout & acceleration limits
 /// - Automatically runs 2-DOF (vx, vy) in FREE_CRUISE and 3-DOF (vx, vy, wr) in TUNNEL_DUCK/SLOPE_ALIGN
-/// - Queries conservative 3x3 disk cover on Signed ESDF
+/// - Queries conservative 20-disk flush-edge cover on Signed ESDF
 /// - Always injects 1 deterministic Pure-Pursuit seed trajectory (guaranteed never degenerate!)
 class OmniMppiController {
 public:

@@ -118,8 +118,8 @@ class PatrolTracker:
             dist = math.hypot(dx, dy)
 
             if len(self.waypoints) == 1:
-                if dist > 0.03:
-                    v_hold = min(max(0.5, eff_speed), dist * 2.0)
+                if eff_speed > 1e-4 and dist > 0.03:
+                    v_hold = min(eff_speed, dist * 2.0)
                     vx_w = v_hold * dx / dist
                     vy_w = v_hold * dy / dist
             else:
@@ -177,14 +177,21 @@ def main(argv=None):
             self._speed_scale = 1.0
             self._trackers = [PatrolTracker(s) for s in specs]
             self._poses = {}
+            self._pose_received = {}
             self._last_cmd = {}
             self._gz = GzNode()
             self._gz_pubs = {}
 
             for spec, tracker in zip(specs, self._trackers):
                 name = spec['name']
-                x0, y0 = spec['waypoints'][0]
-                self._poses[name] = ((x0, y0, tracker.target_z), (1.0, 0.0, 0.0, 0.0))
+                wps = spec['waypoints']
+                x0, y0 = wps[0]
+                yaw0 = math.atan2(wps[1][1] - y0, wps[1][0] - x0) if len(wps) >= 2 else 0.0
+                self._poses[name] = (
+                    (x0, y0, tracker.target_z),
+                    (math.cos(0.5 * yaw0), 0.0, 0.0, math.sin(0.5 * yaw0)),
+                )
+                self._pose_received[name] = False
                 self._gz_pubs[name] = self._gz.advertise(A.dyn_obs_cmd_topic(name), GzTwist)
                 self._subscribe_pose(name)
 
@@ -208,6 +215,7 @@ def main(argv=None):
                     return
                 with self._lock:
                     self._poses[name] = (pos, quat)
+                    self._pose_received[name] = True
 
             if not self._gz.subscribe(Pose, topic, _cb):
                 self.get_logger().warn('failed to subscribe to gz pose topic %s' % topic)
@@ -236,11 +244,15 @@ def main(argv=None):
                 paused = self._paused
                 speed_scale = self._speed_scale
                 poses_snap = dict(self._poses)
+                received_snap = dict(self._pose_received)
 
             status_items = []
             for tr in self._trackers:
                 pos, quat = poses_snap[tr.name]
-                lin_b, ang_b = tr.compute_body_twist(pos, quat, t_now, paused=paused, speed_scale=speed_scale)
+                if not received_snap.get(tr.name, False):
+                    lin_b, ang_b = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+                else:
+                    lin_b, ang_b = tr.compute_body_twist(pos, quat, t_now, paused=paused, speed_scale=speed_scale)
                 tw = GzTwist()
                 tw.linear.x, tw.linear.y, tw.linear.z = lin_b
                 tw.angular.x, tw.angular.y, tw.angular.z = ang_b

@@ -78,7 +78,10 @@ public:
               bool ingest_new_cloud = true,
               const Eigen::Isometry3d* T_odom_gimbal_cloud = nullptr,
               const Eigen::Vector3f& sensor_origin_in_gimbal = Eigen::Vector3f::Zero(),
-              bool allow_corridor_override = false);
+              bool allow_corridor_override = false,
+              float spin_sweep_rad = 0.0f);
+
+  bool usesPrior() const { return last_use_prior_; }
 
   int width() const { return width_; }
   int height() const { return height_; }
@@ -106,8 +109,8 @@ public:
   Eigen::Vector2f signedGradient(float x, float y) const;
 
   /// Conservative swept-square ESDF clearance:
-  /// - Free spinning (spin_sweep_rad >= pi/2): single circle d(x,y) - 0.420m
-  /// - Aligned: 3x3 uniform disk cover (9 disks, radius 0.140m) -> mathematically zero thin-pillar miss!
+  /// - Free spinning (spin_sweep_rad >= 1.45 rad): single circumscribed circle d(x,y) - 0.420m
+  /// - Aligned: 20 overlapping disks (16 perimeter r=0.060m + 4 interior r=0.145m) -> zero thin-pillar miss!
   float sweptSquareClearance(float x, float y, float yaw_base, float spin_sweep_rad) const;
 
   /// Cell traversal cost for Always-Plan A* (immutable static prior + dynamic + soft NO_GO + optimistic unknown).
@@ -240,6 +243,9 @@ private:
   // Lightweight dynamic obstacle cluster velocity tracker (for oncoming-robot predictive MPPI!)
   std::vector<MovingObstacle> moving_obstacles_;
   double last_track_s_ = -1.0;
+  double last_update_s_ = -1e9;
+  bool has_last_T_map_odom_ = false;
+  Eigen::Isometry3d last_T_map_odom_ = Eigen::Isometry3d::Identity();
 
   bool overhead_clear_now_ = true;
   bool overhead_saw_open_above_ = true;

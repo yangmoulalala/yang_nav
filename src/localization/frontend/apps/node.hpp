@@ -12,7 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#ifdef ZLIO_HAS_LIVOX_MSG
 #include <livox_ros_driver2/msg/custom_msg.hpp>
+#endif
 #include <localization_interfaces/msg/frontend_frame.hpp>
 #include <localization_interfaces/msg/frontend_odometry.hpp>
 #include <localization_interfaces/msg/frontend_session.hpp>
@@ -77,8 +79,10 @@ private:
     void onImu(sensor_msgs::msg::Imu::ConstSharedPtr message);
     /// 解码 PointCloud2 并转交输入队列。
     void onCloud(sensor_msgs::msg::PointCloud2::ConstSharedPtr message);
+#ifdef ZLIO_HAS_LIVOX_MSG
     /// 解码 Livox 原始回波并转交输入队列。
     void onLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message);
+#endif
     /// 关闭新准入并排空已接受输入。
     void requestStop();
     /// 锁存普通输入失败，取消待处理事件并禁止自动重试。
@@ -140,7 +144,9 @@ private:
     double max_valid_speed_mps_ = 5.0;
     double max_single_step_jump_m_ = 0.40;
     Vec3 last_valid_pos_ = Vec3::Zero();
+    Time last_valid_time_ = 0;
     bool has_last_valid_pos_ = false;
+    int consecutive_work_faults_ = 0;
     std::uint64_t epoch_ = 0, sequence_ = 0;
     localization_interfaces::ResetTransactionCache reset_cache_;
     std::mutex prediction_mutex_;
@@ -150,7 +156,9 @@ private:
 
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
+#ifdef ZLIO_HAS_LIVOX_MSG
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr livox_sub_;
+#endif
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_, posterior_pub_;
     rclcpp::Publisher<localization_interfaces::msg::FrontendFrame>::SharedPtr frame_pub_;
     rclcpp::Publisher<localization_interfaces::msg::FrontendOdometry>::SharedPtr prediction_pub_;

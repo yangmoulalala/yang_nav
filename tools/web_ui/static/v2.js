@@ -3,6 +3,16 @@
 const element = (id) => document.getElementById(id);
 let config = { maps: [], terrain: [], terrain_sources: [], terrain_references: { projects: [], models: [] } };
 let _noticeTimer = null;
+let _pollInFlight = false;
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function message(content, isError = false, persistent = false) {
   const box = element('notice');
@@ -366,7 +376,7 @@ function mapViewBounds() {
     }
   }
   const goal = lastState && lastState.navigation && lastState.navigation.goal;
-  if (goal && Number.isFinite(Number(goal.x)) && Number.isFinite(Number(goal.y))) {
+  if (goal && goal.has && Number.isFinite(Number(goal.x)) && Number.isFinite(Number(goal.y))) {
     const gx = Number(goal.x), gy = Number(goal.y);
     if (Math.abs(gx) <= 200 && Math.abs(gy) <= 200) {
       if (gx - 0.5 < minX) minX = gx - 0.5;
@@ -696,6 +706,8 @@ function updateBlocker(state) {
 }
 
 async function pollState() {
+  if (_pollInFlight) return;
+  _pollInFlight = true;
   try {
     const st = await apiGet('/api/v2/state');
     lastState = st;
@@ -855,7 +867,10 @@ async function pollState() {
     updateBlocker(st);
     drawOverviewMap(st);
     drawMatchCanvas(st);
-  } catch (e) {}
+  } catch (e) {
+  } finally {
+    _pollInFlight = false;
+  }
 }
 
 // ---- 系统控制与自动录包开关 ----
@@ -922,10 +937,16 @@ async function stopStack() {
 
 async function locAction(payload) {
   try {
-    await apiPost('/api/v2/loc/action', payload);
+    const r = await apiPost('/api/v2/loc/action', payload);
+    if (r && r.ok === false) {
+      message(r.error || '定位指令发送失败：ROS 2 桥接未连接', true);
+      return false;
+    }
     message('定位指令已发送');
+    return true;
   } catch (e) {
     message(e.message, true);
+    return false;
   }
 }
 
@@ -942,22 +963,28 @@ async function triggerMatchNow() {
 
 async function navAction(payload) {
   try {
-    await apiPost('/api/v2/nav/action', payload);
+    const r = await apiPost('/api/v2/nav/action', payload);
+    if (r && r.ok === false) {
+      message(r.error || '导航指令发送失败：ROS 2 桥接未连接', true);
+      return false;
+    }
+    return true;
   } catch (e) {
     message(e.message, true);
+    return false;
   }
 }
 
 async function toggleLock() {
   const next = !(lastState && lastState.control_locked);
-  await navAction({ action: 'set_lock', locked: next });
-  message(next ? '已开启紧急操控锁（暂停下发速度）' : '已解除操控锁，允许自主行驶');
+  const ok = await navAction({ action: 'set_lock', locked: next });
+  if (ok) message(next ? '已开启紧急操控锁（暂停下发速度）' : '已解除操控锁，允许自主行驶');
   pollState();
 }
 
 async function sendGoal(x, y) {
-  await navAction({ action: 'set_goal', x: Number(x), y: Number(y) });
-  message(`已下发目标点：(${Number(x).toFixed(2)} 米, ${Number(y).toFixed(2)} 米)`);
+  const ok = await navAction({ action: 'set_goal', x: Number(x), y: Number(y) });
+  if (ok) message(`已下发目标点：(${Number(x).toFixed(2)} 米, ${Number(y).toFixed(2)} 米)`);
 }
 
 async function sendGoalSpawn() {
@@ -1368,9 +1395,9 @@ async function refreshLogsAndReports() {
     ? (l.logs || []).map(x => {
         const tags = [];
         if (x.has_blackbox) tags.push('黑匣子日志');
-        if (x.has_bag) tags.push(`分段数据包(${x.bag_segments || 0}片)`);
+        if (x.has_bag) tags.push(`分段数据包(${Number(x.bag_segments || 0)}片)`);
         if (x.has_auto_map) tags.push('自动建图');
-        return `<div>会话 <strong>${x.name}</strong> · ${x.size_mb} MB${tags.length ? ' · ' + tags.join(' / ') : ''}</div>`;
+        return `<div>会话 <strong>${escapeHtml(x.name)}</strong> · ${escapeHtml(x.size_mb)} MB${tags.length ? ' · ' + escapeHtml(tags.join(' / ')) : ''}</div>`;
       }).join('')
     : '暂无运行日志记录';
 
@@ -1396,8 +1423,8 @@ async function refreshLogsAndReports() {
   for (const rep of (r.reports || [])) {
     for (const f of rep.files) {
       if (f.endsWith('.png') || f.endsWith('.gif')) {
-        const url = `/reports/${rep.name}/${f}?t=${Date.now()}`;
-        const title = `${nameZh[rep.name] || rep.name} / ${f}`;
+        const url = `/reports/${encodeURIComponent(rep.name)}/${encodeURIComponent(f)}?t=${Date.now()}`;
+        const title = escapeHtml(`${nameZh[rep.name] || rep.name} / ${f}`);
         g.innerHTML += `<div class="report-card"><div class="muted" style="margin-bottom:6px">${title}</div><a href="${url}" target="_blank"><img src="${url}" alt="${title}"></a></div>`;
       }
     }
@@ -1431,9 +1458,15 @@ function eventToWorld(canvas, e) {
 
 function bindPoseDragCanvas(canvas, alwaysPosePick) {
   if (!canvas) return;
+  let goalDownOnCanvas = false;
+
   canvas.addEventListener('mousedown', e => {
     if (e.button !== 0) return;
-    if (!alwaysPosePick && !posePickMode) return;
+    if (!alwaysPosePick && !posePickMode) {
+      goalDownOnCanvas = true;
+      return;
+    }
+    goalDownOnCanvas = false;
     const [wx, wy] = eventToWorld(canvas, e);
     const [minX, maxX, minY, maxY] = mapViewBounds();
     if (wx < minX - 0.5 || wx > maxX + 0.5 || wy < minY - 0.5 || wy > maxY + 0.5) return;
@@ -1469,6 +1502,7 @@ function bindPoseDragCanvas(canvas, alwaysPosePick) {
     if (poseDrag && poseDrag.canvasId === canvas.id) {
       const d = poseDrag;
       poseDrag = null;
+      goalDownOnCanvas = false;
       if (posePickMode && !alwaysPosePick) {
         posePickMode = false;
         updatePosePickUi();
@@ -1480,10 +1514,22 @@ function bindPoseDragCanvas(canvas, alwaysPosePick) {
       }
       return;
     }
-    if (!alwaysPosePick && !posePickMode) {
+    if (!alwaysPosePick && !posePickMode && goalDownOnCanvas) {
+      goalDownOnCanvas = false;
       const [wx, wy] = eventToWorld(canvas, e);
       const [minX, maxX, minY, maxY] = mapViewBounds();
       if (wx >= minX && wx <= maxX && wy >= minY && wy <= maxY) sendGoal(wx, wy);
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    goalDownOnCanvas = false;
+    if (poseDrag && poseDrag.canvasId === canvas.id) {
+      poseDrag = null;
+      if (lastState) {
+        drawOverviewMap(lastState);
+        drawMatchCanvas(lastState);
+      }
     }
   });
 }

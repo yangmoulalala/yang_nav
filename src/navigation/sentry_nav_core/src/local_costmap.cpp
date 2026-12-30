@@ -140,6 +140,9 @@ void LocalCostmap::configure(const CostmapConfig& cfg) {
   last_use_prior_ = true;
   moving_obstacles_.clear();
   last_track_s_ = -1.0;
+  last_update_s_ = -1e9;
+  has_last_T_map_odom_ = false;
+  last_T_map_odom_ = Eigen::Isometry3d::Identity();
 
   // Continuous odom-frame dynamic cache (64m x 64m @ 0.05m -> covers full 28m RMUC from any spawn!)
   odom_origin_x_ = -32.0f;
@@ -630,6 +633,15 @@ void LocalCostmap::rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, 
 }
 
 void LocalCostmap::updateMovingObstacleTracks(double now_s, const Eigen::Vector2f& robot_xy) {
+  if (last_track_s_ > 0.0 && now_s < last_track_s_ - 1e-4) {
+    moving_obstacles_.clear();
+    last_track_s_ = -1.0;
+  }
+  const double dt_pre = (last_track_s_ > 0.0) ? (now_s - last_track_s_) : 0.0;
+  if (last_track_s_ > 0.0 && dt_pre >= 0.0 && dt_pre < 0.04) {
+    // Skip redundant clustering on alternating 20ms ticks (25Hz tracker matches velocity update cadence).
+    return;
+  }
   // Fast connected-component clustering on dyn_occ_ within +-5.5m of robot (< 0.08ms)
   const int r_cells = static_cast<int>(std::ceil(5.5f / res_));
   int rc = 0, rr = 0;
@@ -748,8 +760,42 @@ void LocalCostmap::update(double now_s,
                           bool ingest_new_cloud,
                           const Eigen::Isometry3d* T_odom_gimbal_cloud,
                           const Eigen::Vector3f& sensor_origin_in_gimbal,
-                          bool allow_corridor_override) {
+                          bool allow_corridor_override,
+                          float spin_sweep_rad) {
   if (width_ <= 0 || height_ <= 0) return;
+
+  // Handle backward clock rewind (e.g. bag replay --loop or Gazebo reset) cleanly so TTLs never freeze!
+  if (last_update_s_ > -1e8 && now_s < last_update_s_ - 1e-4) {
+    std::fill(odom_dyn_.begin(), odom_dyn_.end(), OdomDynCell{});
+    std::fill(odom_cleared_s_.begin(), odom_cleared_s_.end(), -1e9);
+    std::fill(prior_clear_state_.begin(), prior_clear_state_.end(), PriorClearState{});
+    std::fill(confirmed_prior_cleared_.begin(), confirmed_prior_cleared_.end(), 0);
+    std::fill(prev_confirmed_prior_cleared_.begin(), prev_confirmed_prior_cleared_.end(), 0);
+    has_confirmed_prior_clear_ = false;
+    moving_obstacles_.clear();
+    last_track_s_ = -1.0;
+    tactical_mask_.clearAll();
+    esdf_cache_valid_ = false;
+  }
+  last_update_s_ = now_s;
+
+  // Detect discontinuous T_map_odom jump (ZLIO epoch re-anchor or startup TF arrival) and flush stale odom-frame
+  // dynamic cells so old obstacles never teleport/rotate across the arena!
+  if (has_last_T_map_odom_) {
+    const Eigen::Isometry3d delta = last_T_map_odom_.inverse() * T_map_odom;
+    const double d_trans = delta.translation().norm();
+    const double trace_clamp = std::clamp(0.5 * (delta.linear().trace() - 1.0), -1.0, 1.0);
+    const double d_rot = std::acos(trace_clamp);
+    if (d_trans > 1.5 || d_rot > 0.5) {
+      std::fill(odom_dyn_.begin(), odom_dyn_.end(), OdomDynCell{});
+      std::fill(odom_cleared_s_.begin(), odom_cleared_s_.end(), -1e9);
+      moving_obstacles_.clear();
+      last_track_s_ = -1.0;
+      esdf_cache_valid_ = false;
+    }
+  }
+  last_T_map_odom_ = T_map_odom;
+  has_last_T_map_odom_ = true;
 
   last_use_prior_ = (use_prior && prior_terrain && !prior_terrain->empty());
   rebuildStaticCacheIfNeeded(prior_terrain, use_prior);
@@ -790,6 +836,12 @@ void LocalCostmap::update(double now_s,
       last_use_prior_ ? static_cast<double>(cfg_.obstacle_ttl_s)
                       : static_cast<double>(std::max(cfg_.obstacle_ttl_s, cfg_.no_prior_obstacle_ttl_s));
   const float half_self = 0.5f * cfg_.chassis_width_m + cfg_.self_filter_margin_m;
+  // When free-spinning (e.g. 120 RPM in FREE_CRUISE), intra-scan base rotation sweeps corners out to R_circ:
+  // expand self-filter to circumscribed circle (R_circ + margin) so own chassis corners never leak as ghost obstacles,
+  // while keeping the tight aligned square during TUNNEL_DUCK/SLOPE_ALIGN so 0.80m tunnel walls are never clipped!
+  const float r_self_circ = 0.5f * std::sqrt(2.0f) * cfg_.chassis_width_m + cfg_.self_filter_margin_m;
+  const float r_self_circ2 = r_self_circ * r_self_circ;
+  const bool use_circular_self_filter = (spin_sweep_rad >= 0.45f) && !ducked && !allow_corridor_override;
   const float cb = static_cast<float>(std::cos(-yaw_base_map));
   const float sb = static_cast<float>(std::sin(-yaw_base_map));
 
@@ -820,6 +872,12 @@ void LocalCostmap::update(double now_s,
     };
     std::vector<FrameHit> frame_hits;
     frame_hits.reserve(512);
+    // Lightweight angular deduplication for 3D ray-clearing (360 azimuth x 8 elevation bins) so dense
+    // 20k-point MID-360 scans never blow the 50Hz budget while preserving full 360-deg clearing coverage!
+    constexpr int kAzBins = 360;
+    constexpr int kElBins = 8;
+    std::vector<float> ray_bin_max_dist(static_cast<size_t>(kAzBins * kElBins), 0.0f);
+    const bool dedup_rays = (cloud_in_gimbal.size() > 1600);
 
     for (const auto& pg : cloud_in_gimbal) {
       if (!pg.allFinite()) continue;
@@ -832,8 +890,12 @@ void LocalCostmap::update(double now_s,
       const float by = sb * dxm + cb * dym;
       const float r2_xy = dxm * dxm + dym * dym;
 
-      // Rectangular body self-filter FIRST so self-chassis occlusions never create ghost obstacles or false overhead hits
-      if (std::abs(bx) <= half_self && std::abs(by) <= half_self) continue;
+      // Body self-filter FIRST so self-chassis occlusions never create ghost obstacles or false overhead hits
+      if (use_circular_self_filter) {
+        if (r2_xy <= r_self_circ2) continue;
+      } else {
+        if (std::abs(bx) <= half_self && std::abs(by) <= half_self) continue;
+      }
 
       float zg = local_floor_z;
       TerrainLabel pt_lab = TERRAIN_UNKNOWN;
@@ -857,12 +919,31 @@ void LocalCostmap::update(double now_s,
       }
 
       // 1c. 3D ray height-checked clearing from TRUE LiDAR optical center (Fix #19 + 2.5D slope compensation:
-      // only clears cells if ray 3D height above local terrain floor passes through obstacle band!)
+      // march up to near_override_radius_m even when the ray terminates on a far wall > 4.5m away!)
       const float dist_xy = std::sqrt(r2_xy);
       const float rdx_m = pm.x() - ray_origin_map.x();
       const float rdy_m = pm.y() - ray_origin_map.y();
       const float ray_dist_xy = std::hypot(rdx_m, rdy_m);
-      if (ray_dist_xy > 0.30f && ray_dist_xy < cfg_.near_override_radius_m + 1.5f) {
+      bool do_ray_clear = (ray_dist_xy > 0.30f && ray_dist_xy < 30.0f);
+      if (do_ray_clear && dedup_rays) {
+        const float az = std::atan2(rdy_m, rdx_m);
+        const int az_i = std::clamp(static_cast<int>(std::floor((az + static_cast<float>(M_PI)) *
+                                    (static_cast<float>(kAzBins) / (2.0f * static_cast<float>(M_PI))))),
+                                    0, kAzBins - 1);
+        const float dz_ray = pm.z() - ray_origin_map.z();
+        const float el = std::atan2(dz_ray, ray_dist_xy);
+        const int el_i = std::clamp(static_cast<int>(std::floor((el + 0.35f) *
+                                    (static_cast<float>(kElBins) / 0.70f))),
+                                    0, kElBins - 1);
+        const size_t bidx = static_cast<size_t>(el_i) * kAzBins + static_cast<size_t>(az_i);
+        const float eff_reach = std::min(ray_dist_xy, cfg_.near_override_radius_m + res_);
+        if (eff_reach <= ray_bin_max_dist[bidx] + 0.02f) {
+          do_ray_clear = false;
+        } else {
+          ray_bin_max_dist[bidx] = eff_reach;
+        }
+      }
+      if (do_ray_clear) {
         const float step = res_ * 0.65f;
         const float max_d_dyn = std::min(ray_dist_xy - res_ * 1.5f, cfg_.near_override_radius_m);
         // Allow prior-wall ray clearing up to 0.75*res (3.75cm) before the real hit so 8-12cm drifted
@@ -1014,12 +1095,14 @@ void LocalCostmap::update(double now_s,
       int oc = 0, orow = 0;
       if (odomToCell(p_odom.x(), p_odom.y(), oc, orow)) {
         const size_t oidx = static_cast<size_t>(orow) * odom_w_ + oc;
-        if (now_s - odom_dyn_[oidx].last_hit_s <= eff_obstacle_ttl_s) {
+        if (now_s >= odom_dyn_[oidx].last_hit_s &&
+            now_s - odom_dyn_[oidx].last_hit_s <= eff_obstacle_ttl_s) {
           d_occ = 1;
         }
-        if (s_occ && now_s - odom_cleared_s_[oidx] <= cfg_.obstacle_ttl_s) {
+        if (s_occ && now_s >= odom_cleared_s_[oidx] &&
+            now_s - odom_cleared_s_[oidx] <= cfg_.obstacle_ttl_s) {
           ray_cleared = true;
-          if (now_s - odom_cleared_s_[oidx] <= 0.35) {
+          if (std::abs(now_s - odom_cleared_s_[oidx]) <= 1e-6) {
             fresh_ray_clear = true;
           }
         }

@@ -7,7 +7,7 @@ Unitree L2（云台上、朝后）**，可选单雷达或双雷达。仿真与�
 ```
 MID-360 点云 ─┐
               ├─ lidar_fusion (message_filters 同步 + tf2 外参 + 逐点时间) ─ /lidar/points ─┐
-L2 点云 ──────┘ (dual 时)                                                                   ├─ zlio_node ─ backend_node
+L2 点云 ──────┘ (dual 时，副雷达断流 >0.5s 自动回退单主雷达)                                  ├─ zlio (component) ─ pnav_localizer (component)
 MID-360 内置 IMU ───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -18,7 +18,7 @@ MID-360 内置 IMU ────────────────────�
 | 包 | 来源 | 作用 |
 | --- | --- | --- |
 | `frontend` | 上游 | ZLIO 激光惯性里程计（`zlio_node`），输出观测与高频预测；组合启动关闭其 TF 发布 |
-| `backend` | 上游 | 因子图后端：建图、回环、先验地图定位；组合启动成对发布两条动态 TF；局中用 UWB 或同代里程计预测作局部恢复先验 |
+| `backend` | 上游（历史保留） | 旧版因子图后端，不再由 v2 主导航栈加载，仅保留供 `offline_mapping_optimizer` 与参数测试兼容 |
 | `localization_interfaces` | 上游 | 前后端消息与重置服务 |
 | `livox_ros_driver2` | 上游 | 真车 MID-360 驱动 |
 | `lidar_fusion` | 新增 | 单/双雷达合并为一路带 `offset_time` 的 PointCloud2 |
@@ -105,25 +105,21 @@ UWB 天线固定于底盘时，缺少关节反馈也无法用固定云台杆臂�
 真车通过 `bash cli.sh run-nav mode:=real`（即 `nav_bringup/launch/navigation.launch.py mode:=real`）启动 `robot_state_publisher`、`lidar_fusion`、`zlio`、`pnav_localizer`、`sentry_nav_core` 与 `chassis_comm`（参数见 `config/hardware.yaml` 与 `config/navigation.yaml`）。
 
 - MID-360：`livox_ros_driver2`，参数在 `bringup/config/real/livox_driver.yaml`（`xfer_format=0` PointCloud2，`frame_id: mid360_link`，无需别名 TF）。
-  **雷达与主机 IP 改 `bringup/config/real/MID360_config.json`**，不要改驱动包里的那份。
-- L2：宇树 `unilidar_sdk2`（需另行安装）；其 launch 不归本仓库管，故保留 `l2_frame` → `l2_link` 的恒等静态 TF。
+  **雷达与主机 IP 统一在 `config/hardware.yaml` 修改**（`navigation.launch.py` 在 `mode:=real` 启动时自动以 `bringup/config/real/MID360_config.json` 为模板注入本机 IP，无需手改驱动包内 JSON）。
+- L2：宇树 `unilidar_sdk2`（需另行安装）；`navigation.launch.py` 在 `lidar:=dual` 时发布 `l2_link → unilidar_lidar` 恒等静态 TF。
 - IMU：MID-360 内置 IMU，`imu_acceleration_scale=9.81`，外参是 URDF 中 `mid360_imu_link` 的 Livox 出厂值。
 - TF：启动 `robot_state_publisher`，根为 `gimbal_nav`，只发布可观测的固定云台子树；不启动默认零关节发布器。
-  接通真实关节反馈后，应另行恢复有依据的物理底盘 TF；普通 X/Y 仍应保持云台参考。
-- 后端：`bringup/config/common/backend.yaml`；单雷达仅叠加 `config/single_lidar.yaml`。
-  真车默认 `uwb.enabled: false`，`SUSPECT`/`LOST` 在同代里程计预测附近尝试局部恢复；没有同代可信锚或漂移超出局部范围时，停稳并停止导航后可调用 `/backend_node/global_relocalize`。
-  接入裁判系统 UWB 后可启用，并按 `backend/docs/parameters.md` 的 `uwb` 小节标定。
+- v2 匹配与自动建图后端：`pnav_localization`（参数由 `config/navigation.yaml` 统一管理，详见 [pnav_localization/README.md](pnav_localization/README.md)），不再使用旧版 `backend_node` 的 `SUSPECT/LOST` 冻结机制。
 
 **以下取值未在真车验证（本机无硬件），上车先核对**，改启动参数或 yaml 即可，不用改代码：
 
 | 位置 | 参数 / 键 | 当前值 | 核对方法 |
 | --- | --- | --- | --- |
-| launch 参数 | `mid360_topic` / `imu_topic` | `/livox/lidar` / `/livox/imu` | `ros2 topic list` |
-| `config/real/MID360_config.json` | 雷达 / 主机 IP | 见当前 JSON | 按车上网络修改 |
+| `config/hardware.yaml` | `lidar.devices[0].host_ip` / `lidar_ip` | `192.168.10.50` / `192.168.10.145` | 按车上实际网段修改 |
+| launch 参数 | `lidar`（`auto\|single\|dual`） | `auto`（读 `config/hardware.yaml`） | `ros2 topic list` 检查 `/livox/lidar` 与 `/livox/imu` |
 | 云台参考 | `gimbal_yaw_offset` | 0（名义安装方向，非实测标定） | 核对 MCU +X/+Y 与雷达安装轴向；不要用关节零值替代 |
 | `config/common/lidar_fusion.yaml` | `primary.time_field` / `primary.time_scale` / `primary.time_absolute` | `timestamp` / `1.0e-9` / `true` | `ros2 topic echo --once /livox/lidar --field fields`，看 `timestamp` 是绝对时间还是帧内偏移 |
-| launch 参数 | `l2_topic` / `l2_frame` | `/unilidar/cloud` / `unilidar_lidar` | 同上 |
-| `config/common/lidar_fusion.yaml` | `secondary.time_field` / `secondary.time_scale` / `secondary.time_absolute` | `time` / `1.0` / `false` | 同上 |
+| `config/common/lidar_fusion.yaml` | `secondary.time_field` / `secondary.time_scale` / `secondary.time_absolute` | `time` / `1.0` / `false` | 双雷达时核对 `/unilidar/cloud` 字段 |
 
 逐点时间写错会让 ZLIO 去畸变出错甚至发散，务必确认。
 
@@ -172,4 +168,4 @@ ros2 launch bringup calibration.launch.py platform:=real output_file:=/abs/lidar
 
 ## 模块参考
 
-前端初始化与参数见[前端](frontend/README.md)和[前端参数](frontend/docs/parameters.md)。地图保存与重置服务见[后端](backend/README.md)，恢复状态与阈值见[后端参数](backend/docs/parameters.md)。
+前端初始化与参数见[前端](frontend/README.md)和[前端参数](frontend/docs/parameters.md)。v2 轻量低空匹配与自动建图见 [pnav_localization](pnav_localization/README.md)。历史因子图后端参考见[后端](backend/README.md)与[后端参数](backend/docs/parameters.md)。

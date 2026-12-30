@@ -239,7 +239,8 @@ class ExportConfig:
     terrain_cost: float = 10.0
     approach_dist: float = 0.6
     direction_split_deg: float = 20.0
-    speed_limits: dict = field(default_factory=lambda: {'tunnel': 35, 'slope': 60})
+    tunnel_trigger_margin_m: float = 1.0
+    speed_limits: dict = field(default_factory=lambda: {'tunnel': 35, 'slope': 60, 'undulation': 50})
 
 
 def export(m, out, cfg, *, source, metadata=None):
@@ -261,15 +262,21 @@ def export(m, out, cfg, *, source, metadata=None):
         write_prior_low_pcd_from_terrain,
         write_terrain_bin,
     )
-    write_terrain_bin(out / 'terrain.bin', m, tunnel_trigger_margin_m=1.0)
+    write_terrain_bin(out / 'terrain.bin', m, tunnel_trigger_margin_m=cfg.tunnel_trigger_margin_m)
     prior_pcd_out = out / 'prior_low.pcd'
     src_path = Path(str(source)) if source else None
+    source_transform = m.extra.get('source_transform') if isinstance(m.extra, dict) else None
+    has_non_identity_tf = isinstance(source_transform, dict) and (
+        abs(float(source_transform.get('tx', 0.0))) > 1e-6
+        or abs(float(source_transform.get('ty', 0.0))) > 1e-6
+        or abs(float(source_transform.get('yaw_deg', 0.0))) > 1e-6
+    )
     src_is_same_prior = (
         src_path is not None and src_path.is_file() and prior_pcd_out.is_file()
         and src_path.resolve() == prior_pcd_out.resolve()
+        and not has_non_identity_tf
     )
     if not src_is_same_prior:
-        source_transform = m.extra.get('source_transform') if isinstance(m.extra, dict) else None
         wrote_prior = False
         if src_path is not None and src_path.is_file() and src_path.suffix.lower() in SUFFIXES:
             try:
@@ -376,6 +383,9 @@ def build_parser():
     ap.add_argument('--direction-split-deg', type=float, default=defaults.direction_split_deg,
                     help='cut a label region where adjacent cells point further apart (multi-direction slope: '
                          'one zone per face). 180 disables the cut')
+    ap.add_argument('--tunnel-trigger-margin', dest='tunnel_trigger_margin_m', type=float,
+                    default=defaults.tunnel_trigger_margin_m,
+                    help='tunnel trigger dilation margin in metres (written to terrain.bin)')
     return ap
 
 

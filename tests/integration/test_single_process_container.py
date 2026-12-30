@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Closed-loop integration test in REAL Gazebo Harmonic 3D physics:
 boots Gazebo + lidar_fusion + ZLIO + pnav_localizer + sentry_nav_core + chassis_sim + auto MCAP bag,
-sends goal (10.5, 6.8) across RMUL field (the exact goal from user's failed run!),
-and verifies GREEN localization, low false obs_dyn, smooth cross-field progress / arrival.
+sends goals (1.20, 5.50) -> (1.20, 10.50) through RMUL tunnel #1 in 8x12m self_field coordinates,
+and verifies GREEN localization, low false obs_dyn, wall-goal projection, and emergency lock brake.
 """
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def main() -> int:
         goal_sent_t = 0.0
         last_log_t = 0.0
         saw_duck = False
-        max_x_reached = 0.0
+        max_y_reached = 0.0
         arrived = False
         false_reroutes = 0
         max_obs_dyn = 0
@@ -98,7 +98,7 @@ def main() -> int:
             pos = nav_cur.get("pos") or {}
             px = float(pos.get("x", 0.0))
             py = float(pos.get("y", 0.0))
-            max_x_reached = max(max_x_reached, py)
+            max_y_reached = max(max_y_reached, py)
             if nav_cur.get("passage_mode") == "TUNNEL_DUCK":
                 saw_duck = True
             if goal_sent:
@@ -193,7 +193,7 @@ def main() -> int:
         bag_dir_ok = (tmp_session / "bag").is_dir()
 
         print(
-            f"[SUMMARY] arrived={arrived} max_x={max_x_reached:.2f}m saw_duck={saw_duck} "
+            f"[SUMMARY] arrived={arrived} max_y={max_y_reached:.2f}m saw_duck={saw_duck} "
             f"false_reroutes={false_reroutes} max_obs_dyn={max_obs_dyn} "
             f"wall_settled={wall_settled} wall_escapes={wall_escape_frames} "
             f"lock_pause_ok={lock_pause_ok} lock_coast={lock_coast_m:.3f}m post_drift={post_brake_drift_m:.3f}m "

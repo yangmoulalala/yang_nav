@@ -37,6 +37,9 @@ def ground_evidence(points, base, ground_offset, config, resolution, radius, ray
     points = points[np.isfinite(points).all(axis=1) &
                     (np.abs(points[:, :2] - base[:2]) <= radius).all(axis=1)]
     cells = np.floor(points[:, :2] / resolution).astype(np.int64) - corner
+    inb = (cells[:, 0] >= 0) & (cells[:, 0] < size) & (cells[:, 1] >= 0) & (cells[:, 1] < size)
+    points = points[inb]
+    cells = cells[inb]
     height = points[:, 2] - (base[2] - ground_offset)
     floor = np.abs(height) <= config.ground_tolerance
     contested = ~floor & (height <= config.max_height)

@@ -436,23 +436,6 @@ def rmuc_arena_model_xml(w, indent):
     w(indent, '</model>')
 
 
-def custom_room_arena_model_xml(w, indent):
-    """Static asymmetric indoor laboratory / corridor test room (no official prior map)."""
-    w(indent, '<model name="custom_room">')
-    w(indent + 2, '<static>true</static>')
-    w(indent + 2, '<pose>0 0 0 0 0 0</pose>')
-    w(indent + 2, '<link name="arena">')
-    inertial_xml(w, indent + 4, 1.0, 1.0, 1.0, 1.0)
-    for entry in A.CUSTOM_ROOM_BOXES:
-        name, _mn, _size, rgba = entry
-        centre, size = A.box_center(entry)
-        box_xml(w, indent + 4, centre, size, rgba, '%s_visual' % name)
-        box_xml(w, indent + 4, centre, size, (0, 0, 0, 1), '%s_collision' % name,
-                collision=True, mu=A.box_mu(name))
-    w(indent + 2, '</link>')
-    w(indent, '</model>')
-
-
 # --------------------------------------------------------------------------- omni wheels
 # gz MecanumDrive wheel speeds, as signs of (vx, vy, wz):
 #   front_left = vx - vy - L*wz    front_right = vx + vy + L*wz

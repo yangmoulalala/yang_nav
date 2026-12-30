@@ -61,6 +61,14 @@ def main():
         pts, args.length, args.width, args.z_min, args.z_max,
         voxel_m=args.voxel, center_x=args.center_x, center_y=args.center_y,
     )
+    if len(stitched) == 0:
+        print(
+            f'[stitch_half_field] ERROR: 0 points remained after ROI/Z filter '
+            f'(in={len(pts)} pts, length={args.length}m, width={args.width}m, '
+            f'z=[{args.z_min}, {args.z_max}]m)',
+            file=sys.stderr,
+        )
+        sys.exit(1)
     write_pcd_binary(Path(args.out_pcd), stitched)
     print(f'[stitch_half_field] {len(pts)} -> {len(stitched)} pts -> {args.out_pcd}')
 

@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .terrain import TerrainEditor, preview_archive
 from .v2_bridge import (
+    MAPS_DIR,
     REPORTS_DIR,
     WORKSPACE,
     RosV2Bridge,
@@ -40,6 +41,12 @@ from .v2_bridge import (
 
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
 _CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+_MAX_JSON_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
+
+
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def _finite_json(value):
@@ -97,6 +104,8 @@ class V2RequestHandler(BaseHTTPRequestHandler):
         n = int(self.headers.get('Content-Length', '0') or '0')
         if n <= 0:
             return {}
+        if n > _MAX_JSON_BODY_BYTES:
+            raise ValueError(f'请求体过大（超过 {_MAX_JSON_BODY_BYTES // (1024 * 1024)} MiB 限制）')
         def _reject_nonfinite(tok: str):
             raise ValueError(f'请求包含非法数值: {tok}')
         obj = json.loads(self.rfile.read(n).decode('utf-8'), parse_constant=_reject_nonfinite)
@@ -136,17 +145,20 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 return self.send_bytes(200, 'application/zip', export_diag_zip(sec), 'yang_nav_diag.zip')
             if route == '/api/v2/prior_preview':
                 arena = get_nav_arena()
-                mdir = WORKSPACE / arena['prior_map_dir']
-                p = mdir / 'prior_low.pcd'
-                if not p.is_file():
-                    p = mdir / 'map.pcd'
+                mdir = (WORKSPACE / arena['prior_map_dir']).resolve()
                 pts = []
-                if p.is_file():
-                    sys.path.insert(0, str(WORKSPACE / 'src' / 'navigation' / 'nav_terrain'))
-                    from nav_terrain.point_cloud import read_pcd
-                    arr = read_pcd(p)
-                    step = max(1, len(arr) // 1800)
-                    pts = [[round(float(x), 3), round(float(y), 3)] for x, y in arr[::step, :2]]
+                if _is_under_workspace(mdir) and mdir.is_dir():
+                    p = mdir / 'prior_low.pcd'
+                    if not p.is_file():
+                        p = mdir / 'map.pcd'
+                    if p.is_file() and _is_under_workspace(p):
+                        nav_terrain_src = str(WORKSPACE / 'src' / 'navigation' / 'nav_terrain')
+                        if nav_terrain_src not in sys.path:
+                            sys.path.insert(0, nav_terrain_src)
+                        from nav_terrain.point_cloud import read_pcd
+                        arr = read_pcd(p)
+                        step = max(1, len(arr) // 1800)
+                        pts = [[round(float(x), 3), round(float(y), 3)] for x, y in arr[::step, :2]]
                 return self.send_json(200, {
                     'points': pts,
                     'length_m': arena['length_m'],
@@ -309,25 +321,40 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                     raise ValueError('请填写输入与输出点云路径')
                 in_path = (WORKSPACE / in_pcd).resolve()
                 out_path = (WORKSPACE / out_pcd).resolve()
+                maps_root = MAPS_DIR.resolve()
                 if not _is_under_workspace(in_path) or not in_path.is_file():
                     raise ValueError(f'输入点云不存在: {in_pcd}')
-                if not _is_under_workspace(out_path):
-                    raise ValueError('输出路径必须位于工作区内')
-                length = str(float(body.get('length', 8.0)))
-                width = str(float(body.get('width', 12.0)))
+                if not out_path.is_relative_to(maps_root) or out_path.suffix.lower() != '.pcd':
+                    raise ValueError('输出点云必须位于工作区 maps/ 目录下且以 .pcd 结尾')
+                length = float(body.get('length', 8.0))
+                width = float(body.get('width', 12.0))
+                if not (math.isfinite(length) and math.isfinite(width) and 1.0 <= length <= 100.0 and 1.0 <= width <= 100.0):
+                    raise ValueError('场地长宽必须在 1.0 ~ 100.0 米之间')
                 cmd = [
-                    'python3', str(WORKSPACE / 'tools' / 'cad_map' / 'stitch_half_field.py'),
-                    '--in-pcd', str(in_path), '--out-pcd', str(out_path), '--length', length, '--width', width,
+                    sys.executable, str(WORKSPACE / 'tools' / 'cad_map' / 'stitch_half_field.py'),
+                    '--in-pcd', str(in_path), '--out-pcd', str(out_path),
+                    '--length', f'{length:.4f}', '--width', f'{width:.4f}',
                 ]
-                ov = load_terrain_overlay()
-                if 'origin_x' in ov and 'origin_y' in ov and 'span_x' in ov and 'span_y' in ov:
-                    cx = float(ov['origin_x']) + 0.5 * float(ov['span_x'])
-                    cy = float(ov['origin_y']) + 0.5 * float(ov['span_y'])
+                # Only use active terrain overlay center if caller explicitly matches the active map directory
+                # (prevents stitching an RMUC 28x16m map around RMUL's 4x6m center!).
+                if body.get('center_x') is not None and body.get('center_y') is not None:
+                    cx = float(body['center_x'])
+                    cy = float(body['center_y'])
                     cmd.extend(['--center-x', f'{cx:.4f}', '--center-y', f'{cy:.4f}'])
+                else:
+                    ov = load_terrain_overlay()
+                    active_dir = (WORKSPACE / str(ov.get('prior_map_dir', ''))).resolve()
+                    if (in_path.parent == active_dir and 'origin_x' in ov and 'origin_y' in ov
+                            and 'span_x' in ov and 'span_y' in ov
+                            and abs(float(ov['span_x']) - length) <= 1.0
+                            and abs(float(ov['span_y']) - width) <= 1.0):
+                        cx = float(ov['origin_x']) + 0.5 * float(ov['span_x'])
+                        cy = float(ov['origin_y']) + 0.5 * float(ov['span_y'])
+                        cmd.extend(['--center-x', f'{cx:.4f}', '--center-y', f'{cy:.4f}'])
                 out = subprocess.check_output(
-                    cmd, cwd=str(WORKSPACE), text=True, stderr=subprocess.STDOUT,
+                    cmd, cwd=str(WORKSPACE), text=True, stderr=subprocess.STDOUT, timeout=120,
                 )
-                return self.send_json(200, {'ok': True, 'output': out.strip(), 'out_pcd': out_pcd})
+                return self.send_json(200, {'ok': True, 'output': out.strip(), 'out_pcd': str(out_path.relative_to(WORKSPACE))})
             return self.send_json(404, {'error': f'未知接口: {route}'})
         except _CLIENT_DISCONNECT_ERRORS:
             return
@@ -335,23 +362,37 @@ class V2RequestHandler(BaseHTTPRequestHandler):
             return self.send_json(400, {'error': str(exc)})
 
 
+def _read_web_defaults() -> tuple[str, int]:
+    try:
+        import yaml
+        cfg = yaml.safe_load(load_config_text('system')) or {}
+        web = cfg.get('web') or {}
+        host = str(web.get('host', '0.0.0.0') or '0.0.0.0').strip()
+        port = int(web.get('port', 8080))
+        if 1 <= port <= 65535:
+            return host, port
+    except Exception:
+        pass
+    return '0.0.0.0', 8080
+
+
 def main(argv=None) -> int:
+    def_host, def_port = _read_web_defaults()
     ap = argparse.ArgumentParser(description='yang_nav v2 全中文响应式 WebUI')
-    ap.add_argument('--host', default='0.0.0.0')
-    ap.add_argument('--port', type=int, default=8080)
+    ap.add_argument('--host', default=def_host)
+    ap.add_argument('--port', type=int, default=def_port)
     args = ap.parse_args(argv)
 
     ctx = WebAppContext()
     handler_cls = type('BoundV2Handler', (V2RequestHandler,), {'ctx': ctx})
-    httpd = ThreadingHTTPServer((args.host, args.port), handler_cls)
+    httpd = _DaemonThreadingHTTPServer((args.host, args.port), handler_cls)
     print(f'[yang_nav v2 控制台] 已启动：http://{args.host}:{args.port}')
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        ctx.bridge.stop_optimizer()
-        ctx.bridge.stop_stack()
+        ctx.bridge.shutdown()
         httpd.server_close()
     return 0
 

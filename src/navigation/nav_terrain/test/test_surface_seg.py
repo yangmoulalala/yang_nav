@@ -471,3 +471,60 @@ def test_set_origin_lossless_and_arbitrary_angles(tmp_path):
     p.export(tmp_path / 'rot_out')
     assert (tmp_path / 'rot_out' / 'terrain.bin').is_file()
     assert (tmp_path / 'rot_out' / 'prior_low.pcd').is_file()
+
+
+def test_cloud_surface_preserves_5cm_voxelized_tunnel_floor():
+    # Regression T-02: 5cm voxelized cloud (1 floor point + 1 roof point per cell at 0.25m clearance)
+    # must still preserve the tunnel floor & clearance, while rejecting a single isolated noise point below floor.
+    xs, ys = np.meshgrid(np.arange(0.0, 3.0, 0.05), np.arange(0.0, 2.0, 0.05))
+    floor_pts = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    tx, ty = np.meshgrid(np.arange(1.0, 1.8, 0.05), np.arange(0.6, 1.4, 0.05))
+    roof_pts = np.column_stack([tx.ravel(), ty.ravel(), np.full(tx.size, 0.25)])
+    stray = np.array([[0.32, 0.32, -0.35]])
+    pts = np.vstack([floor_pts, roof_pts, stray])
+
+    s = ss.cloud_surface(pts, ss.SegParams(resolution=0.05, cloud_res=0.05, min_clear=0.20, roof_height=0.50),
+                         log=lambda *_: None)
+    c, r = s.cell_of(1.4, 1.0)
+    assert abs(s.z[r, c]) < 0.02, f'5cm voxelized tunnel floor lost: z={s.z[r, c]}'
+    assert abs(s.clearance[r, c] - 0.25) < 0.03, f'5cm voxelized tunnel clearance lost: cl={s.clearance[r, c]}'
+    cs, rs = s.cell_of(0.32, 0.32)
+    assert abs(s.z[rs, cs]) < 0.05, f'Isolated stray point below floor was not rejected: z={s.z[rs, cs]}'
+
+
+def test_auto_flat_terrain_does_not_shift_wall_only_prior_low_in_place(tmp_path):
+    # Regression T-01: wall-only prior_low.pcd (z in [0.15, 0.55], no floor) must NOT be shifted down in-place!
+    from nav_terrain.point_cloud import read_pcd
+    from nav_terrain.terrain_v2 import _write_pcd_xyz_binary, build_auto_flat_terrain_from_cloud
+
+    wx = np.arange(0.0, 4.0, 0.05)
+    wall = np.vstack([
+        np.column_stack([wx, np.zeros_like(wx), np.full_like(wx, z)]) for z in (0.15, 0.30, 0.45)
+    ] + [
+        np.column_stack([wx, np.full_like(wx, 3.0), np.full_like(wx, z)]) for z in (0.15, 0.30, 0.45)
+    ])
+    pcd_path = tmp_path / 'prior_low.pcd'
+    _write_pcd_xyz_binary(pcd_path, wall)
+    orig_z_min = float(read_pcd(pcd_path)[:, 2].min())
+
+    res = build_auto_flat_terrain_from_cloud(pcd_path, tmp_path)
+    assert res['ok'] is True
+    after_z_min = float(read_pcd(pcd_path)[:, 2].min())
+    assert abs(after_z_min - orig_z_min) < 1e-3, f'prior_low.pcd was shifted in-place: {orig_z_min} -> {after_z_min}'
+
+
+def test_mapping_ground_exact_boundary_no_index_error():
+    # Regression T-05: IEEE-754 boundary points at base + radius must not raise IndexError.
+    from types import SimpleNamespace
+    from nav_terrain.mapping_ground import ground_evidence
+
+    cfg = SimpleNamespace(ground_tolerance=0.05, min_height=0.08, max_height=0.80, ray_bins=720)
+    base = np.array([0.1, 0.1, 0.05])
+    radius = 1.0
+    pts = np.array([
+        [base[0] + radius, base[1] + radius, 0.0],
+        [base[0] - radius, base[1] - radius, 0.0],
+        [base[0] + 0.5, base[1], 0.0],
+    ])
+    grid, _ = ground_evidence(pts, base, 0.05, cfg, resolution=0.05, radius=radius)
+    assert grid.ndim == 2 and grid.shape[0] == grid.shape[1]

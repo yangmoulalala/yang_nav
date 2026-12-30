@@ -15,6 +15,18 @@ namespace pnav_localization {
 /// and adapt low-band matching height bounds above local ground.
 class TerrainElevation {
  public:
+  void clear() {
+    width_ = 0;
+    height_ = 0;
+    resolution_ = 0.05f;
+    origin_x_ = 0.0f;
+    origin_y_ = 0.0f;
+    min_passable_z_ = 0.0;
+    max_passable_z_ = 0.0;
+    label_.clear();
+    z_ground_.clear();
+  }
+
   bool loadBin(const std::string& path, std::string* error = nullptr) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -43,28 +55,23 @@ class TerrainElevation {
     }
     const size_t n = static_cast<size_t>(hdr.width) * static_cast<size_t>(hdr.height);
     if (n == 0 || n > 40000000ULL || !std::isfinite(hdr.resolution) || hdr.resolution <= 1e-4f ||
-        !std::isfinite(hdr.origin_x) || !std::isfinite(hdr.origin_y)) {
-      if (error) *error = "invalid grid dimensions in " + path;
+        !std::isfinite(hdr.origin_x) || !std::isfinite(hdr.origin_y) ||
+        !std::isfinite(hdr.tunnel_trigger_margin_m) || hdr.tunnel_trigger_margin_m < 0.0f ||
+        hdr.tunnel_trigger_margin_m > 10.0f) {
+      if (error) *error = "invalid grid dimensions or header fields in " + path;
       return false;
     }
 
-    width_ = static_cast<int>(hdr.width);
-    height_ = static_cast<int>(hdr.height);
-    resolution_ = hdr.resolution;
-    origin_x_ = hdr.origin_x;
-    origin_y_ = hdr.origin_y;
-
-    label_.resize(n);
-    in.read(reinterpret_cast<char*>(label_.data()), static_cast<std::streamsize>(n));
+    // Atomic load into temporary buffers so a truncated file never corrupts existing map state.
+    std::vector<uint8_t> tmp_label(n);
+    in.read(reinterpret_cast<char*>(tmp_label.data()), static_cast<std::streamsize>(n));
     // Skip tunnel_trigger (n bytes)
     in.seekg(static_cast<std::streamoff>(n), std::ios::cur);
-    z_ground_.resize(n);
-    in.read(reinterpret_cast<char*>(z_ground_.data()), static_cast<std::streamsize>(n * sizeof(float)));
+    std::vector<float> tmp_z_ground(n);
+    in.read(reinterpret_cast<char*>(tmp_z_ground.data()),
+            static_cast<std::streamsize>(n * sizeof(float)));
     if (!in) {
       if (error) *error = "truncated terrain.bin payload in " + path;
-      width_ = height_ = 0;
-      label_.clear();
-      z_ground_.clear();
       return false;
     }
 
@@ -72,13 +79,21 @@ class TerrainElevation {
     double min_z = 1e18;
     bool any_passable = false;
     for (size_t i = 0; i < n; ++i) {
-      if (isPassable(label_[i]) && std::isfinite(z_ground_[i])) {
-        const double z = static_cast<double>(z_ground_[i]);
+      if (isPassable(tmp_label[i]) && std::isfinite(tmp_z_ground[i])) {
+        const double z = static_cast<double>(tmp_z_ground[i]);
         max_z = std::max(max_z, z);
         min_z = std::min(min_z, z);
         any_passable = true;
       }
     }
+
+    width_ = static_cast<int>(hdr.width);
+    height_ = static_cast<int>(hdr.height);
+    resolution_ = hdr.resolution;
+    origin_x_ = hdr.origin_x;
+    origin_y_ = hdr.origin_y;
+    label_ = std::move(tmp_label);
+    z_ground_ = std::move(tmp_z_ground);
     max_passable_z_ = any_passable ? max_z : 0.0;
     min_passable_z_ = any_passable ? min_z : 0.0;
     return true;

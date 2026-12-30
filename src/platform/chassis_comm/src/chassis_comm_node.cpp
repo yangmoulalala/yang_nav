@@ -33,19 +33,27 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
   serial_port_ = declare_parameter<std::string>("serial_port", "");
 
   if (std::filesystem::exists(hw_cfg)) {
-    const YAML::Node root = YAML::LoadFile(hw_cfg);
-    if (const auto ch = root["chassis"]) {
-      if (transport_.empty()) transport_ = ch["transport"].as<std::string>("sim");
-      if (serial_port_.empty()) serial_port_ = ch["serial_port"].as<std::string>("/dev/pnav_mcu");
-      serial_baud_ = ch["serial_baud"].as<int>(921600);
-      encoder_sign_ = ch["encoder_yaw_sign"].as<double>(1.0);
+    try {
+      const YAML::Node root = YAML::LoadFile(hw_cfg);
+      if (const auto ch = root["chassis"]) {
+        if (transport_.empty()) transport_ = ch["transport"].as<std::string>("sim");
+        if (serial_port_.empty()) serial_port_ = ch["serial_port"].as<std::string>("/dev/pnav_mcu");
+        serial_baud_ = ch["serial_baud"].as<int>(921600);
+        const double rx_to = ch["rx_timeout_s"].as<double>(rx_timeout_s_);
+        if (std::isfinite(rx_to) && rx_to > 0.02) rx_timeout_s_ = rx_to;
+        const double recon = ch["reconnect_interval_s"].as<double>(reconnect_interval_s_);
+        if (std::isfinite(recon) && recon >= 0.1) reconnect_interval_s_ = recon;
+        encoder_sign_ = ch["encoder_yaw_sign"].as<double>(1.0);
+      }
+    } catch (const std::exception& e) {
+      RCLCPP_WARN(get_logger(), "Failed parsing %s: %s", hw_cfg.c_str(), e.what());
     }
   }
   if (transport_.empty()) transport_ = "sim";
   if (serial_port_.empty()) serial_port_ = "/dev/pnav_mcu";
 
   cmd_vel_sub_ = create_subscription<geometry_msgs::msg::Twist>(
-      "/cmd_vel", 20, [this](const geometry_msgs::msg::Twist::SharedPtr m) {
+      "/cmd_vel", 20, [this](const geometry_msgs::msg::Twist::ConstSharedPtr m) {
         DownlinkCmd cmd;
         bool pause_tx = false;
         {
@@ -62,23 +70,23 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
         }
       });
   yaw_mode_sub_ = create_subscription<std_msgs::msg::UInt8>(
-      "/chassis/yaw_mode", 20, [this](const std_msgs::msg::UInt8::SharedPtr m) {
+      "/chassis/yaw_mode", 20, [this](const std_msgs::msg::UInt8::ConstSharedPtr m) {
         std::lock_guard<std::mutex> lk(mtx_);
         latest_cmd_.yaw_mode = m->data;
       });
   pause_tx_sub_ = create_subscription<std_msgs::msg::Bool>(
-      "/chassis/pause_tx", 10, [this](const std_msgs::msg::Bool::SharedPtr m) {
+      "/chassis/pause_tx", 10, [this](const std_msgs::msg::Bool::ConstSharedPtr m) {
         std::lock_guard<std::mutex> lk(mtx_);
         pause_tx_for_lock_ = m->data;
       });
   odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-      "/localization/odometry", 20, [this](const nav_msgs::msg::Odometry::SharedPtr m) {
+      "/localization/odometry", 20, [this](const nav_msgs::msg::Odometry::ConstSharedPtr m) {
         std::lock_guard<std::mutex> lk(mtx_);
         latest_cmd_.self_x = static_cast<float>(m->pose.pose.position.x);
         latest_cmd_.self_y = static_cast<float>(m->pose.pose.position.y);
       });
   sim_goal_sub_ = create_subscription<geometry_msgs::msg::PointStamped>(
-      "/chassis/sim_goal_xy", 10, [this](const geometry_msgs::msg::PointStamped::SharedPtr m) {
+      "/chassis/sim_goal_xy", 10, [this](const geometry_msgs::msg::PointStamped::ConstSharedPtr m) {
         std::lock_guard<std::mutex> lk(mtx_);
         latest_fb_.goal_valid = 1;
         latest_fb_.goal_x = static_cast<float>(m->point.x);
@@ -113,7 +121,7 @@ void ChassisCommNode::closeSerial() {
 void ChassisCommNode::openSerialIfNeeded() {
   if (transport_ == "sim" || serial_fd_ >= 0) return;
   const double t = now().seconds();
-  if (t - last_reconnect_s_ < 1.0) return;
+  if (t >= last_reconnect_s_ && t - last_reconnect_s_ < reconnect_interval_s_) return;
   last_reconnect_s_ = t;
 
   int fd = ::open(serial_port_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
@@ -276,7 +284,8 @@ void ChassisCommNode::publishStatusJson() {
   }
   std::lock_guard<std::mutex> lk(mtx_);
   const double now_s = now().seconds();
-  const bool online = (transport_ == "sim") || (fd_open && (now_s - last_rx_s_) < 0.5);
+  const bool online = (transport_ == "sim") ||
+                      (fd_open && now_s >= last_rx_s_ && (now_s - last_rx_s_) < rx_timeout_s_);
   os << "{"
      << "\"transport\":\"" << transport_ << "\","
      << "\"port\":\"" << serial_port_ << "\","

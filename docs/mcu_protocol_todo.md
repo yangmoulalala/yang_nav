@@ -1,6 +1,6 @@
 # STM32H723 USB-CDC 导航通信协议对齐与联调清单
 
-> 当前 `refactor/sentry-nav-v2` 分支已按最新导航通信协议完成上位机端对接：
+> 当前 `main` 分支（v2 架构）已按最新导航通信协议完成上位机端对接：
 > - `src/platform/chassis_comm`（`protocol_v2.hpp/.cpp`、`chassis_comm_node.hpp/.cpp`）：实现 24 字节下行 `0xA3`、17 字节上行 `0xA4`（含 `fold_state` 五态反馈）、CRC16/MODBUS 校验及参考帧单元测试；
 > - `src/navigation/sentry_nav_core`（`terrain_grid`、`nav_engine`、`nav_node`）：实现过洞进洞门控（确认 `fold_state == 2 (FOLDED)` 前在洞口外停靠并对齐底盘朝向）、`fold_state == 4 (FAULT)` 停车等待与持续故障封洞绕路、以及 `goal_valid` 目标有效性管理。
 

@@ -55,10 +55,6 @@ rclcpp::NodeOptions mergeNodeOptions(rclcpp::NodeOptions opts) {
 OdometryNode::OdometryNode(const rclcpp::NodeOptions& options)
     : Node("zlio", mergeNodeOptions(options)) {
     loadParameters();
-    if (has_parameter("guard.max_valid_speed_mps"))
-        max_valid_speed_mps_ = get_parameter("guard.max_valid_speed_mps").as_double();
-    if (has_parameter("guard.max_single_step_jump_m"))
-        max_single_step_jump_m_ = get_parameter("guard.max_single_step_jump_m").as_double();
     auto prepared = prepareInput();
     odometry_ = std::move(prepared.odometry);
     predictor_ = std::move(prepared.predictor);
@@ -101,6 +97,7 @@ void OdometryNode::installColdInput(PreparedInput prepared) {
     has_posterior_ = false;
     has_last_valid_pos_ = false;
     last_valid_pos_.setZero();
+    last_valid_time_ = 0;
     logged_attempts_ = 0;
     sequence_ = 0;
 }
@@ -123,6 +120,8 @@ void OdometryNode::loadParameters() {
     armed_ = !parameters.wait_for_start;
     reset_mode_ = parameters.reset_mode;
     coordinated_reset_ = parameters.coordinated_reset;
+    max_valid_speed_mps_ = parameters.guard_max_valid_speed_mps;
+    max_single_step_jump_m_ = parameters.guard_max_single_step_jump_m;
     // TF 监听器随节点存活：启动外参与运行中 imu ← base 查询共用。
     // 不要在函数内临时创建带 spin_thread 的监听器：其析构在后台线程尚未开始 spin 时
     // 会丢失 cancel 并永久阻塞 join（rclcpp executor 竞态），节点卡在启动阶段。
@@ -299,6 +298,7 @@ void OdometryNode::setupSubscriptions() {
             },
             cloud_options);
     } else if (input_type_ == "livox") {
+#ifdef ZLIO_HAS_LIVOX_MSG
         livox_sub_ = create_subscription<livox_ros_driver2::msg::CustomMsg>(
             "lidar", rclcpp::SensorDataQoS().keep_last(200),
             [this, epoch](livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message) {
@@ -306,6 +306,10 @@ void OdometryNode::setupSubscriptions() {
                     onLivox(message);
             },
             cloud_options);
+#else
+        throw std::runtime_error(
+            "input.type=livox requires livox_ros_driver2 at build time; use input.type=pointcloud2 or build livox_ros_driver2");
+#endif
     } else
         throw std::invalid_argument("input.type must be pointcloud2 or livox");
 }
@@ -321,6 +325,7 @@ void OdometryNode::startInput() {
     failure_reported_ = false;
     has_last_valid_pos_ = false;
     last_valid_pos_.setZero();
+    last_valid_time_ = 0;
     try {
         setupSubscriptions();
         worker_ = std::thread([this] { work(); });
@@ -334,7 +339,9 @@ void OdometryNode::startInput() {
 void OdometryNode::closeInput(InputQueue::CloseMode mode) {
     imu_sub_.reset();
     cloud_sub_.reset();
+#ifdef ZLIO_HAS_LIVOX_MSG
     livox_sub_.reset();
+#endif
     queue_->close(mode);
     if (worker_.joinable())
         worker_.join();
@@ -362,6 +369,8 @@ void OdometryNode::onImu(sensor_msgs::msg::Imu::ConstSharedPtr message) {
         queue_->push(sample);
     } catch (const InputDiscontinuity& error) {
         interruptInput(std::string("IMU input interrupted: ") + error.what());
+    } catch (const std::length_error& error) {
+        interruptInput(std::string("IMU queue overflow (restarting cleanly): ") + error.what());
     } catch (const std::exception& error) {
         fail(std::string("IMU input failed: ") + error.what());
     }
@@ -375,11 +384,22 @@ void OdometryNode::onCloud(sensor_msgs::msg::PointCloud2::ConstSharedPtr message
     try {
         checkLidarFrame(message->header.frame_id);
         queue_->push(decoder_->decode(*message));
+    } catch (const InputDiscontinuity& error) {
+        interruptInput(std::string("PointCloud2 input interrupted: ") + error.what());
+    } catch (const std::length_error& error) {
+        rclcpp::Clock steady(RCL_STEADY_TIME);
+        RCLCPP_WARN_THROTTLE(get_logger(), steady, 2000,
+                             "Dropping PointCloud2 frame (%s)", error.what());
+    } catch (const std::invalid_argument& error) {
+        rclcpp::Clock steady(RCL_STEADY_TIME);
+        RCLCPP_WARN_THROTTLE(get_logger(), steady, 2000,
+                             "Dropping malformed PointCloud2 frame (%s)", error.what());
     } catch (const std::exception& error) {
         fail(std::string("PointCloud2 input failed: ") + error.what());
     }
 }
 
+#ifdef ZLIO_HAS_LIVOX_MSG
 /// 解码有效 Livox 回波并加入输入通道。
 void OdometryNode::onLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message) {
     const InputQueue::Admission input(*queue_);
@@ -401,10 +421,21 @@ void OdometryNode::onLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr mes
             scan.push_back({Vec3(point.x, point.y, point.z), begin + point.offset_time, 0});
         }
         queue_->push(std::move(scan));
+    } catch (const InputDiscontinuity& error) {
+        interruptInput(std::string("Livox input interrupted: ") + error.what());
+    } catch (const std::length_error& error) {
+        rclcpp::Clock steady(RCL_STEADY_TIME);
+        RCLCPP_WARN_THROTTLE(get_logger(), steady, 2000,
+                             "Dropping Livox frame (%s)", error.what());
+    } catch (const std::invalid_argument& error) {
+        rclcpp::Clock steady(RCL_STEADY_TIME);
+        RCLCPP_WARN_THROTTLE(get_logger(), steady, 2000,
+                             "Dropping malformed Livox frame (%s)", error.what());
     } catch (const std::exception& error) {
         fail(std::string("Livox input failed: ") + error.what());
     }
 }
+#endif
 
 /// 关闭新的输入准入并排空已接收事件。
 void OdometryNode::requestStop() {
@@ -526,7 +557,7 @@ void OdometryNode::collect(bool flush) {
         initial_estimate = odometry_->estimate();
     const auto results = odometry_->processAvailable(flush);
 
-    auto checkPhysicalFuse = [&](const Estimate& est, const Vec3& prev_pos,
+    auto checkPhysicalFuse = [&](const Estimate& est, const Vec3& prev_pos, Time prev_time,
                                  bool has_prev) -> bool {
         const bool finite_ok = est.state.pose.position.allFinite() &&
                                est.state.pose.rotation.coeffs().allFinite() &&
@@ -534,16 +565,25 @@ void OdometryNode::collect(bool flush) {
         const double speed = finite_ok ? est.state.velocity.norm() : 1e9;
         const double jump =
             (finite_ok && has_prev) ? (est.state.pose.position - prev_pos).norm() : 0.0;
-        if (!finite_ok || speed > max_valid_speed_mps_ || jump > max_single_step_jump_m_) {
+        const double dt_s = (has_prev && est.state.time > prev_time)
+                                ? static_cast<double>(est.state.time - prev_time) * 1e-9
+                                : 0.0;
+        // Scale jump allowance linearly beyond a nominal 120ms scan gap so a single dropped 10Hz
+        // scan at 2.5m/s never falsely trips the fuse while instant teleports still trip immediately.
+        const double max_allowed_jump =
+            max_single_step_jump_m_ + std::max(0.0, dt_s - 0.12) * max_valid_speed_mps_;
+        if (!finite_ok || speed > max_valid_speed_mps_ || jump > max_allowed_jump) {
             std::ostringstream reason;
             reason << std::fixed << std::setprecision(2)
                    << "ZLIO physical fuse triggered (speed=" << speed << " m/s, jump=" << jump
-                   << " m); cancelling input queue for "
+                   << " m, max_jump=" << max_allowed_jump << " m, dt=" << dt_s
+                   << " s); cancelling input queue for "
                    << (!has_posterior_
                            ? "local cold re-init"
                            : (coordinated_reset_ ? "coordinated cold reset" : "cold re-init"));
             has_last_valid_pos_ = false;
             last_valid_pos_.setZero();
+            last_valid_time_ = 0;
             interruptInput(reason.str());
             return false;
         }
@@ -551,17 +591,20 @@ void OdometryNode::collect(bool flush) {
     };
 
     Vec3 prev_pos = last_valid_pos_;
+    Time prev_time = last_valid_time_;
     bool has_prev = has_last_valid_pos_;
     if (initial_estimate) {
-        if (!checkPhysicalFuse(*initial_estimate, prev_pos, has_prev))
+        if (!checkPhysicalFuse(*initial_estimate, prev_pos, prev_time, has_prev))
             return;
         prev_pos = initial_estimate->state.pose.position;
+        prev_time = initial_estimate->state.time;
         has_prev = true;
     }
     for (const auto& result : results) {
-        if (!checkPhysicalFuse(result.estimate, prev_pos, has_prev))
+        if (!checkPhysicalFuse(result.estimate, prev_pos, prev_time, has_prev))
             return;
         prev_pos = result.estimate.state.pose.position;
+        prev_time = result.estimate.state.time;
         has_prev = true;
     }
 
@@ -570,22 +613,26 @@ void OdometryNode::collect(bool flush) {
             results.empty() ? *initial_estimate : results.back().estimate;
         commit(commit_est);
         has_posterior_ = true;
+        consecutive_work_faults_ = 0;
         last_valid_pos_ = prev_pos;
+        last_valid_time_ = prev_time;
         has_last_valid_pos_ = true;
     }
     for (const auto& result : results) {
-        localization_interfaces::msg::FrontendFrame message;
-        message.instance_id = reset_cache_.frontendInstanceId();
-        message.epoch = epoch_;
-        message.sequence = ++sequence_;
-        message.begin = static_cast<builtin_interfaces::msg::Time>(rclcpp::Time(result.begin));
-        message.odometry = makeOdometryMessage(result.estimate, result.angular_velocity, frames_,
-                                               config_.noise.gyro_sample_variance);
-        message.matches = static_cast<std::uint32_t>(result.matches);
-        message.lidar_updated = result.lidar_updated;
-        message.cloud = makePointCloudMessage(result.cloud, message.odometry.header, frames_.body);
-        posterior_pub_->publish(message.odometry);
-        frame_pub_->publish(message);
+        auto frame_msg = std::make_unique<localization_interfaces::msg::FrontendFrame>();
+        frame_msg->instance_id = reset_cache_.frontendInstanceId();
+        frame_msg->epoch = epoch_;
+        frame_msg->sequence = ++sequence_;
+        frame_msg->begin = static_cast<builtin_interfaces::msg::Time>(rclcpp::Time(result.begin));
+        frame_msg->odometry = makeOdometryMessage(result.estimate, result.angular_velocity, frames_,
+                                                  config_.noise.gyro_sample_variance);
+        frame_msg->matches = static_cast<std::uint32_t>(result.matches);
+        frame_msg->lidar_updated = result.lidar_updated;
+        frame_msg->cloud =
+            makePointCloudMessage(result.cloud, frame_msg->odometry.header, frames_.body);
+        auto post_msg = std::make_unique<nav_msgs::msg::Odometry>(frame_msg->odometry);
+        posterior_pub_->publish(std::move(post_msg));
+        frame_pub_->publish(std::move(frame_msg));
     }
     if (const auto watermark = odometry_->posteriorWatermark()) {
         std::lock_guard<std::mutex> lock(prediction_mutex_);
@@ -613,7 +660,12 @@ void OdometryNode::work() {
     } catch (const InputDiscontinuity& error) {
         interruptInput(std::string("odometry input interrupted: ") + error.what());
     } catch (const std::exception& error) {
-        fail(std::string("odometry processing failed: ") + error.what());
+        if (allow_input_restart_ && ++consecutive_work_faults_ <= 3) {
+            interruptInput(std::string("odometry transient processing fault (auto-recovering): ") +
+                           error.what());
+        } else {
+            fail(std::string("odometry processing failed: ") + error.what());
+        }
     }
     queue_->finish();
     finished_.set_value();
@@ -661,12 +713,13 @@ void OdometryNode::publish(const Estimate& estimate, const Vec3& angular_velocit
             broadcaster_->sendTransform(*transform);
         }
     }
-    odom_pub_->publish(odometry);
-    localization_interfaces::msg::FrontendOdometry message;
-    message.instance_id = reset_cache_.frontendInstanceId();
-    message.epoch = epoch_;
-    message.odometry = odometry;
-    prediction_pub_->publish(message);
+    auto odom_msg = std::make_unique<nav_msgs::msg::Odometry>(odometry);
+    odom_pub_->publish(std::move(odom_msg));
+    auto pred_msg = std::make_unique<localization_interfaces::msg::FrontendOdometry>();
+    pred_msg->instance_id = reset_cache_.frontendInstanceId();
+    pred_msg->epoch = epoch_;
+    pred_msg->odometry = odometry;
+    prediction_pub_->publish(std::move(pred_msg));
 }
 
 /// 发布当前会话身份，通知失败不改变已经完成的重置终态。

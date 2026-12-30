@@ -176,6 +176,16 @@ void readTransport(ParameterReader& reader, NodeParameters& parameters) {
     if (parameters.reset_mode != "warm" && parameters.reset_mode != "cold")
         throw std::invalid_argument("session.reset_mode must be warm or cold");
     parameters.coordinated_reset = reader.boolean("session.coordinated_reset");
+
+    parameters.guard_max_valid_speed_mps = reader.optionalReal("guard.max_valid_speed_mps", 5.0);
+    if (!std::isfinite(parameters.guard_max_valid_speed_mps) ||
+        parameters.guard_max_valid_speed_mps <= 0)
+        throw std::invalid_argument("guard.max_valid_speed_mps must be finite and positive");
+    parameters.guard_max_single_step_jump_m =
+        reader.optionalReal("guard.max_single_step_jump_m", 0.40);
+    if (!std::isfinite(parameters.guard_max_single_step_jump_m) ||
+        parameters.guard_max_single_step_jump_m <= 0)
+        throw std::invalid_argument("guard.max_single_step_jump_m must be finite and positive");
 }
 
 }  // namespace

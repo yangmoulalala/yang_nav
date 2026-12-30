@@ -57,17 +57,20 @@ public:
 
 private:
   void onTimer50Hz();
-  void onOdom(const nav_msgs::msg::Odometry::SharedPtr msg);
-  void onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
-  void onYawEnc(const std_msgs::msg::Float32::SharedPtr msg);
-  void onFoldState(const std_msgs::msg::UInt8::SharedPtr msg);
-  void onGoalValid(const std_msgs::msg::Bool::SharedPtr msg);
-  void onGoalPoint(const geometry_msgs::msg::PointStamped::SharedPtr msg);
-  void onCommandJson(const std_msgs::msg::String::SharedPtr msg);
-  void reloadMapFromConfigLocked();
-  void publishTelemetry(const NavStepOutput& out, const Eigen::Vector2f& pos_xy,
-                        float yaw_gimbal, float yaw_base);
+  void onOdom(const nav_msgs::msg::Odometry::ConstSharedPtr msg);
+  void onCloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
+  void onYawEnc(const std_msgs::msg::Float32::ConstSharedPtr msg);
+  void onFoldState(const std_msgs::msg::UInt8::ConstSharedPtr msg);
+  void onGoalValid(const std_msgs::msg::Bool::ConstSharedPtr msg);
+  void onGoalPoint(const geometry_msgs::msg::PointStamped::ConstSharedPtr msg);
+  void onCommandJson(const std_msgs::msg::String::ConstSharedPtr msg);
+  void reloadMapFromConfig();
+  void publishTelemetryLocked(const NavStepOutput& out, const Eigen::Vector2f& pos_xy,
+                              float yaw_gimbal, float yaw_base,
+                              bool has_goal_snap, const Eigen::Vector2f& goal_snap);
 
+  // Lock ordering: NEVER lock mtx_ while holding engine_mtx_ (always snapshot under mtx_ first, then lock engine_mtx_).
+  mutable std::mutex engine_mtx_;
   NavEngine engine_;
   AsyncBlackboxWriter blackbox_;
 
@@ -112,6 +115,9 @@ private:
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
+
+  rclcpp::CallbackGroup::SharedPtr control_cb_group_;
+  rclcpp::CallbackGroup::SharedPtr cloud_cb_group_;
 
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;

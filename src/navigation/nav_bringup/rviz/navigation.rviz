@@ -7,8 +7,6 @@ Panels:
     Name: Tool Properties
   - Class: rviz_common/Views
     Name: Views
-  - Class: nav2_rviz_plugins/Navigation 2
-    Name: Navigation 2
 Visualization Manager:
   Class: ""
   Displays:
@@ -19,53 +17,10 @@ Visualization Manager:
       Cell Size: 1
       Plane Cell Count: 40
       Color: 90; 90; 90
-    - Class: rviz_default_plugins/Map
-      Name: Nav map (offline traversability)
-      Enabled: true
-      Alpha: 0.7
-      Color Scheme: map
-      Draw Behind: true
-      Topic:
-        Value: /nav_map
-        Depth: 1
-        Durability Policy: Transient Local
-        Reliability Policy: Reliable
-        History Policy: Keep Last
-    - Class: rviz_default_plugins/Map
-      Name: Global costmap
-      Enabled: false
-      Alpha: 0.4
-      Color Scheme: costmap
-      Topic:
-        Value: /global_costmap/costmap
-        Depth: 1
-        Durability Policy: Volatile
-        Reliability Policy: Reliable
-        History Policy: Keep Last
-    - Class: rviz_default_plugins/Map
-      Name: Local costmap
-      Enabled: true
-      Alpha: 0.5
-      Color Scheme: costmap
-      Topic:
-        Value: /local_costmap/costmap
-        Depth: 1
-        Durability Policy: Volatile
-        Reliability Policy: Reliable
-        History Policy: Keep Last
-    - Class: rviz_default_plugins/MarkerArray
-      Name: Tunnel zones (body / axis / id)
-      Enabled: true
-      Topic:
-        Value: /nav_zones/markers
-        Depth: 1
-        Durability Policy: Transient Local
-        Reliability Policy: Reliable
-        History Policy: Keep Last
     - Class: rviz_default_plugins/RobotModel
       Name: Robot
       Enabled: true
-      Alpha: 0.6
+      Alpha: 0.7
       Description Source: Topic
       Description Topic:
         Value: /robot_description
@@ -73,69 +28,55 @@ Visualization Manager:
         Durability Policy: Transient Local
         Reliability Policy: Reliable
         History Policy: Keep Last
-    - Class: rviz_default_plugins/Polygon
-      Name: Footprint (padded, costmap)
+    - Class: rviz_default_plugins/Path
+      Name: Global Path (Always-Plan A*)
       Enabled: true
-      Color: 255; 255; 0
+      Color: 56; 189; 248
+      Line Style: Lines
+      Line Width: 0.04
+      Pose Style: None
       Topic:
-        Value: /local_costmap/published_footprint
+        Value: /nav/path
         Depth: 5
         Durability Policy: Volatile
         Reliability Policy: Reliable
         History Policy: Keep Last
     - Class: rviz_default_plugins/Path
-      Name: Shaped path (FollowPath input)
+      Name: Local MPPI Trajectory
       Enabled: true
-      Color: 0; 255; 0
+      Color: 74; 222; 128
       Line Style: Lines
       Line Width: 0.03
-      Pose Style: Arrows
-      Head Length: 0.04
-      Head Diameter: 0.04
-      Shaft Length: 0.08
-      Shaft Diameter: 0.015
+      Pose Style: None
       Topic:
-        Value: /plan_smoothed
+        Value: /nav/local_trajectory
         Depth: 5
         Durability Policy: Volatile
         Reliability Policy: Reliable
         History Policy: Keep Last
-    - Class: rviz_default_plugins/Path
-      Name: Planner path (Smac, before shaping)
-      Enabled: false
-      Color: 120; 120; 255
-      Line Style: Lines
-      Line Width: 0.02
-      Topic:
-        Value: /plan
-        Depth: 5
-        Durability Policy: Volatile
-        Reliability Policy: Reliable
-        History Policy: Keep Last
-    - Class: rviz_default_plugins/Path
-      Name: MPPI path window (transformed_global_plan)
-      Enabled: false
-      Color: 255; 0; 255
-      Line Style: Lines
-      Line Width: 0.02
-      Topic:
-        Value: /transformed_global_plan
-        Depth: 5
-        Durability Policy: Volatile
-        Reliability Policy: Reliable
-        History Policy: Keep Last
-    - Class: rviz_default_plugins/MarkerArray
-      Name: Tracker state (phase / errors / heading ref)
+    - Class: rviz_default_plugins/Odometry
+      Name: Localization Odometry
       Enabled: true
+      Angle Tolerance: 0.1
+      Covariance:
+        Value: false
+      Keep: 20
+      Position Tolerance: 0.05
+      Shape:
+        Alpha: 0.9
+        Axes Length: 0.4
+        Axes Radius: 0.03
+        Color: 255; 170; 0
+        Value: Arrow
       Topic:
-        Value: /nav_zones/tracker
-        Depth: 5
+        Value: /localization/odometry
+        Depth: 10
         Durability Policy: Volatile
         Reliability Policy: Reliable
         History Policy: Keep Last
     - Class: rviz_default_plugins/TF
       Name: TF
-      Enabled: false
+      Enabled: true
       Show Names: true
       Frames:
         All Enabled: false
@@ -146,15 +87,15 @@ Visualization Manager:
         gimbal_nav:
           Value: true
     - Class: rviz_default_plugins/PointCloud2
-      Name: Live cloud (map)
-      Enabled: false
+      Name: Live Fused LiDAR Cloud
+      Enabled: true
       Color Transformer: AxisColor
       Axis: Z
-      Size (m): 0.02
+      Size (m): 0.025
       Style: Flat Squares
       Decay Time: 0
       Topic:
-        Value: /localization/lio_world_cloud
+        Value: /lidar/points
         Depth: 5
         Durability Policy: Volatile
         Reliability Policy: Best Effort
@@ -162,7 +103,7 @@ Visualization Manager:
     - Class: rviz_default_plugins/Pose
       Name: Goal
       Enabled: true
-      Color: 255; 0; 255
+      Color: 255; 152; 0
       Shape: Arrow
       Shaft Length: 0.4
       Topic:
@@ -173,7 +114,7 @@ Visualization Manager:
         History Policy: Keep Last
   Enabled: true
   Global Options:
-    Background Color: 40; 40; 40
+    Background Color: 24; 30; 42
     Fixed Frame: map
     Frame Rate: 30
   Name: root
@@ -184,7 +125,6 @@ Visualization Manager:
     - Class: rviz_default_plugins/SetGoal
       Topic:
         Value: /goal_pose
-    - Class: nav2_rviz_plugins/GoalTool
     - Class: rviz_default_plugins/PublishPoint
       Single click: true
       Topic:
@@ -196,8 +136,8 @@ Visualization Manager:
       Name: Current View
       Angle: 0
       Scale: 45
-      X: 6
-      Y: -2.5
+      X: 4
+      Y: 6
       Target Frame: <Fixed Frame>
 Window Geometry:
   Height: 1000

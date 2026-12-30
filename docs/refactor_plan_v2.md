@@ -1,7 +1,7 @@
 # `yang_nav` 哨兵导航系统重构完整版计划书（执行总纲）
 
-> **文档定位**：本计划书是 `yang_nav` 在分支 `refactor/sentry-nav-v2` 上的**架构与实现权威参考文档**（已按当前代码库实际实现同步修订）。后续开发、调试与验收应遵循本文档的架构边界、接口契约与工程红线。  
-> **适用赛事**：RoboMaster 3v3 高校联盟赛（RMUL，8m × 12m）与 7v7 超级对抗赛（RMUC，28m × 15m，含斜坡、台阶与 0.80m × 0.25m 矮洞）。
+> **文档定位**：本计划书是 `yang_nav` v2（现主分支 `main`，基于 `refactor/sentry-nav-v2` 重构合并）的**架构与实现权威参考文档**（已按当前代码库实际实现同步修订）。后续开发、调试与验收应遵循本文档的架构边界、接口契约与工程红线。  
+> **适用赛事**：RoboMaster 3v3 高校联盟赛（RMUL，8m × 12m）与 7v7 超级对抗赛（RMUC，28m × 16m，含斜坡、台阶与 0.80m × 0.25m 矮洞）。
 
 ---
 
@@ -29,7 +29,7 @@
 1. **分支与清理**：基于 `main` 新建 `refactor/sentry-nav-v2`（本地 `real_car_bag/` 不入库）；**彻底移除 Nav2 相关包**（`nav_behaviors`、`nav_safety` 及旧 Nav2 配置/行为树）与**旧本地桌面图形化地形标注脚本**（`surface_studio.py`）。
 2. **底座路线**：保留 **ROS 2 Jazzy** 生态（复用 `livox_ros_driver2`、双雷达 `lidar_fusion`、`sentry_description`、`sentry_gazebo` 与原生 MCAP），但强制执行 **3 条底线**：
    - 将 `ZLIO 前端 + 精简匹配/建图后端 + 导航引擎 + 串口通信` 收口至**单进程 ROS 2 零拷贝组件容器**，彻底消除多进程大点云跨进程序列化抖动；
-   - 启动脚本强制锁定 **`ROS_LOCALHOST_ONLY=1`**，根除赛场双网卡（雷达静态网口 + 调试 Wi-Fi）引起的 DDS 多播断流；
+   - 启动脚本统一配置 **`config/fastdds_shm.xml` 纯共享内存 FastDDS 传输（配合 `ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET`）**，根除赛场双网卡（雷达静态网口 + 调试 Wi-Fi）引起的 DDS 多播断流并兼容 WSL2 mirrored 网络；
    - 保留 Gazebo 用于斜坡/双洞物理抽检，同时在 Web 内置**秒开轻量闭环仿真器**用于日常高频分步验证与快速出图。
 3. **单一配置真理源**：统一建立根目录 `config/`，按职责拆分为 4 份入库模板（`hardware.default.yaml`、`navigation.default.yaml`、`sim.default.yaml`、`system.default.yaml`），首次构建/运行自动复制为不入库的本机 `*.yaml`，支持 Web 在线热改保存；启动强校验，禁止代码中散落硬编码隐式默认值。
 4. **顶层唯一显式状态机**：仅在最顶层调度循环（`< 200` 行）维护带物理迟滞的扁平显式状态机并在 WebUI 实时可视化；底层定位、规划、控制模块严禁私藏隐形状态机和魔法数字补丁。
@@ -37,7 +37,7 @@
 ## 1.4 统一坐标系、定位与建图需求
 1. **全局唯一坐标系（己方视角，按赛场区分原点）**：所有地图、地形标注、目标输入与坐标回传统一使用**己方视角右手场地坐标系（`+Z` 向上）**：
    - **3v3（RMUL，8m × 12m）**：己方视角**左下角**（补给区转角）为 `(0, 0, 0)`，`+X` 沿 8m 短边指向己方右翼，`+Y` 沿 12m 长边指向敌方；
-   - **7v7（RMUC，28m × 15m）**：己方视角**右下角**为 `(0, 0, 0)`，`+X` 沿 28m 长边指向敌方，`+Y` 沿 15m 短边指向己方左翼。
+   - **7v7（RMUC，28m × 16m）**：己方视角**右下角**为 `(0, 0, 0)`，`+X` 沿 28m 长边指向敌方，`+Y` 沿 16m 短边指向己方左翼。
    哨兵实际出生位姿为固定偏移 `spawn_pose_self: [x0, y0, yaw0]`（支持 Web 一键重置）；无先验纯建图模式支持全象限自适应滑窗。
 2. **无红蓝方依赖**：电控不上报红蓝方。全系统无红蓝切换开关，依靠场内低空几何的严格 180° 中心对称性，实现红方建图/训练图在蓝方零修改直接匹配。
 3. **LIO 与匹配点云严格分离（硬要求）**：
@@ -59,17 +59,17 @@
 3. **丝滑不停留过 250mm 矮洞与上斜坡**：
    - **绝不控制云台**：全程仅下发云台系 `(vx, vy)` 与**底盘旋转角速度 `wr`**，四面 90° 完全对称；
    - 正常地形（`FREE_CRUISE`）：底盘 yaw 权归下位机，自由小陀螺，`wr = 0, yaw_mode = 0`；
-   - 过洞（`TUNNEL_DUCK`）：提前 `±1.0 m` 外扩触发框（配合路径前瞻）触发压低变形（`yaw_mode = 2`）与停小陀螺，**压低时间完全靠 `1.0 m` 触发框保证**，利用正方形底盘 90° 四向对称（最大转角 `≤ 45°`）通过 `wr` 提前边走边转**不停顿丝滑对齐并穿过**；
+   - 过洞（`TUNNEL_DUCK`）：独立缩头触发框 `tunnel_duck_margin_m = 0.45 m`（配合路径前瞻 `≥ 0.75 m`）触发压低变形（`yaw_mode = 2`）与停小陀螺，同时通过 `WAITING_FOLD` 进洞门控确认收到下位机新鲜 `fold_state == 2 (FOLDED)` 后再放行进洞（`tunnel_trigger_margin_m = 1.0 m` 独立用于走廊局部漂移擦除框），利用正方形底盘 90° 四向对称（最大转角 `≤ 45°`）通过 `wr` 提前边走边转对齐并穿过；
    - 上斜坡（`SLOPE_ALIGN`，仅限 `SLOPE`，台阶/飞坡/起伏区不启用）：不缩头（`yaw_mode = 1`），沿路径提前 `≥ 0.85 m` 前瞻接管底盘 `wr`，按 90° 四向对称边走边对齐坡向稳健爬坡；
    - 具备**强抗漂移与抗施工误差能力**（允许 30~60cm 定位漂移或洞口微偏仍安全居中通过，且物理上绝不在洞内提前抬头卡顶）。
 
 ## 1.6 上下位机通信契约需求
-- **下行（上位机 → 下位机，100Hz，帧头 `0xA3`，24 字节）**：显式旋转/变形模式 `yaw_mode`（`0=FREE_SPIN`、`1=NAV_WR`、`2=TUNNEL_DUCK`）、`gimbal_nav` 云台水平正前系期望平移速度 `(vx, vy)`、**底盘（`base_link`）旋转角速度 `wr`**（rad/s，**仅控底盘、不控云台**）、当前己方视角自身坐标 `(self_x, self_y)`；由 STM32 在本地 1kHz 中断内结合编码器零延迟投影至四轮。
+- **下行（上位机 → 下位机，50Hz 随 `/cmd_vel` 透传，帧头 `0xA3`，24 字节）**：显式旋转/变形模式 `yaw_mode`（`0=FREE_SPIN`、`1=NAV_WR`、`2=TUNNEL_DUCK`）、`gimbal_nav` 云台水平正前系期望平移速度 `(vx, vy)`、**底盘（`base_link`）旋转角速度 `wr`**（rad/s，**仅控底盘、不控云台**）、当前己方视角自身坐标 `(self_x, self_y)`；由 STM32 在本地 1kHz 中断内结合编码器零延迟投影至四轮。
   - `yaw_mode == 0 (WIRE_FREE_SPIN)`：常规高度，下位机自行自由小陀螺；
   - `yaw_mode == 1 (WIRE_NAV_WR)`：常规高度，下位机停自由小陀螺，底盘严格按 `wr` 旋转（即使 `wr == 0`，用于 `SLOPE` 上坡 90° 对齐）；
   - `yaw_mode == 2 (WIRE_TUNNEL_DUCK)`：下位机同时执行停小陀螺 + 机械压低至 240mm，底盘旋转听从 `wr`（不控制云台）。
-- **上行（下位机 → 上位机，100~200Hz，帧头 `0xA4`，16 字节）**：目标有效标志 `goal_valid`（u8）+ 实测底盘 `+X` 到云台 `+X` 编码器夹角 `yaw_enc`（rad，CCW 为正）+ 己方视角目标点 `(goal_x, goal_y)`。
-- **唯一安全停机条件**：仅当雷达/IMU 断流超阈值或 Web 开启急停操控锁时，上位机主动停发下行帧触发下位机 100ms 看门狗整车停转。
+- **上行（下位机 → 上位机，200Hz，帧头 `0xA4`，17 字节）**：目标有效标志 `goal_valid`（u8）+ 车体折叠五态 `fold_state`（u8：`0=UNFOLDED, 1=FOLDING, 2=FOLDED, 3=UNFOLDING, 4=FAULT`）+ 实测底盘 `+X` 到云台 `+X` 编码器夹角 `yaw_enc`（rad，CCW 为正）+ 己方视角目标点 `(goal_x, goal_y)`。
+- **唯一停发条件**：仅当 Web 开启急停操控锁（`/chassis/pause_tx == true`）或进程退出时，上位机停发下行帧触发下位机 500 ms 离线看门狗保护；定位/雷达超时或 `fold_state == FAULT` 时持续下发显式零速 `(0, 0, 0)` 保持心跳在线。
 
 ## 1.7 WebUI 与可观测性需求
 1. 放弃旧零散运行界面，重构为**单端口响应式 5 页调试台（兼容 PC 与手机端）**，顶部提供「操控锁」、自动录包开关、RMUL/RMUC 仿真场地选择与 Gazebo/真车启停控制。
@@ -139,10 +139,10 @@
 ### 实施方案
 1. **协议与抽象层分离（`chassis_comm` v2）**：
    - `protocol_v2.hpp/cpp`：小端二进制帧 + `CRC16/MODBUS` + 逐字节滑动同步 + 拒收 `NaN/Inf`；
-     - **上行帧 `A4`（100~200Hz，16 字节）**：`SOF(0xA4)` + `goal_valid: u8` + `yaw_enc: f32`（底盘 `+X` 到 `gimbal_nav +X`，CCW 为正）+ `goal_x: f32` + `goal_y: f32` + `CRC16`；
-     - **下行帧 `A3`（100Hz，24 字节）**：`SOF(0xA3)` + `yaw_mode: u8 (0=FREE_SPIN / 1=NAV_WR / 2=TUNNEL_DUCK)` + `vx: f32`、`vy: f32`（`gimbal_nav` 系）+ `wr: f32`（rad/s）+ `self_x: f32`、`self_y: f32` + `CRC16`；
-   - `transport` 层：支持 `SimTransport`（直连仿真）、`PtyTransport`（自动化测试）与 `SerialCdcTransport`（真车 STM32H723 USB-CDC，断线每 1.0s 自动重连）；
-   - **看门狗停转机制**：收到导航层 `WATCHDOG_HOLD`（雷达/IMU 断流 > 1.0s 或 Web 操控锁开启）时，立即暂停写入下行帧，让 STM32 100ms 离线看门狗彻底停转全车（含小陀螺）。
+     - **上行帧 `A4`（200Hz，17 字节）**：`SOF(0xA4)` + `goal_valid: u8` + `fold_state: u8 (0..4)` + `yaw_enc: f32`（底盘 `+X` 到 `gimbal_nav +X`，CCW 为正）+ `goal_x: f32` + `goal_y: f32` + `CRC16`；
+     - **下行帧 `A3`（50Hz 事件驱动随 `/cmd_vel` 透传，24 字节）**：`SOF(0xA3)` + `yaw_mode: u8 (0=FREE_SPIN / 1=NAV_WR / 2=TUNNEL_DUCK)` + `vx: f32`、`vy: f32`（`gimbal_nav` 系）+ `wr: f32`（rad/s）+ `self_x: f32`、`self_y: f32` + `CRC16`；
+   - `transport` 层：支持 `SimTransport`（直连仿真）、`PtyTransport`（自动化测试）与 `SerialCdcTransport`（真车 STM32H723 USB-CDC，断线按 `reconnect_interval_s` 自动重连）；
+   - **看门狗停转机制**：收到急停操控锁（`/chassis/pause_tx == true`）时立即暂停写入下行帧，触发 STM32 500 ms 离线保护；定位/雷达超时或 `fold_state == FAULT` 时持续发显式零速保持心跳在线。
 2. **`sentry_gazebo` 适配**：
    - 物理插件改为接收 `gimbal_nav (vx, vy) + wr + yaw_mode`：当 `yaw_mode == 0` 时模拟 120 RPM 自由小陀螺并在插件内部高频投影四轮；当 `yaw_mode == 1` 或 `2` 时切换底盘按 `wr` 闭环旋转（`yaw_mode == 2` 时同步模拟压低高度变化）；持续 200Hz 回传真实 `yaw_enc`（`/chassis/big_yaw`）。
 3. **真车协议对接 TODO（写入 `docs/mcu_protocol_todo.md`）**：
@@ -209,7 +209,7 @@
 ### 目的与解决的问题
 - **解决什么问题**：
   1. 7v7 存在斜坡，纯 2D 固定高度切片会把上坡路面误判成墙，也无法区分 250mm 洞底与洞顶；
-  2. 现有 [RMUL2027_3V3_V1.0.0.surf.npz](file:///wsl.localhost/ubuntu24/home/yang/yang_nav/maps/field_models/RMUL2027_3V3_V1.0.0.surf.npz) 因默认 `min_clear=0.25m` 恰好等于 250mm 洞高，导致两处隧道地面高程误取到洞顶；
+  2. 现有 `maps/field_models/RMUL2027_3V3_V1.0.0.surf.npz` 早期因默认 `min_clear=0.25m` 恰好等于 250mm 洞高，导致两处隧道地面高程误取到洞顶；
   3. 旧本地桌面标注 GUI 冗余且与 WebUI 割裂。
 - **核心目的**：移除本地桌面 GUI，保留并修复成熟的 WebUI 地形标注管线，离线导出供车端 C++ 零开销查表的统一 2.5D 地形网格。
 
@@ -275,7 +275,7 @@
   2. **短制动窗扫掠正方形包络**：
      - 车体半宽 $b = 0.297\text{ m}$，外接圆半径 $R = 0.420\text{ m}$；在制动窗 $\Delta t_{\text{brake}} = 0.25\text{ s}$ 内由实测自旋角速度 $\omega_{\text{spin}}$ 计算扫掠角 $\Delta\phi = \min(\pi/2, |\omega_{\text{spin}}|\Delta t_{\text{brake}})$：
      - 自由小陀螺时（$\Delta\phi = \pi/2$）：自动等价于半径 `0.42 m` 圆查车心 ESDF，杜绝边角甩出抽墙；
-     - 停旋对齐时（$\Delta\phi \to 0$）：平滑收缩为真实朝向 $\psi_{\text{base}}$ 的 `0.594×0.594 m` 正方形，取 **4 顶角 + 4 边中点共 8 点** 查 ESDF $\min_k d(p_k)$，单边留足 `10 cm` 裕量过 `0.80 m` 洞。
+     - 停旋对齐时（$\Delta\phi \to 0$）：平滑收缩为真实朝向 $\psi_{\text{base}}$ 的 `0.594×0.594 m` 正方形，采用 **20 个重叠圆盘（平齐边界零凸出）** 查 ESDF $\min_k (d(p_k) - r_k)$，单边留足 `10 cm` 裕量过 `0.80 m` 洞。
   3. **50Hz 独立 Omni-MPPI 核心（单核 `< 2.5 ms`）**：
      - **世界固定系积分、物理速度观测恢复与防反锁制动**：全部 20 步（`T = 1.0 s, dt = 0.05 s`）轨迹推演与加减速限幅均在静止 `map` 系下进行，直至发串口前最后一刻按最新 $\psi_{\text{gimbal}}$ 旋回 `gimbal_nav` 系 `(vx, vy)`，杜绝云台转头吃光加速度额度；`vel_est_` 对合法物理量程内的速度采用速率受限平滑跟踪（顶墙静止或碰撞减速能在数拍内自然收敛回真实速度、绝不永久锁死旧指令），对非有限值或超物理极速（`> 1.1 × vmax`）的撞击畸变尖峰执行安全衰减；首步约束采用沿期望方向与正交方向的物理非对称制动——正交分量严格遵守 `max_acc*dt`（绝不产生整车横向突变），而逆向分量可连续平滑制动回零（不设突变阈值、亦不锁定反向驱动，被占障碍目标仍允许贴近顶推并受 `hard_safety_esdf_` 硬约束）。
      - **2-DOF / 3-DOF 无缝自适应与坡洞复合提速**：
@@ -288,11 +288,11 @@
   4. **卡滞脱困看门狗（逐 tick 安全复核）**：非零目标距离下连续 `1.5 s` 实际位移 `< 0.05 m` 时，使用与 MPPI 一致的 `effectiveSpinSweepRad` 扫掠足迹（含 3-DOF 降旋残余自旋包络）基于 `hard_safety_esdf_` 挑选安全脱困方向——当起点已在硬碰撞内时要求全路径中间点 `hard_min` 亦严格改善而非仅终点改善；并在脱困脉冲期间逐 50Hz 控制步复核当前与前瞻中/末端点（`0.06s / 0.12s`）的常规/硬安全净空及脱困进展，一旦净空恶化或脱离卡点立即中止脉冲并当拍重规划重求解，杜绝开环盲脉冲。
 
 ### 2.6.5 四步纯物理过洞与门控闭环总结
-1. **外扩 `±1.0 m` 触发框**：漂移 40~60cm 仍提前 ~1s 置 `yaw_mode=2 (TUNNEL_DUCK)` 缩头停旋；
+1. **外扩 `±0.45 m` 独立缩头触发框 + `±1.0 m` 走廊漂移擦除框 + `WAITING_FOLD` 进洞门控**：漂移 40~60cm 仍提前置 `yaw_mode=2 (TUNNEL_DUCK)` 缩头停旋，并在收到新鲜 `fold_state == 2 (FOLDED)` 后放行进洞；
 2. **统一低空障碍高度上限 `0.21 m`**：250mm 洞顶透明消失，6~21cm 真实洞壁与挡路敌车完整保留；
 3. **近场 `3.0 m` 实时点云 + 射线覆盖先验假墙（仅局部 MPPI 层）**：局部 ESDF 消除 20~40cm 漂移导致的双墙夹死，同时全局 A* 始终锁定不可变先验 `static_base_occ_`，绝不穿墙/穿禁行区；
-4. **3-DOF MPPI 8 点正方形查实时 ESDF 自拧平居中**；
-5. **门控 A**（穿洞 ~2s 暂停后台匹配写入防微跳）+ **乐观退出迟滞**（不再准备进洞且整车轮廓完全离开触发框 + `0.35m` 迟滞持续确认后安全抬头，头顶回波保留作诊断监控）。
+4. **3-DOF MPPI 20 圆盘平齐边界正方形查实时 ESDF 自拧平居中**；
+5. **门控 A**（穿洞暂停后台匹配写入防微跳）+ **乐观退出迟滞**（不再准备进洞且整车轮廓完全离开缩头框 + `0.25m` 迟滞持续确认后安全抬头，头顶回波保留作诊断监控；超时 `15s` 自动 `TUNNEL_RETREAT` 回退并封洞换路）。
 
 ---
 
@@ -331,6 +331,6 @@
 
 | 阶段 | 核心交付内容 | 量化验收标准（全部通过方可进入下一阶段） |
 | --- | --- | --- |
-| **Phase 1：极简骨架、单进程容器、地形修复与精简定位后端** | 1. 新建分支 `refactor/sentry-nav-v2`，移除 Nav2 相关包与 `surface_studio.py`，落地 `config/*.default.yaml`、`docs/mcu_protocol_todo.md` 与 `cli.sh`；<br>2. 修复 `nav_terrain` `min_clear=0.20m` 并导出统一 2.5D `terrain.bin`（`PNAVTRN2`）与 `terrain.msgpack`，实现 `cad_map_builder` 与半场 180° 拼图；<br>3. 加固 ZLIO 前端（全高输入、软衔接、速度熔断、射线清理），新建轻量定位匹配后端 `pnav_localization`（低空带通、Partial-Rank 软拉回、无失败三色输出、10s 断电安全 `auto_map`）；<br>4. 组装单进程 ROS 2 零拷贝容器（强制 `ROS_LOCALHOST_ONLY=1`）。 | 1. 成功从 `RMUL2027_3V3_V1.0.0.step` 导出正确含双 250mm 洞底与净空的 2.5D 地形包及 CAD 低空先验包；<br>2. 用 `ros2 bag play` 回放 `real_car_bag/202611292305/mapping_backup` 及历史 27 份赛场包：开机 `≤ 3 s` 锁定、**0 次 `LOST` 冻死**；<br>3. `kill -9` 模拟断电后验证 `auto_map` 文件 100% 完好，产出三色匹配叠图视觉报告。 |
+| **Phase 1：极简骨架、单进程容器、地形修复与精简定位后端** | 1. 完成 v2 重构并合入 `main`，移除 Nav2 相关包与 `surface_studio.py`，落地 `config/*.default.yaml`、`docs/mcu_protocol_todo.md` 与 `cli.sh`；<br>2. 修复 `nav_terrain` `min_clear=0.20m` 并导出统一 2.5D `terrain.bin`（`PNAVTRN2`）与 `terrain.msgpack`，实现 `cad_map_builder` 与半场 180° 拼图；<br>3. 加固 ZLIO 前端（全高输入、软衔接、速度熔断、射线清理），新建轻量定位匹配后端 `pnav_localization`（低空带通、Partial-Rank 软拉回、无失败三色输出、10s 断电安全 `auto_map`）；<br>4. 组装单进程 ROS 2 零拷贝容器（纯共享内存 `config/fastdds_shm.xml`）。 | 1. 成功从 `RMUL2027_3V3_V1.0.0.step` 导出正确含双 250mm 洞底与净空的 2.5D 地形包及 CAD 低空先验包；<br>2. 用 `ros2 bag play` 回放 `real_car_bag/202611292305/mapping_backup` 及历史 27 份赛场包：开机 `≤ 3 s` 锁定、**0 次 `LOST` 冻死**；<br>3. `kill -9` 模拟断电后验证 `auto_map` 文件 100% 完好，产出三色匹配叠图视觉报告。 |
 | **Phase 2：通信层、`sentry_nav_core` 引擎与双轨仿真回归** | 1. C++20 重写 `chassis_comm` v2（`protocol_v2`：`gimbal_nav (vx,vy) + wr + yaw_mode` 下行、`goal_valid + yaw_enc + goal_xy` 上行 + 看门狗停转）；<br>2. 适配 `sentry_gazebo` 并实现 `sentry_sim_runner` 轻量闭环仿真器；<br>3. 完整实现 `sentry_nav_core`：顶层 `<200` 行显式迟滞状态机 + 2.5D 相对高程查表与矩形自遮挡剔除 + odom 系连续动态层与 3D 射线清理 + 扫掠正方形 ESDF + Always-Plan A*（堵路换路/起点冲障/障碍内目标直冲/持续伺服回归）+ 50Hz 2-DOF/3-DOF Omni-MPPI + 四步纯物理过洞与乐观退出迟滞。 | 跑通 `tests/run_all.sh` 全套极限场景并产出四件套视觉报告：<br>• 起点置障碍内：自动脱困 / 直线冲出；<br>• 目标被占直冲压迫 / 到点后被推偏 0.5m 自动回位；<br>• 敌车故意堵路自动换路 & 迎面平滑绕行 0 碰撞；<br>• **人为注入 40cm 漂移 + 8° 偏角**：仍零停顿丝滑通过 `0.80m × 0.25m` 矮洞、洞口站人自动绕路；<br>• Gazebo 上斜坡 90° 对称对齐稳健爬坡；<br>• 50Hz MPPI 单步 `< 3 ms`，全程 **0 Abort、0 死锁**。 |
 | **Phase 3：5 页响应式 WebUI、断电黑匣子与全量收口** | 1. 落地单端口 5 页响应式 WebUI（总览与定位匹配、地图与离线优化、地形标注、参数配置、日志与报告）及顶部健康灯、自动录包开关与「操控锁」；<br>2. 落地 1s `fdatasync` JSONL 黑匣子 + 10s 分片封口 MCAP（`bag/bag_*.mcap`）+ 容量滚动清理 + 一键 60s 诊断包；<br>3. 固化 `tests/run_all.sh --fast/--full`、更新 `README.md` 与赛场 5 分钟 SOP。 | 1. PC 与手机端流畅操作全部 5 页，Web 推流延迟 `< 150 ms`；<br>2. 运行中强行 `kill -9` 模拟拔电池，验证 `auto_map`、日志、黑匣子与已封口 MCAP 100% 无损；<br>3. 全量 `colcon build`、`colcon test` 与 `tests/run_all.sh --full` 全部通过。 |

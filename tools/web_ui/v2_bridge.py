@@ -12,6 +12,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -28,6 +29,41 @@ REPORTS_DIR = WORKSPACE / 'tests' / 'reports'
 CONFIG_FILES = ('hardware', 'navigation', 'sim', 'system')
 SIM_ARENAS = ('rmul', 'rmuc', 'custom_room')
 FASTDDS_SHM_PROFILE = CONFIG_DIR / 'fastdds_shm.xml'
+
+_CONFIG_WRITE_LOCK = threading.Lock()
+_QUOTA_LOCK = threading.Lock()
+
+
+def _write_text_atomic(dst: Path, content: str) -> None:
+    """Power-safe atomic text write using unique temp file + fsync + os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{dst.name}.', suffix='.tmp', dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _get_logs_dir() -> Path:
+    """Resolve logs root from config/system.yaml (confined inside workspace)."""
+    try:
+        cfg = yaml.safe_load(load_config_text('system')) or {}
+        raw = str((cfg.get('logging') or {}).get('logs_root', '') or '').strip()
+        if raw:
+            cand = (WORKSPACE / raw).resolve()
+            if _is_under_workspace(cand) and cand != WORKSPACE:
+                return cand
+    except Exception:
+        pass
+    return LOGS_DIR
 
 
 def _apply_local_dds_env(env: dict[str, str]) -> dict[str, str]:
@@ -71,9 +107,8 @@ def save_config_text(name: str, content: str) -> dict:
         raise ValueError('YAML 根节点必须是键值映射')
     ensure_configs()
     dst = CONFIG_DIR / f'{name}.yaml'
-    tmp = dst.with_suffix('.yaml.tmp')
-    tmp.write_text(content, encoding='utf-8')
-    tmp.replace(dst)
+    with _CONFIG_WRITE_LOCK:
+        _write_text_atomic(dst, content)
     return {'saved': str(dst.relative_to(WORKSPACE)), 'keys': list(parsed.keys())}
 
 
@@ -138,6 +173,8 @@ def list_selectable_maps() -> dict:
 
 def _ensure_prior_pcd(map_dir_path: Path) -> None:
     """若所选地形目录缺少 prior_low.pcd，则自动从 terrain.msgpack 合成墙体先验点云 (Fix P0-1)。"""
+    if not _is_under_workspace(map_dir_path) or not map_dir_path.is_dir():
+        return
     if (map_dir_path / 'prior_low.pcd').is_file() or (map_dir_path / 'map.pcd').is_file():
         return
     tmsg = map_dir_path / 'terrain.msgpack'
@@ -199,7 +236,9 @@ def _get_pcd_bounds_xy(pcd_path: Path) -> tuple[float, float, float, float] | No
 
 def check_map_frame_alignment(arena: dict, t_ox: float, t_oy: float, t_span_x: float, t_span_y: float) -> dict:
     """Detect coordinate frame mismatch between prior_low.pcd (localization) and terrain.bin (navigation)."""
-    mdir = WORKSPACE / arena['prior_map_dir']
+    mdir = (WORKSPACE / arena['prior_map_dir']).resolve()
+    if not _is_under_workspace(mdir):
+        return {'frame_mismatch': False, 'frame_mismatch_msg': ''}
     p = mdir / 'prior_low.pcd'
     if not p.is_file():
         p = mdir / 'map.pcd'
@@ -226,22 +265,21 @@ def _patch_navigation_yaml(updates: dict[str, str]) -> None:
     """Atomically update top-level/nested scalar keys in config/navigation.yaml while preserving comments."""
     ensure_configs()
     p = CONFIG_DIR / 'navigation.yaml'
-    lines = p.read_text(encoding='utf-8').splitlines()
-    for i, line in enumerate(lines):
-        s = line.lstrip()
-        if not s or s.startswith('#'):
-            continue
-        indent = line[:len(line) - len(s)]
-        for k, v in updates.items():
-            if s.startswith(f'{k}:'):
-                comment = ''
-                if '#' in s:
-                    comment = '  #' + s.split('#', 1)[1]
-                lines[i] = f'{indent}{k}: {v}{comment}'
-                break
-    tmp = p.with_suffix('.yaml.tmp')
-    tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    tmp.replace(p)
+    with _CONFIG_WRITE_LOCK:
+        lines = p.read_text(encoding='utf-8').splitlines()
+        for i, line in enumerate(lines):
+            s = line.lstrip()
+            if not s or s.startswith('#'):
+                continue
+            indent = line[:len(line) - len(s)]
+            for k, v in updates.items():
+                if s.startswith(f'{k}:'):
+                    comment = ''
+                    if '#' in s:
+                        comment = '  #' + s.split('#', 1)[1]
+                    lines[i] = f'{indent}{k}: {v}{comment}'
+                    break
+        _write_text_atomic(p, '\n'.join(lines) + '\n')
 
 
 def _pick_custom_spawn(tpath: Path, ox: float, oy: float, res: float, w: int, h: int) -> str:
@@ -284,6 +322,7 @@ def select_active_map(map_dir: str, terrain_file: str = '') -> dict:
     mpath = (WORKSPACE / map_dir).resolve()
     if not _is_under_workspace(mpath) or mpath == WORKSPACE or not mpath.is_dir():
         raise ValueError(f'地图目录不存在或非法: {map_dir}')
+    map_dir = str(mpath.relative_to(WORKSPACE))
 
     _ensure_prior_pcd(mpath)
     if terrain_file:
@@ -355,7 +394,7 @@ def select_active_map(map_dir: str, terrain_file: str = '') -> dict:
 
 def load_terrain_overlay() -> dict:
     arena = get_nav_arena()
-    tpath = WORKSPACE / arena['terrain_file']
+    tpath = (WORKSPACE / arena['terrain_file']).resolve()
     out = {
         'length_m': arena['length_m'],
         'width_m': arena['width_m'],
@@ -364,7 +403,7 @@ def load_terrain_overlay() -> dict:
         'tunnel_pts': [],
         'trigger_pts': [],
     }
-    if not tpath.is_file():
+    if not _is_under_workspace(tpath) or not tpath.is_file():
         return out
     raw = tpath.read_bytes()
     if len(raw) < 36 or raw[:8] != b'PNAVTRN2':
@@ -423,39 +462,46 @@ def get_nav_switches() -> dict:
 
 def set_nav_switches(updates: dict) -> dict:
     ensure_configs()
-    cur = get_nav_switches()
-    for k in ('use_prior_terrain_map', 'match_on_startup', 'continuous_match_correction', 'allow_free_prior_ray_clear'):
-        if k in updates:
-            cur[k] = bool(updates[k])
     p = CONFIG_DIR / 'navigation.yaml'
-    lines = p.read_text(encoding='utf-8').splitlines()
-    found_free_clear = False
-    for i, line in enumerate(lines):
-        stripped = line.lstrip()
-        indent = line[:len(line) - len(stripped)]
-        for k, v in cur.items():
-            if stripped.startswith(f'{k}:'):
-                if k == 'allow_free_prior_ray_clear':
-                    found_free_clear = True
-                comment = ''
-                if '#' in stripped:
-                    comment = '  #' + stripped.split('#', 1)[1]
-                lines[i] = f'{indent}{k}: {"true" if v else "false"}{comment}'
-                break
-    if not found_free_clear:
-        val = 'true' if cur['allow_free_prior_ray_clear'] else 'false'
-        inserted = False
+    with _CONFIG_WRITE_LOCK:
+        cur = get_nav_switches()
+        for k in ('use_prior_terrain_map', 'match_on_startup', 'continuous_match_correction', 'allow_free_prior_ray_clear'):
+            if k in updates:
+                cur[k] = bool(updates[k])
+        lines = p.read_text(encoding='utf-8').splitlines()
+        found_free_clear = False
         for i, line in enumerate(lines):
-            if line.lstrip().startswith('near_override_radius_m:'):
-                indent = line[:len(line) - len(line.lstrip())]
-                lines.insert(i + 1, f'{indent}allow_free_prior_ray_clear: {val}  # 允许3D障碍带射线持续穿透后临时清除已搬走的实体先验障碍')
-                inserted = True
-                break
-        if not inserted:
-            lines.append(f'perception:\n  allow_free_prior_ray_clear: {val}')
-    tmp = p.with_suffix('.yaml.tmp')
-    tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    tmp.replace(p)
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            indent = line[:len(line) - len(stripped)]
+            for k, v in cur.items():
+                if stripped.startswith(f'{k}:'):
+                    if k == 'allow_free_prior_ray_clear':
+                        found_free_clear = True
+                    comment = ''
+                    if '#' in stripped:
+                        comment = '  #' + stripped.split('#', 1)[1]
+                    lines[i] = f'{indent}{k}: {"true" if v else "false"}{comment}'
+                    break
+        if not found_free_clear:
+            val = 'true' if cur['allow_free_prior_ray_clear'] else 'false'
+            inserted = False
+            for i, line in enumerate(lines):
+                if line.lstrip().startswith('near_override_radius_m:'):
+                    indent = line[:len(line) - len(line.lstrip())]
+                    lines.insert(i + 1, f'{indent}allow_free_prior_ray_clear: {val}  # 允许3D障碍带射线持续穿透后临时清除已搬走的实体先验障碍')
+                    inserted = True
+                    break
+            if not inserted:
+                for i, line in enumerate(lines):
+                    if line.strip() == 'perception:':
+                        lines.insert(i + 1, f'  allow_free_prior_ray_clear: {val}  # 允许3D障碍带射线持续穿透后临时清除已搬走的实体先验障碍')
+                        inserted = True
+                        break
+            if not inserted:
+                lines.append(f'perception:\n  allow_free_prior_ray_clear: {val}')
+        _write_text_atomic(p, '\n'.join(lines) + '\n')
     return cur
 
 
@@ -520,29 +566,28 @@ def get_auto_record() -> bool:
 def set_auto_record(enabled: bool) -> dict:
     ensure_configs()
     p = CONFIG_DIR / 'system.yaml'
-    raw = p.read_text(encoding='utf-8') if p.is_file() else ''
-    lines = raw.splitlines()
-    val = 'true' if enabled else 'false'
-    replaced = False
-    for i, line in enumerate(lines):
-        stripped = line.lstrip()
-        if stripped.startswith('bag_auto_record:'):
-            indent = line[:len(line) - len(stripped)]
-            comment = ''
-            if '#' in stripped:
-                comment = '  #' + stripped.split('#', 1)[1]
-            lines[i] = f'{indent}bag_auto_record: {val}{comment}'
-            replaced = True
-            break
-    if not replaced:
-        cfg = yaml.safe_load(raw) or {}
-        cfg.setdefault('logging', {})['bag_auto_record'] = bool(enabled)
-        out = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)
-    else:
-        out = '\n'.join(lines) + '\n'
-    tmp = p.with_suffix('.yaml.tmp')
-    tmp.write_text(out, encoding='utf-8')
-    tmp.replace(p)
+    with _CONFIG_WRITE_LOCK:
+        raw = p.read_text(encoding='utf-8') if p.is_file() else ''
+        lines = raw.splitlines()
+        val = 'true' if enabled else 'false'
+        replaced = False
+        for i, line in enumerate(lines):
+            stripped = line.lstrip()
+            if stripped.startswith('bag_auto_record:'):
+                indent = line[:len(line) - len(stripped)]
+                comment = ''
+                if '#' in stripped:
+                    comment = '  #' + stripped.split('#', 1)[1]
+                lines[i] = f'{indent}bag_auto_record: {val}{comment}'
+                replaced = True
+                break
+        if not replaced:
+            cfg = yaml.safe_load(raw) or {}
+            cfg.setdefault('logging', {})['bag_auto_record'] = bool(enabled)
+            out = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)
+        else:
+            out = '\n'.join(lines) + '\n'
+        _write_text_atomic(p, out)
     return {'ok': True, 'auto_record': bool(enabled)}
 
 
@@ -565,30 +610,29 @@ def set_sim_arena(arena: str) -> dict:
         raise ValueError(f'无效的仿真场地: {arena}（仅支持 rmul、rmuc 或 custom_room）')
     ensure_configs()
     p = CONFIG_DIR / 'sim.yaml'
-    raw = p.read_text(encoding='utf-8') if p.is_file() else ''
-    lines = raw.splitlines()
-    replaced = False
-    for i, line in enumerate(lines):
-        stripped = line.lstrip()
-        if stripped.startswith('arena:') and not stripped.startswith('arena_'):
-            indent = line[:len(line) - len(stripped)]
-            comment = ''
-            if '#' in stripped:
-                comment = '  #' + stripped.split('#', 1)[1]
-            lines[i] = f'{indent}arena: {val}{comment}'
-            replaced = True
-            break
-    if not replaced:
-        insert_at = 0
+    with _CONFIG_WRITE_LOCK:
+        raw = p.read_text(encoding='utf-8') if p.is_file() else ''
+        lines = raw.splitlines()
+        replaced = False
         for i, line in enumerate(lines):
-            if line.lstrip().startswith('arena_stl:'):
-                insert_at = i
+            stripped = line.lstrip()
+            if stripped.startswith('arena:') and not stripped.startswith('arena_'):
+                indent = line[:len(line) - len(stripped)]
+                comment = ''
+                if '#' in stripped:
+                    comment = '  #' + stripped.split('#', 1)[1]
+                lines[i] = f'{indent}arena: {val}{comment}'
+                replaced = True
                 break
-        lines.insert(insert_at, f'arena: {val}                       # Gazebo 仿真场地：rmul (3v3) | rmuc (7v7)')
-    out = '\n'.join(lines) + '\n'
-    tmp = p.with_suffix('.yaml.tmp')
-    tmp.write_text(out, encoding='utf-8')
-    tmp.replace(p)
+        if not replaced:
+            insert_at = 0
+            for i, line in enumerate(lines):
+                if line.lstrip().startswith('arena_stl:'):
+                    insert_at = i
+                    break
+            lines.insert(insert_at, f'arena: {val}                       # Gazebo 仿真场地：rmul (3v3) | rmuc (7v7) | custom_room')
+        out = '\n'.join(lines) + '\n'
+        _write_text_atomic(p, out)
     return {'ok': True, 'sim_arena': val}
 
 
@@ -621,8 +665,9 @@ def collect_terrain_catalog() -> dict:
     }
 
 
-def enforce_logs_quota() -> dict:
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+def enforce_logs_quota(protected: set[Path] | None = None) -> dict:
+    logs_root = _get_logs_dir()
+    logs_root.mkdir(parents=True, exist_ok=True)
     max_gb, keep_sessions = 10.0, 30
     try:
         sys_cfg = yaml.safe_load(load_config_text('system')) or {}
@@ -630,19 +675,54 @@ def enforce_logs_quota() -> dict:
         keep_sessions = int(sys_cfg.get('logging', {}).get('logs_keep_sessions', 30))
     except Exception:
         pass
-    sessions = sorted([p for p in LOGS_DIR.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime)
-    removed = []
+    protected_resolved = {p.resolve() for p in (protected or set())}
 
-    def total_bytes():
-        return sum(f.stat().st_size for d in sessions if d.exists() for f in d.rglob('*') if f.is_file())
+    def _safe_mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
 
-    while len(sessions) > keep_sessions or total_bytes() > max_gb * (1024 ** 3):
-        if len(sessions) <= 1:
-            break
-        oldest = sessions.pop(0)
-        shutil.rmtree(oldest, ignore_errors=True)
-        removed.append(oldest.name)
-    return {'sessions': len(sessions), 'removed': removed}
+    def _is_protected(d: Path) -> bool:
+        try:
+            rd = d.resolve()
+        except OSError:
+            return False
+        for prot in protected_resolved:
+            if rd == prot or prot.is_relative_to(rd):
+                return True
+        return False
+
+    with _QUOTA_LOCK:
+        sessions = sorted([p for p in logs_root.iterdir() if p.is_dir()], key=_safe_mtime)
+        removed = []
+
+        def total_bytes() -> int:
+            acc = 0
+            for d in sessions:
+                if not d.exists():
+                    continue
+                try:
+                    for f in d.rglob('*'):
+                        try:
+                            if f.is_file():
+                                acc += f.stat().st_size
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
+            return acc
+
+        while len(sessions) > keep_sessions or total_bytes() > max_gb * (1024 ** 3):
+            if len(sessions) <= 1:
+                break
+            victim_idx = next((i for i, d in enumerate(sessions) if not _is_protected(d)), None)
+            if victim_idx is None:
+                break
+            oldest = sessions.pop(victim_idx)
+            shutil.rmtree(oldest, ignore_errors=True)
+            removed.append(oldest.name)
+        return {'sessions': len(sessions), 'removed': removed}
 
 
 def list_reports() -> list[dict]:
@@ -718,6 +798,7 @@ def auto_generate_terrain(map_dir: str) -> dict:
     mpath = (WORKSPACE / map_dir).resolve()
     if not _is_under_workspace(mpath) or mpath == WORKSPACE or not mpath.is_dir():
         raise ValueError(f'地图目录不存在或非法: {map_dir}')
+    map_dir = str(mpath.relative_to(WORKSPACE))
     src_pcd = None
     for fname in ('map_full.pcd', 'prior_low.pcd', 'map.pcd'):
         cand = mpath / fname
@@ -804,7 +885,10 @@ class RosV2Bridge:
         self._nav_cmd_pub = None
         self._stack_proc: subprocess.Popen | None = None
         self._sim_proc: subprocess.Popen | None = None
+        self._sim_report_proc: subprocess.Popen | None = None
         self._opt_proc: subprocess.Popen | None = None
+        self._active_session_dir: Path | None = None
+        self._active_replay_bag: Path | None = None
         self._opt_log: list[str] = []
         self._opt_status = '空闲'
         self._opt_output = ''
@@ -813,8 +897,28 @@ class RosV2Bridge:
         self._sim_mode_label = '未运行'
         self._running_sim_arena: str | None = None
         self._bag_recorder_alive = False
-        self._last_quota_check = time.time()
+        self._shutdown_evt = threading.Event()
         self._start_ros_thread()
+        self._start_quota_thread()
+
+    def _protected_log_paths(self) -> set[Path]:
+        with self._lock:
+            out: set[Path] = set()
+            if self._active_session_dir is not None:
+                out.add(self._active_session_dir)
+            if self._active_replay_bag is not None:
+                out.add(self._active_replay_bag)
+            return out
+
+    def _start_quota_thread(self) -> None:
+        def quota_worker():
+            while not self._shutdown_evt.wait(300.0):
+                try:
+                    enforce_logs_quota(self._protected_log_paths())
+                except Exception:
+                    pass
+
+        threading.Thread(target=quota_worker, daemon=True).start()
 
     def _start_ros_thread(self) -> None:
         def runner():
@@ -826,9 +930,12 @@ class RosV2Bridge:
                 if not rclpy.ok():
                     rclpy.init()
                 node = Node('pnav_web_bridge')
-                self._node = node
-                self._loc_cmd_pub = node.create_publisher(String, '/localization/command_json', 10)
-                self._nav_cmd_pub = node.create_publisher(String, '/nav/command_json', 10)
+                loc_pub = node.create_publisher(String, '/localization/command_json', 10)
+                nav_pub = node.create_publisher(String, '/nav/command_json', 10)
+                with self._lock:
+                    self._node = node
+                    self._loc_cmd_pub = loc_pub
+                    self._nav_cmd_pub = nav_pub
 
                 def on_loc(msg):
                     try:
@@ -867,46 +974,68 @@ class RosV2Bridge:
                             self._bag_recorder_alive = alive
                     except Exception:
                         pass
-                    now_q = time.time()
-                    if now_q - self._last_quota_check >= 300.0:
-                        self._last_quota_check = now_q
-                        try:
-                            enforce_logs_quota()
-                        except Exception:
-                            pass
 
                 node.create_subscription(String, '/localization/status_json', on_loc, 10)
                 node.create_subscription(String, '/nav/status_json', on_nav, 10)
                 node.create_subscription(String, '/chassis/status_json', on_ch, 10)
                 node.create_timer(1.0, check_bag_node)
-                self._ros_ok = True
+                with self._lock:
+                    self._ros_ok = True
                 rclpy.spin(node)
             except Exception as exc:
-                self._stack_log.append(f'[桥接] ROS 2 桥接未激活: {exc}')
+                with self._lock:
+                    self._ros_ok = False
+                    self._stack_log.append(f'[桥接] ROS 2 桥接未激活: {exc}')
 
         t = threading.Thread(target=runner, daemon=True)
         t.start()
 
+    def shutdown(self) -> None:
+        self._shutdown_evt.set()
+        self.stop_optimizer()
+        self.stop_stack()
+        with self._lock:
+            node = self._node
+            self._node = None
+            self._loc_cmd_pub = None
+            self._nav_cmd_pub = None
+            self._ros_ok = False
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+        try:
+            import rclpy
+            rclpy.try_shutdown()
+        except Exception:
+            pass
+
     def publish_loc_cmd(self, payload: dict) -> dict:
-        if self._loc_cmd_pub is not None:
+        with self._lock:
+            pub = self._loc_cmd_pub
+        if pub is not None:
             from std_msgs.msg import String
             m = String()
             m.data = json.dumps(payload)
-            self._loc_cmd_pub.publish(m)
+            pub.publish(m)
             return {'ok': True, 'sent': payload}
         return {'ok': False, 'error': 'ROS 2 桥接未连接'}
 
     def publish_nav_cmd(self, payload: dict) -> dict:
-        if payload.get('action') == 'set_lock':
-            with self._lock:
+        with self._lock:
+            if payload.get('action') == 'set_lock':
                 self._control_locked = bool(payload.get('locked', False))
-        if self._nav_cmd_pub is not None:
+            pub = self._nav_cmd_pub
+        if pub is not None:
             from std_msgs.msg import String
             m = String()
             m.data = json.dumps(payload)
-            self._nav_cmd_pub.publish(m)
+            pub.publish(m)
             return {'ok': True, 'sent': payload}
-        return {'ok': True, 'local_only': True, 'sent': payload}
+        if payload.get('action') == 'set_lock':
+            return {'ok': True, 'local_only': True, 'sent': payload}
+        return {'ok': False, 'local_only': True, 'error': 'ROS 2 桥接未连接', 'sent': payload}
 
     def apply_switches(self, updates: dict, reset_origin: bool = False) -> dict:
         cur = set_nav_switches(updates)
@@ -1000,6 +1129,7 @@ class RosV2Bridge:
                 'use_prior_terrain_map': False,
                 'match_on_startup': False,
                 'continuous_match_correction': False,
+                'allow_free_prior_ray_clear': False,
             }, reset_origin=True)
             self.apply_quick_params({'obs_z_max_m': 0.45, 'match_z_max_m': 0.80, 'max_vel_xy_mps': 2.00})
             sim_arena_target = 'custom_room'
@@ -1132,13 +1262,17 @@ class RosV2Bridge:
             if self._stack_proc and self._stack_proc.poll() is None:
                 return {'ok': True, 'message': '导航栈已在运行中'}
             ensure_configs()
-            enforce_logs_quota()
+            logs_root = _get_logs_dir()
+            session_name = datetime.now().strftime('%Y%m%d_%H%M%S')
+            session_dir_path = logs_root / session_name
+            session_dir = str(session_dir_path)
+            self._active_session_dir = session_dir_path
+            self._active_replay_bag = None
+            enforce_logs_quota({session_dir_path})
             nav_arena = get_nav_arena()
             _ensure_prior_pcd(WORKSPACE / nav_arena['prior_map_dir'])
 
             env = _apply_local_dds_env(os.environ.copy())
-            session_name = datetime.now().strftime('%Y%m%d_%H%M%S')
-            session_dir = str(LOGS_DIR / session_name)
             is_gazebo = (mode != 'real')
             locked = (not is_gazebo)
             self._control_locked = locked
@@ -1176,11 +1310,18 @@ class RosV2Bridge:
 
             def drain(proc):
                 assert proc.stdout is not None
-                for line in proc.stdout:
-                    with self._lock:
-                        self._stack_log.append(line.rstrip())
-                        if len(self._stack_log) > 300:
-                            self._stack_log = self._stack_log[-300:]
+                try:
+                    for line in proc.stdout:
+                        with self._lock:
+                            self._stack_log.append(line.rstrip())
+                            if len(self._stack_log) > 300:
+                                self._stack_log = self._stack_log[-300:]
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+                    proc.wait()
 
             threading.Thread(target=drain, args=(self._stack_proc,), daemon=True).start()
             return {
@@ -1207,10 +1348,14 @@ class RosV2Bridge:
                 raise ValueError(f'目录下未找到有效的 ROS 2 bag metadata.yaml: {raw}')
             rate_val = max(0.1, min(5.0, float(rate)))
             ensure_configs()
-            enforce_logs_quota()
-            env = _apply_local_dds_env(os.environ.copy())
+            logs_root = _get_logs_dir()
             session_name = datetime.now().strftime('replay_%Y%m%d_%H%M%S')
-            session_dir = str(LOGS_DIR / session_name)
+            session_dir_path = logs_root / session_name
+            session_dir = str(session_dir_path)
+            self._active_session_dir = session_dir_path
+            self._active_replay_bag = bpath
+            enforce_logs_quota({session_dir_path, bpath})
+            env = _apply_local_dds_env(os.environ.copy())
             self._control_locked = False
             self._running_sim_arena = None
             label_name = bpath.parent.name if bpath.name == 'bag' else bpath.name
@@ -1234,11 +1379,18 @@ class RosV2Bridge:
 
             def drain_rep(proc):
                 assert proc.stdout is not None
-                for line in proc.stdout:
-                    with self._lock:
-                        self._stack_log.append(line.rstrip())
-                        if len(self._stack_log) > 300:
-                            self._stack_log = self._stack_log[-300:]
+                try:
+                    for line in proc.stdout:
+                        with self._lock:
+                            self._stack_log.append(line.rstrip())
+                            if len(self._stack_log) > 300:
+                                self._stack_log = self._stack_log[-300:]
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+                    proc.wait()
 
             threading.Thread(target=drain_rep, args=(self._stack_proc,), daemon=True).start()
             return {
@@ -1250,19 +1402,51 @@ class RosV2Bridge:
 
     @staticmethod
     def _kill_proc_unlocked(proc: subprocess.Popen | None) -> None:
-        """Terminate process group WITHOUT holding self._lock (prevents drain-thread deadlock, Fix P1-5!)."""
-        if proc and proc.poll() is None:
+        """Gracefully escalate SIGINT -> SIGTERM -> SIGKILL across process group without holding lock."""
+        if proc is None:
+            return
+        pgid = proc.pid
+        if proc.poll() is None:
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+                os.killpg(pgid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
             except Exception:
                 proc.terminate()
             try:
-                proc.wait(timeout=6.0)
+                proc.wait(timeout=8.0)
+                return
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    proc.kill()
+                pass
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                proc.kill()
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        else:
+            # Leader exited, still clean up any surviving children in the same session group.
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
 
     def stop_stack(self) -> dict:
         with self._lock:
@@ -1270,10 +1454,15 @@ class RosV2Bridge:
             self._stack_proc = None
             sim_proc = self._sim_proc
             self._sim_proc = None
+            rep_proc = self._sim_report_proc
+            self._sim_report_proc = None
+            self._active_session_dir = None
+            self._active_replay_bag = None
             self._sim_mode_label = '未运行'
             self._running_sim_arena = None
         self._kill_proc_unlocked(proc)
         self._kill_proc_unlocked(sim_proc)
+        self._kill_proc_unlocked(rep_proc)
         return {'ok': True, 'message': '导航栈与 Gazebo 进程已安全停止' if proc else '当前没有由页面启动的导航进程'}
 
     def start_optimizer(self, payload: dict) -> dict:
@@ -1290,8 +1479,9 @@ class RosV2Bridge:
                 raise ValueError(f'输入地图目录不存在: {src_raw}')
             if not (src / 'keyframes.txt').is_file():
                 raise ValueError('离线地图优化需要包含 keyframes.txt 与 clouds/ 的关键帧地图目录（单文件 prior_low.pcd 可直接用于「地形标注」或「180° 对称拼接」）')
-            if not _is_under_workspace(out):
-                raise ValueError('输出目录必须位于工作区内')
+            maps_root = MAPS_DIR.resolve()
+            if not out.is_relative_to(maps_root) or out == maps_root:
+                raise ValueError('输出目录必须位于工作区 maps/ 子目录下')
             if out == src or out.is_relative_to(src) or src.is_relative_to(out):
                 raise ValueError('输出目录不能与输入目录重叠')
             threads = max(1, min(32, int(payload.get('threads', 4))))
@@ -1376,26 +1566,43 @@ class RosV2Bridge:
 
             def drain_sim(proc):
                 assert proc.stdout is not None
-                for line in proc.stdout:
-                    with self._lock:
-                        self._stack_log.append('[回归] ' + line.rstrip())
-                        if len(self._stack_log) > 300:
-                            self._stack_log = self._stack_log[-300:]
-                rc = proc.wait()
+                try:
+                    for line in proc.stdout:
+                        with self._lock:
+                            self._stack_log.append('[回归] ' + line.rstrip())
+                            if len(self._stack_log) > 300:
+                                self._stack_log = self._stack_log[-300:]
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+                    rc = proc.wait()
                 if rc == 0 and report_script.is_file():
                     rep = subprocess.Popen(
-                        [sys.executable, str(report_script), str(out_dir)],
+                        [sys.executable, str(report_script), str(out_dir), str(tpath)],
                         cwd=str(WORKSPACE), env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                         preexec_fn=os.setsid,
                     )
+                    with self._lock:
+                        self._sim_report_proc = rep
                     assert rep.stdout is not None
-                    for line in rep.stdout:
+                    try:
+                        for line in rep.stdout:
+                            with self._lock:
+                                self._stack_log.append('[报告] ' + line.rstrip())
+                                if len(self._stack_log) > 300:
+                                    self._stack_log = self._stack_log[-300:]
+                    finally:
+                        try:
+                            rep.stdout.close()
+                        except Exception:
+                            pass
+                        rep.wait()
                         with self._lock:
-                            self._stack_log.append('[报告] ' + line.rstrip())
-                            if len(self._stack_log) > 300:
-                                self._stack_log = self._stack_log[-300:]
-                    rep.wait()
+                            if self._sim_report_proc is rep:
+                                self._sim_report_proc = None
 
             threading.Thread(target=drain_sim, args=(self._sim_proc,), daemon=True).start()
         return {'ok': True, 'started': True}
@@ -1409,7 +1616,10 @@ class RosV2Bridge:
         cfg_quick = get_quick_params()
         with self._lock:
             stack_running = self._stack_proc is not None and self._stack_proc.poll() is None
-            sim_running = self._sim_proc is not None and self._sim_proc.poll() is None
+            sim_running = (
+                (self._sim_proc is not None and self._sim_proc.poll() is None)
+                or (self._sim_report_proc is not None and self._sim_report_proc.poll() is None)
+            )
             opt_running = self._opt_proc is not None and self._opt_proc.poll() is None
             loc_fresh = (now - self._loc_stamp) < 2.5
             nav_fresh = (now - self._nav_stamp) < 2.5
@@ -1418,11 +1628,11 @@ class RosV2Bridge:
             has_odom = bool(self._loc_status.get('has_odom', False))
             sensor_age = float(self._loc_status.get('sensor_age_s', 99.0))
             live_stack = stack_running or loc_fresh or nav_fresh
-            eff_switches = (
-                self._loc_status.get('switches')
-                if (loc_fresh and isinstance(self._loc_status.get('switches'), dict))
-                else cfg_switches
-            )
+            eff_switches = dict(cfg_switches)
+            if loc_fresh and isinstance(self._loc_status.get('switches'), dict):
+                eff_switches.update(self._loc_status['switches'])
+            if nav_fresh and 'allow_free_prior_ray_clear' in self._nav_status:
+                eff_switches['allow_free_prior_ray_clear'] = bool(self._nav_status['allow_free_prior_ray_clear'])
             eff_quick = {
                 'obs_z_max_m': (
                     round(float(self._nav_status['obs_z_max_m']), 3)

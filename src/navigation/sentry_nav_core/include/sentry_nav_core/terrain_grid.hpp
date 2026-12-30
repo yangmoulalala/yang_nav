@@ -25,6 +25,7 @@ enum TerrainLabel : uint8_t {
 class TerrainGrid {
 public:
   bool loadBin(const std::string& path, std::string* error = nullptr);
+  void clear();
   bool empty() const { return width_ == 0 || height_ == 0; }
 
   /// Create a flat synthetic terrain grid (useful for unit tests and no-prior mode).

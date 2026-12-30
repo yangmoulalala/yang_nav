@@ -7,6 +7,7 @@
 #include <tf2_ros/transform_listener.h>
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <localization_interfaces/msg/frontend_frame.hpp>
 #include <localization_interfaces/msg/frontend_odometry.hpp>
@@ -41,10 +42,10 @@ private:
 
   void loadNavigationConfig(const std::string& config_path);
   bool lookupImuFromBody();
-  void onFrontendOdometry(const localization_interfaces::msg::FrontendOdometry::SharedPtr msg);
-  void onFrontendFrame(const localization_interfaces::msg::FrontendFrame::SharedPtr msg);
-  void onFrontendSession(const localization_interfaces::msg::FrontendSession::SharedPtr msg);
-  void onCommandJson(const std_msgs::msg::String::SharedPtr msg);
+  void onFrontendOdometry(localization_interfaces::msg::FrontendOdometry::ConstSharedPtr msg);
+  void onFrontendFrame(localization_interfaces::msg::FrontendFrame::ConstSharedPtr msg);
+  void onFrontendSession(localization_interfaces::msg::FrontendSession::ConstSharedPtr msg);
+  void onCommandJson(std_msgs::msg::String::ConstSharedPtr msg);
   void onTriggerMatch(const std_srvs::srv::Trigger::Request::SharedPtr req,
                       std_srvs::srv::Trigger::Response::SharedPtr res);
 
@@ -60,8 +61,11 @@ private:
   void runStartupOrManualMatch(double hint_x, double hint_y, double hint_yaw, bool auto_apply);
   void applyMapBodyPose(double x, double y, double yaw, bool anchor_z = true,
                         const Eigen::Isometry3d* ref_T_odom_body = nullptr);
-  double targetAnchorZ(double x, double y) const;
-  void computeLocalMatchBand(double x, double y, float& z_min_out, float& z_max_out) const;
+  double targetAnchorZ(double x, double y, bool use_prior) const;
+  void computeLocalMatchBand(double x, double y, bool use_prior,
+                             float& z_min_out, float& z_max_out) const;
+  void refreshMatcherCacheLocked();
+  void reloadPriorLocked();
   void syncAutoMapperConfig();
   void reloadMapFromConfig();
 
@@ -97,12 +101,17 @@ private:
   // Core components (matcher_ guarded by matcher_mtx_)
   mutable std::mutex matcher_mtx_;
   LowBandMatcher matcher_;
+  std::atomic<float> cached_match_z_min_{0.08f};
+  std::atomic<float> cached_match_z_max_{1.00f};
+  std::atomic<size_t> cached_prior_pts_{0};
+  std::atomic<bool> cached_has_prior_{false};
   AutoMapper auto_mapper_;
   AutoMapper full_mapper_;  // Full-height + floor 3D map (z in [-0.30, 1.80]m) for custom-room terrain annotation
 
   // Live state (guarded by state_mtx_)
   mutable std::mutex state_mtx_;
   Eigen::Isometry3d T_map_odom_ = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d last_T_odom_sensor_ = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d last_T_odom_body_ = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d last_T_map_body_ = Eigen::Isometry3d::Identity();
   bool has_odom_ = false;
@@ -114,16 +123,22 @@ private:
   uint64_t current_epoch_ = 0;
   bool has_epoch_ = false;
   bool pending_epoch_reanchor_ = false;
+  uint64_t match_gen_ = 0;
   bool startup_match_done_ = false;
   double last_startup_attempt_s_ = -1e9;
   bool pause_match_update_ = false;  // Gate A during TUNNEL_DUCK
   double last_continuous_match_s_ = -1e9;
-  double last_sensor_wall_s_ = 0.0;
+  bool has_sensor_steady_ = false;
+  std::chrono::steady_clock::time_point last_sensor_steady_{};
   std::string loc_mode_str_ = "WAIT_SENSORS";
   std::string loc_detail_str_ = "waiting for ZLIO frames";
 
   std::deque<AccumFrame> accum_frames_;
   MatchResult last_match_;
+  Eigen::Isometry3d last_match_T_odom_body_ = Eigen::Isometry3d::Identity();
+  uint64_t last_match_epoch_ = 0;
+  uint64_t last_match_instance_id_ = 0;
+  bool last_match_has_ref_ = false;
   bool has_pending_match_ = false;
 
   // Async background matcher worker (keeps 200Hz TF publishing completely non-blocking!)
@@ -132,6 +147,7 @@ private:
   std::thread match_thread_;
 
   // ROS interfaces
+  rclcpp::CallbackGroup::SharedPtr pred_cb_group_;
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;

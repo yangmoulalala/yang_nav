@@ -53,12 +53,12 @@ def build(context):
     # arena's own spawn (rmul red, rmuc blue)
     team = _str(context, 'team').lower() or sdf_builder.ARENAS[arena]['spawn_team']
 
-    # Dynamic obstacles (moving opponent robots in Gazebo, visible to gpu_lidar + physics):
+    # Dynamic obstacles & chassis_sim parameters from config/sim.yaml:
     # - launch arg dynamic_obstacles:=true|false|auto ('auto' reads config/sim.yaml, default true)
     dyn_arg = _str(context, 'dynamic_obstacles').lower()
     sim_cfg = _str(context, 'sim_config')
     if not sim_cfg:
-        ws_roots = [Path(__file__).resolve().parents[4], Path.cwd(), Path('/home/yang/yang_nav')]
+        ws_roots = [*Path(__file__).resolve().parents[:6], Path.cwd()]
         for root in ws_roots:
             for name in ('sim.yaml', 'sim.default.yaml'):
                 candidate = root / 'config' / name
@@ -67,6 +67,19 @@ def build(context):
                     break
             if sim_cfg:
                 break
+    chassis_sim_extra = {}
+    if sim_cfg and Path(sim_cfg).is_file():
+        try:
+            import yaml
+            scfg = yaml.safe_load(Path(sim_cfg).read_text(encoding='utf-8')) or {}
+            csim = scfg.get('chassis_sim') or {}
+            if isinstance(csim, dict):
+                if 'free_spin_radps' in csim:
+                    chassis_sim_extra['free_spin_radps'] = float(csim['free_spin_radps'])
+                if 'fold_duration_s' in csim:
+                    chassis_sim_extra['fold_duration_s'] = max(0.0, float(csim['fold_duration_s']))
+        except Exception:
+            pass
     cfg_enabled, cfg_obstacles = A.load_dynamic_obstacles(arena=arena, config_path=sim_cfg or None)
     if dyn_arg in ('0', 'false', 'no', 'off'):
         dyn_obstacles = []
@@ -110,7 +123,8 @@ def build(context):
                                      'use_sim_time': True}]))
     if _bool(context, 'chassis'):
         actions.append(Node(package='sentry_gazebo', executable='chassis_sim', output='screen',
-                            parameters=[{'use_sim_time': True, 'gimbal_yaw_offset': offset}]))
+                            parameters=[{'use_sim_time': True, 'gimbal_yaw_offset': offset,
+                                         **chassis_sim_extra}]))
 
     if dyn_obstacles:
         actions.append(Node(

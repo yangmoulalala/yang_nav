@@ -41,6 +41,24 @@ from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 
 
+def _find_workspace() -> Path:
+    here = Path(__file__).resolve()
+    for p in here.parents:
+        if (p / 'config').is_dir() and (p / 'src').is_dir():
+            return p
+    return Path.cwd()
+
+
+def _read_yaml_dict(path_str: str) -> dict:
+    p = Path(path_str)
+    if p.is_file():
+        try:
+            return yaml.safe_load(p.read_text(encoding='utf-8')) or {}
+        except Exception:
+            pass
+    return {}
+
+
 def _read_logging_defaults(workspace: Path) -> tuple[bool, int]:
     for name in ('system.yaml', 'system.default.yaml'):
         p = workspace / 'config' / name
@@ -127,9 +145,7 @@ def _resolve_replay_bag(raw_bag: str, workspace: Path) -> tuple[Path, set[str]]:
 
 
 def _build_launch(context):
-    workspace = Path(__file__).resolve().parents[4]
-    if not (workspace / 'config').is_dir():
-        workspace = Path('/home/yang/yang_nav')
+    workspace = _find_workspace()
 
     mode = LaunchConfiguration('mode').perform(context).strip().lower()
     # Backward compatibility if caller passes transport:=serial|sim
@@ -143,12 +159,46 @@ def _build_launch(context):
     is_gazebo = (mode == 'gazebo')
     is_replay = (mode == 'replay')
     is_real = (mode == 'real')
-    lidar = LaunchConfiguration('lidar').perform(context).strip().lower() or 'single'
+    nav_cfg = LaunchConfiguration('navigation_config').perform(context)
+    hw_cfg = LaunchConfiguration('hardware_config').perform(context)
+    nav_dict = _read_yaml_dict(nav_cfg)
+    hw_dict = _read_yaml_dict(hw_cfg)
+
+    lidar_arg = LaunchConfiguration('lidar').perform(context).strip().lower()
+    if lidar_arg in ('', 'auto'):
+        lidar = str((hw_dict.get('lidar') or {}).get('mode', 'single')).strip().lower()
+        if lidar not in ('single', 'dual'):
+            lidar = 'single'
+    else:
+        lidar = lidar_arg
+    lidar_min_range = None
+    try:
+        raw_min_r = (hw_dict.get('lidar') or {}).get('min_range_m')
+        if raw_min_r is not None:
+            val = float(raw_min_r)
+            if 0.2 <= val <= 0.5:
+                lidar_min_range = val
+    except (TypeError, ValueError):
+        pass
+
+    zlio_guard_params: dict[str, float] = {}
+    guard_cfg = nav_dict.get('zlio_guard') or {}
+    if isinstance(guard_cfg, dict):
+        for yaml_key, param_key in (
+            ('max_valid_speed_mps', 'guard.max_valid_speed_mps'),
+            ('max_single_step_jump_m', 'guard.max_single_step_jump_m'),
+        ):
+            if yaml_key in guard_cfg:
+                try:
+                    val = float(guard_cfg[yaml_key])
+                    if val > 0.0:
+                        zlio_guard_params[param_key] = val
+                except (TypeError, ValueError):
+                    pass
+
     launch_gazebo = LaunchConfiguration('launch_gazebo').perform(context).strip().lower() in ('1', 'true', 'yes')
     launch_lidar = LaunchConfiguration('launch_lidar').perform(context).strip().lower() in ('1', 'true', 'yes')
     gui = LaunchConfiguration('gui').perform(context).strip().lower() in ('1', 'true', 'yes')
-    nav_cfg = LaunchConfiguration('navigation_config').perform(context)
-    hw_cfg = LaunchConfiguration('hardware_config').perform(context)
     session_dir = LaunchConfiguration('session_dir').perform(context)
     auto_record_raw = LaunchConfiguration('auto_record').perform(context).strip().lower()
     if auto_record_raw == 'auto':
@@ -191,6 +241,7 @@ def _build_launch(context):
         platform_cfg_dir,
         modules=('lidar_fusion', 'frontend'),
         lidar=lidar,
+        lidar_min_range=lidar_min_range,
     )
     fusion_params = str(Path(param_bundle.name) / 'lidar_fusion.yaml')
     frontend_params = str(Path(param_bundle.name) / 'frontend.yaml')
@@ -308,20 +359,22 @@ def _build_launch(context):
             package='frontend',
             plugin='zlio::ros::OdometryNode',
             name='zlio',
-            parameters=[frontend_params, {'use_sim_time': use_sim_time}],
+            parameters=[frontend_params, {'use_sim_time': use_sim_time, **zlio_guard_params}],
             remappings=[('lidar', '/lidar/points'), ('imu', imu_topic)],
             extra_arguments=[{'use_intra_process_comms': True}],
         ),
     ]
     if is_real:
         # Real car STM32H723 USB-CDC driver (Gazebo uses sentry_gazebo/chassis_sim; replay never opens serial!)
+        hw_transport = str((hw_dict.get('chassis') or {}).get('transport', 'serial_cdc')).strip().lower()
+        chassis_transport = 'pty' if hw_transport == 'pty' else 'serial'
         composable_nodes.append(ComposableNode(
             package='chassis_comm',
             plugin='chassis_comm::ChassisCommNode',
             name='chassis_comm',
             parameters=[{
                 'hardware_config': hw_cfg,
-                'transport': 'serial',
+                'transport': chassis_transport,
                 'use_sim_time': False,
             }],
             extra_arguments=[{'use_intra_process_comms': True}],
@@ -384,9 +437,7 @@ def _build_launch(context):
 
 
 def generate_launch_description():
-    workspace = Path(__file__).resolve().parents[4]
-    if not (workspace / 'config').is_dir():
-        workspace = Path('/home/yang/yang_nav')
+    workspace = _find_workspace()
 
     default_session = str(workspace / 'logs' / datetime.now().strftime('%Y%m%d_%H%M%S'))
     default_dds_profile = os.environ.get('FASTRTPS_DEFAULT_PROFILES_FILE') or str(workspace / 'config' / 'fastdds_shm.xml')
@@ -411,7 +462,7 @@ def generate_launch_description():
         DeclareLaunchArgument('bag', default_value='', description='MCAP bag or session directory for mode:=replay'),
         DeclareLaunchArgument('replay_rate', default_value='1.0', description='Playback rate multiplier in mode:=replay'),
         DeclareLaunchArgument('replay_loop', default_value='false', description='Loop playback in mode:=replay'),
-        DeclareLaunchArgument('lidar', default_value='single', description='single | dual'),
+        DeclareLaunchArgument('lidar', default_value='auto', description='auto (from hardware.yaml) | single | dual'),
         DeclareLaunchArgument('navigation_config', default_value=str(workspace / 'config' / 'navigation.yaml')),
         DeclareLaunchArgument('hardware_config', default_value=str(workspace / 'config' / 'hardware.yaml')),
         DeclareLaunchArgument('session_dir', default_value=default_session),

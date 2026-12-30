@@ -45,36 +45,52 @@ bool TerrainGrid::loadBin(const std::string& path, std::string* error) {
     if (error) *error = "invalid grid dimensions or header floats in " + path;
     return false;
   }
+  std::vector<uint8_t> new_label(n);
+  std::vector<uint8_t> new_tunnel_trigger(n);
+  std::vector<float> new_z_ground(n);
+  std::vector<float> new_clearance(n);
+  std::vector<float> new_dir_rad(n);
+
+  in.read(reinterpret_cast<char*>(new_label.data()), static_cast<std::streamsize>(n));
+  in.read(reinterpret_cast<char*>(new_tunnel_trigger.data()), static_cast<std::streamsize>(n));
+  in.read(reinterpret_cast<char*>(new_z_ground.data()), static_cast<std::streamsize>(n * sizeof(float)));
+  in.read(reinterpret_cast<char*>(new_clearance.data()), static_cast<std::streamsize>(n * sizeof(float)));
+  in.read(reinterpret_cast<char*>(new_dir_rad.data()), static_cast<std::streamsize>(n * sizeof(float)));
+  if (!in) {
+    if (error) *error = "truncated terrain.bin payload in " + path;
+    return false;
+  }
+  // Sanitize any NaN/Inf dir_rad entries so corrupted maps never inject NaN into MPPI yaw cost
+  for (float& a : new_dir_rad) {
+    if (!std::isfinite(a)) a = 0.0f;
+  }
   width_ = static_cast<int>(hdr.width);
   height_ = static_cast<int>(hdr.height);
   resolution_ = hdr.resolution;
   origin_x_ = hdr.origin_x;
   origin_y_ = hdr.origin_y;
   tunnel_trigger_margin_m_ = hdr.tunnel_trigger_margin_m;
-
-  label_.resize(n);
-  tunnel_trigger_.resize(n);
-  z_ground_.resize(n);
-  clearance_.resize(n);
-  dir_rad_.resize(n);
-
-  in.read(reinterpret_cast<char*>(label_.data()), n);
-  in.read(reinterpret_cast<char*>(tunnel_trigger_.data()), n);
-  in.read(reinterpret_cast<char*>(z_ground_.data()), n * sizeof(float));
-  in.read(reinterpret_cast<char*>(clearance_.data()), n * sizeof(float));
-  in.read(reinterpret_cast<char*>(dir_rad_.data()), n * sizeof(float));
-  if (!in) {
-    if (error) *error = "truncated terrain.bin payload in " + path;
-    width_ = height_ = 0;
-    return false;
-  }
-  // Sanitize any NaN/Inf dir_rad entries so corrupted maps never inject NaN into MPPI yaw cost
-  for (float& a : dir_rad_) {
-    if (!std::isfinite(a)) a = 0.0f;
-  }
+  label_ = std::move(new_label);
+  tunnel_trigger_ = std::move(new_tunnel_trigger);
+  z_ground_ = std::move(new_z_ground);
+  clearance_ = std::move(new_clearance);
+  dir_rad_ = std::move(new_dir_rad);
   rebuildTunnelDuck(tunnel_duck_margin_m_);
   rebuildTunnelDist();
   return true;
+}
+
+void TerrainGrid::clear() {
+  width_ = 0;
+  height_ = 0;
+  has_tunnel_cells_ = false;
+  label_.clear();
+  tunnel_trigger_.clear();
+  tunnel_duck_.clear();
+  tunnel_dist_.clear();
+  z_ground_.clear();
+  clearance_.clear();
+  dir_rad_.clear();
 }
 
 void TerrainGrid::createSynthetic(int width, int height, float resolution, float origin_x, float origin_y) {
@@ -484,7 +500,7 @@ bool TerrainGrid::findNearestSafeOutsideTunnel(float from_x, float from_y,
 
   auto isTraversable = [this](int c, int r) -> bool {
     const uint8_t lab = label_[static_cast<size_t>(r) * width_ + c];
-    return lab != TERRAIN_OBSTACLE && lab != TERRAIN_UNKNOWN;
+    return lab != TERRAIN_OBSTACLE && lab != TERRAIN_UNKNOWN && lab != TERRAIN_STEP_HIGH;
   };
   auto isSafeOutside = [&](int c, int r, float wx, float wy) -> bool {
     if (!isTraversable(c, r)) return false;
@@ -516,7 +532,7 @@ bool TerrainGrid::findNearestSafeOutsideTunnel(float from_x, float from_y,
       out_xy = Eigen::Vector2f(wx, wy);
       return true;
     }
-    const bool start_cell = (cc == sc && cr == sr);
+    const bool cur_traversable = isTraversable(cc, cr);
     for (int k = 0; k < 4; ++k) {
       const int nc = cc + kDc[k];
       const int nr = cr + kDr[k];
@@ -528,9 +544,9 @@ bool TerrainGrid::findNearestSafeOutsideTunnel(float from_x, float from_y,
       const float dx = nwx - from_x;
       const float dy = nwy - from_y;
       if (dx * dx + dy * dy > max_r2) continue;
-      // Allow stepping out from start cell even if robot pose drifted onto a wall edge,
+      // Allow escaping up to 0.25m out of a wall edge when start pose drifted onto an obstacle cell,
       // otherwise strictly follow passable terrain so we never pick a point behind a wall!
-      if (!isTraversable(nc, nr) && !(start_cell && (dx * dx + dy * dy) <= 0.25f * 0.25f)) continue;
+      if (!isTraversable(nc, nr) && (cur_traversable || (dx * dx + dy * dy) > 0.25f * 0.25f)) continue;
       vis[nidx] = 1;
       q.emplace(nc, nr);
     }

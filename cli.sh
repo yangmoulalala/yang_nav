@@ -92,9 +92,9 @@ case "$cmd" in
     cat <<USAGE
 Usage: bash cli.sh <command> [args...]
   init-config           Copy missing config/*.default.yaml -> config/*.yaml
-  build                 Build workspace (colcon, ROS_LOCALHOST_ONLY=1)
+  build                 Build workspace (colcon, FastDDS SHM profile)
   test [--fast|--full]  Run regression suite & unit tests
-  run-web               Start 7-tab responsive WebUI workbench
+  run-web               Start 5-tab responsive WebUI workbench
   run-nav               Start unified single-process ROS 2 navigation stack
   run-gazebo            Start Gazebo 3D physics simulation (arena:=rmul|rmuc|custom_room)
   run-replay <bag_dir>  Replay recorded MCAP bag through live ZLIO + localizer + nav core

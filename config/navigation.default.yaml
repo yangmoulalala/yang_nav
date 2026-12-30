@@ -1,9 +1,7 @@
 # yang_nav v2 定位与导航核心配置模板（首次构建/运行自动复制为本机 config/navigation.yaml）
 # 坐标系约定（右手系，+Z 向上）：
 #   - 3v3 (rmul_2027, 8x12m)：己方视角左下角（补给区转角）为 (0,0,0)，+X 沿 8m 短边指向己方右翼，+Y 沿 12m 长边指向敌方。
-#   - 7v7 (rmuc_2027, 28x15m)：己方视角右下角为 (0,0,0)，+X 沿 28m 长边指向敌方，+Y 沿 15m 短边指向己方左翼。
-
-source: sim                       # real | sim | light_sim | replay
+#   - 7v7 (rmuc_2027, 28x16m)：己方视角右下角为 (0,0,0)，+X 沿 28m 长边指向敌方，+Y 沿 16m 短边指向己方左翼。
 
 # ---- 三个正交布尔功能开关 ----
 switches:
@@ -13,9 +11,9 @@ switches:
 
 # ---- 场地与出生偏移 ----
 arena:
-  name: rmul_2027                 # rmul_2027 (8x12m) | rmuc_2027 (28x15m)
+  name: rmul_2027                 # rmul_2027 (8x12m) | rmuc_2027 (28x16m)
   length_m: 8.0                   # X 方向场地尺寸 (m)（3v3 短边 8.0m / 7v7 长边 28.0m）
-  width_m: 12.0                   # Y 方向场地尺寸 (m)（3v3 长边 12.0m / 7v7 短边 15.0m）
+  width_m: 12.0                   # Y 方向场地尺寸 (m)（3v3 长边 12.0m / 7v7 短边 16.0m）
   spawn_pose_self: [1.25, 1.25, 1.5708]  # 己方视角出生位姿 [x0, y0, yaw0_rad]（3v3 己方左下角原点系，朝 +Y 敌方）
   gimbal_height_m: 0.05           # gimbal_nav 原点相对赛场地面的真实高度 (m)（URDF 实测 0.047~0.055m）
   prior_map_dir: maps/rmul/RMUL2027_3V3_V1.0.0_terrain  # 先验低空点云包路径
@@ -121,7 +119,7 @@ controller:
   max_acc_wr_radps2: 8.0          # 最大角加速度 (rad/s^2)
   weight_path: 14.0               # 路径贴合权重
   weight_progress: 10.0           # 前瞻推进权重
-  weight_obstacle: 45.0           # 扫掠正方形 8 点 ESDF 排斥权重
+  weight_obstacle: 45.0           # 扫掠正方形 20 圆盘 ESDF 排斥权重
   weight_smooth: 1.5              # 控制平滑权重
   weight_yaw_align: 22.0          # 3-DOF 模式 90° 四向对称朝向对齐权重
   stuck_check_window_s: 1.5       # 卡滞检测时间窗 (s)

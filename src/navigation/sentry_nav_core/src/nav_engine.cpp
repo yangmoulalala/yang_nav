@@ -19,7 +19,13 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
     if (error) *error = "config file not found: " + yaml_path;
     return false;
   }
-  const YAML::Node root = YAML::LoadFile(yaml_path);
+  YAML::Node root;
+  try {
+    root = YAML::LoadFile(yaml_path);
+  } catch (const std::exception& e) {
+    if (error) *error = std::string("invalid YAML in ") + yaml_path + ": " + e.what();
+    return false;
+  }
   NavEngineConfig c;
   if (const auto sw = root["switches"]) {
     c.use_prior_terrain_map = sw["use_prior_terrain_map"].as<bool>(c.use_prior_terrain_map);
@@ -118,6 +124,10 @@ bool NavEngine::loadConfigYaml(const std::string& yaml_path, std::string* error)
     c.planner.reroute_cooldown_s = pl["reroute_cooldown_s"].as<float>(4.0f);
   }
   if (const auto ct = root["controller"]) {
+    if (ct["control_rate_hz"]) {
+      const float hz = ct["control_rate_hz"].as<float>(c.control_rate_hz);
+      if (std::isfinite(hz) && hz >= 10.0f && hz <= 200.0f) c.control_rate_hz = hz;
+    }
     c.xy_goal_tolerance_m = ct["xy_goal_tolerance_m"].as<float>(0.15f);
     c.reacquire_distance_m = ct["reacquire_distance_m"].as<float>(0.25f);
     c.mppi.horizon_steps = ct["horizon_steps"].as<int>(20);
@@ -159,23 +169,53 @@ void NavEngine::configure(const NavEngineConfig& cfg) {
   costmap_.configure(cfg_.costmap);
   planner_.configure(cfg_.planner);
   mppi_.configure(cfg_.mppi);
-  if (!terrain_.empty() && std::abs(terrain_.tunnelDuckMargin() - cfg_.tunnel_duck_margin_m) > 1e-4f) {
-    terrain_.rebuildTunnelDuck(cfg_.tunnel_duck_margin_m);
+  if (!terrain_.empty()) {
+    if (std::abs(terrain_.tunnelTriggerMargin() - cfg_.tunnel_trigger_margin_m) > 1e-4f) {
+      terrain_.rebuildTunnelTrigger(cfg_.tunnel_trigger_margin_m);
+    }
+    if (std::abs(terrain_.tunnelDuckMargin() - cfg_.tunnel_duck_margin_m) > 1e-4f) {
+      terrain_.rebuildTunnelDuck(cfg_.tunnel_duck_margin_m);
+    }
   }
+}
+
+void NavEngine::resetForMapReload() {
+  costmap_.invalidateStaticCache();
+  planner_.resetRerouteState();
+  last_plan_.path.clear();
+  last_replan_s_ = -1e9;
+  holding_goal_ = false;
+  has_last_raw_goal_ = false;
+  passage_mode_ = PassageMode::FREE_CRUISE;
+  on_slope_context_ = false;
+  has_tunnel_anchor_ = false;
+  has_slope_anchor_ = false;
+  has_narrow_corridor_ = false;
+  overhead_clear_since_s_ = -1.0;
+  slope_clear_since_s_ = -1.0;
+  has_last_outside_tunnel_ = false;
+  fold_fault_elapsed_s_ = 0.0;
+  last_fold_fault_tick_s_ = -1.0;
+  fold_fault_banned_tunnel_ = false;
+  resetStuckState();
+  resetTunnelTimeoutState(true);
+  mppi_.resetWarmStart();
+}
+
+void NavEngine::clearTerrain() {
+  terrain_.clear();
+  resetForMapReload();
 }
 
 bool NavEngine::loadTerrainBin(const std::string& bin_path, std::string* error) {
   if (!terrain_.loadBin(bin_path, error)) return false;
+  if (std::abs(terrain_.tunnelTriggerMargin() - cfg_.tunnel_trigger_margin_m) > 1e-4f) {
+    terrain_.rebuildTunnelTrigger(cfg_.tunnel_trigger_margin_m);
+  }
   if (std::abs(terrain_.tunnelDuckMargin() - cfg_.tunnel_duck_margin_m) > 1e-4f) {
     terrain_.rebuildTunnelDuck(cfg_.tunnel_duck_margin_m);
   }
-  costmap_.invalidateStaticCache();
-  last_plan_.path.clear();
-  last_replan_s_ = -1e9;
-  holding_goal_ = false;
-  resetStuckState();
-  resetTunnelTimeoutState(true);
-  mppi_.resetWarmStart();
+  resetForMapReload();
   return true;
 }
 
@@ -543,6 +583,18 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   out.fold_state = in.fold_state;
   out.fold_state_fresh = in.has_fold_state;
 
+  // Handle backward clock rewind (e.g. bag replay --loop or Gazebo reset) so timers/cooldowns never freeze!
+  if (last_step_s_ > -1e8 && in.now_s < last_step_s_ - 1e-4) {
+    last_replan_s_ = -1e9;
+    overhead_clear_since_s_ = -1.0;
+    slope_clear_since_s_ = -1.0;
+    last_tunnel_tick_s_ = -1.0;
+    last_fold_fault_tick_s_ = -1.0;
+    if (tunnel_retreating_) tunnel_retreat_started_s_ = in.now_s;
+    resetStuckState();
+  }
+  last_step_s_ = in.now_s;
+
   auto syncPassageOutputs = [&](PassageMode m) {
     out.passage_mode = m;
     const bool duck_m = (m == PassageMode::TUNNEL_DUCK);
@@ -567,15 +619,18 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
       const bool duck_lk = (passage_mode_ == PassageMode::TUNNEL_DUCK);
       const bool allow_corr_lk =
           (passage_mode_ == PassageMode::TUNNEL_DUCK || passage_mode_ == PassageMode::SLOPE_ALIGN);
+      const float sweep_lk = effectiveSpinSweepRad(passage_mode_, in.spin_rate_radps, cfg_.mppi);
       costmap_.update(in.now_s, in.T_map_odom, in.T_odom_gimbal, yaw_b_lk,
                       in.cloud_in_gimbal, &terrain_, cfg_.use_prior_terrain_map, duck_lk,
                       in.has_new_cloud, in.has_cloud_pose ? &in.T_odom_gimbal_cloud : nullptr,
-                      in.sensor_origin_in_gimbal, allow_corr_lk);
+                      in.sensor_origin_in_gimbal, allow_corr_lk, sweep_lk);
     }
+    // Preserve current passage_mode yaw_mode (e.g. YAW_TUNNEL_DUCK under a lintel) even while locked
+    // so neither Gazebo nor post-unlock frames ever command an accidental unfold under a 250mm tunnel roof!
+    syncPassageOutputs(passage_mode_);
     out.pause_tx_for_lock = true;
     out.nav_state = "EMERGENCY_LOCKED";
     out.detail = "WebUI control lock active";
-    out.passage_mode = passage_mode_;
     last_tunnel_tick_s_ = -1.0;
     last_fold_fault_tick_s_ = -1.0;
     slope_clear_since_s_ = -1.0;
@@ -631,19 +686,25 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     const bool duck_fault = (passage_mode_ == PassageMode::TUNNEL_DUCK);
     const bool allow_corridor_override =
         (passage_mode_ == PassageMode::TUNNEL_DUCK || passage_mode_ == PassageMode::SLOPE_ALIGN);
+    const float sweep_fault = effectiveSpinSweepRad(passage_mode_, in.spin_rate_radps, cfg_.mppi);
     costmap_.update(in.now_s, in.T_map_odom, in.T_odom_gimbal, yaw_base,
                     in.cloud_in_gimbal, &terrain_, cfg_.use_prior_terrain_map, duck_fault,
                     in.has_new_cloud, in.has_cloud_pose ? &in.T_odom_gimbal_cloud : nullptr,
-                    in.sensor_origin_in_gimbal, allow_corridor_override);
+                    in.sensor_origin_in_gimbal, allow_corridor_override, sweep_fault);
 
     if (last_fold_fault_tick_s_ >= 0.0 && in.now_s >= last_fold_fault_tick_s_) {
       fold_fault_elapsed_s_ += (in.now_s - last_fold_fault_tick_s_);
     }
     last_fold_fault_tick_s_ = in.now_s;
 
-    const bool body_out =
-        !has_prior_terrain || terrain_.bodyCompletelyOutsideTunnel(pos_xy.x(), pos_xy.y(), full_exit_margin);
-    if (has_prior_terrain && passage_mode_ == PassageMode::TUNNEL_DUCK && body_out &&
+    // Physically clear of the 250mm lintel (R_circ + 0.15m = 0.57m, matching WAITING_FOLD standoff ~0.67m)
+    // allows safe stand-up & tunnel-ban reroute on persistent FAULT without deadlocking at the fold gate!
+    const float r_circ_fault = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
+    const bool clear_of_lintel =
+        !has_prior_terrain || !terrain_.hasTunnelCells() ||
+        terrain_.bodyCompletelyOutsideTunnel(pos_xy.x(), pos_xy.y(), full_exit_margin) ||
+        (terrain_.distToTunnelLintel(pos_xy.x(), pos_xy.y()) >= r_circ_fault + 0.15f);
+    if (has_prior_terrain && passage_mode_ == PassageMode::TUNNEL_DUCK && clear_of_lintel &&
         !fold_fault_banned_tunnel_ && cfg_.fold_fault_reroute_s > 0.0f &&
         fold_fault_elapsed_s_ + 1e-6 >= static_cast<double>(cfg_.fold_fault_reroute_s)) {
       const Eigen::Vector2f ban_seed =
@@ -700,16 +761,17 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   const bool duck = (passage_mode_ == PassageMode::TUNNEL_DUCK);
   syncPassageOutputs(passage_mode_);
 
-  // 2. Update fused costmap + true Signed ESDF (height limit drops 0.45m -> 0.21m when ducked!)
+  // 2. Update fused costmap + true Signed ESDF (unified 0.21m obstacle ceiling, live-tunable via WebUI)
   // Only ingests cloud when has_new_cloud==true using its exact capture-time pose (zero turret-sweep ghosting!)
   // Allow near-field drift ray-override of physical narrow corridor walls in both TUNNEL_DUCK and SLOPE_ALIGN
   // so 8-15cm localization drift never pinches a 0.80m tunnel entry chute before TUNNEL_DUCK engages!
   const bool allow_corridor_override =
       (passage_mode_ == PassageMode::TUNNEL_DUCK || passage_mode_ == PassageMode::SLOPE_ALIGN);
+  const float costmap_spin_sweep = effectiveSpinSweepRad(passage_mode_, in.spin_rate_radps, cfg_.mppi);
   costmap_.update(in.now_s, in.T_map_odom, in.T_odom_gimbal, yaw_base,
                   in.cloud_in_gimbal, &terrain_, cfg_.use_prior_terrain_map, duck,
                   in.has_new_cloud, in.has_cloud_pose ? &in.T_odom_gimbal_cloud : nullptr,
-                  in.sensor_origin_in_gimbal, allow_corridor_override);
+                  in.sensor_origin_in_gimbal, allow_corridor_override, costmap_spin_sweep);
 
   // Track the latest spin-clear pose strictly outside any tunnel duck+hysteresis zone as the retreat anchor.
   if (has_prior_terrain && passage_mode_ != PassageMode::TUNNEL_DUCK && !tunnel_retreating_) {
@@ -724,8 +786,16 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   if (!in.has_goal || !in.goal_xy.allFinite()) {
     holding_goal_ = false;
     has_last_raw_goal_ = false;
+    last_plan_.path.clear();
+    planner_.resetRerouteState();
+    last_replan_s_ = -1e9;
     resetStuckState();
     resetTunnelTimeoutState(true);
+    // Re-evaluate passage mode without stale path lookahead so IDLE never latches TUNNEL_DUCK outside a tunnel!
+    if (passage_mode_ != PassageMode::FREE_CRUISE) {
+      passage_mode_ = updatePassageMode(pos_xy, 0.0f, in.now_s);
+      syncPassageOutputs(passage_mode_);
+    }
     out.nav_state = "IDLE";
     out.detail = !in.has_goal ? "waiting for goal_xy" : "ignoring non-finite goal_xy";
     syncTunnelTelemetry();
@@ -887,22 +957,25 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   }
 
   // Compute goal-ramming radius when goal itself lies inside/on an obstacle (never ram during tunnel retreat):
-  // covers both obstacle depth around goal and the terminal obstacle-penetration segment of the planned path.
+  // bounded strictly around the occupied terminal zone so narrow corridors never disable obstacle avoidance for meters!
   float goal_ram_radius = 0.0f;
   if (!tunnel_retreating_ && last_plan_.goal_in_obstacle) {
     const float goal_sd = costmap_.signedDistance(eff_goal.x(), eff_goal.y());
     const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
+    const float half_w = 0.5f * cfg_.costmap.chassis_width_m;
     const float clear_thresh = r_circ + 0.14f;
+    const float walk_thresh = half_w + 0.08f;
     float entry_dist = 0.0f;
     for (int i = static_cast<int>(last_plan_.path.size()) - 1; i >= 0; --i) {
       const Eigen::Vector2f& pt = last_plan_.path[static_cast<size_t>(i)];
-      if (costmap_.signedDistance(pt.x(), pt.y()) < clear_thresh) {
+      if (costmap_.signedDistance(pt.x(), pt.y()) < walk_thresh) {
         entry_dist = std::max(entry_dist, (pt - eff_goal).norm());
       } else {
         break;
       }
     }
-    goal_ram_radius = std::max(std::max(0.0f, -goal_sd) + clear_thresh + 0.25f, entry_dist + 0.25f);
+    const float base_ram = std::max(0.0f, -goal_sd) + clear_thresh + 0.25f;
+    goal_ram_radius = std::min(1.80f, std::max(base_ram, entry_dist + 0.25f));
   }
   const bool ramming_goal = !tunnel_retreating_ && last_plan_.goal_in_obstacle && (dist_active_goal <= goal_ram_radius);
 
@@ -1098,6 +1171,7 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
       stuck_anchor_s_ = in.now_s;
       stuck_anchor_xy_ = pos_xy;
       mppi_.resetWarmStart();
+      planner_.resetRerouteState();
       const TerrainGrid* tptr = has_prior_terrain ? &terrain_ : nullptr;
       last_plan_ = planner_.plan(pos_xy, active_goal_xy, costmap_, in.now_s, tptr);
       last_replan_s_ = in.now_s;

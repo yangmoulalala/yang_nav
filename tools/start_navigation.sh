@@ -1,51 +1,41 @@
 #!/usr/bin/env bash
-# Start navigation against an existing localization/sensor stack.
-# Resolve the workspace from this script so callers may run it from any directory.
+# Start yang_nav v2 unified single-process navigation stack (Gazebo / Real / Replay).
 set -e -o pipefail
 
 usage() {
   cat <<'HELP'
 Usage: bash tools/start_navigation.sh [--dry-run] [launch arguments...]
 
-Start Nav2, terrain obstacle filtering and the final command gate in the foreground.
-Localization and sensor drivers must already be running in the same ROS domain.
-Simulation additionally requires an active /clock publisher.
+Launch the unified yang_nav v2 stack via nav_bringup/navigation.launch.py
+(single-process component_container_mt: ZLIO + pnav_localizer + sentry_nav_core [+ chassis_comm]).
 
 Examples:
-  bash tools/start_navigation.sh rviz:=true
-  bash tools/start_navigation.sh profile:=real rviz:=true
-  bash tools/start_navigation.sh profile:=real terrain_dir:=maps/real/site_a_001 goal_x:=1.0 goal_y:=1.5
-  bash tools/start_navigation.sh --dry-run profile:=real
-  ROS_DOMAIN_ID=78 bash tools/start_navigation.sh terrain_dir:=maps/sim/terrain
+  bash tools/start_navigation.sh mode:=gazebo arena:=rmul gui:=true
+  bash tools/start_navigation.sh mode:=gazebo arena:=rmuc gui:=false dynamic_obstacles:=true
+  bash tools/start_navigation.sh mode:=real lidar:=single
+  bash tools/start_navigation.sh mode:=replay bag:=logs/20261230_120000/bag replay_rate:=1.0
+  bash tools/start_navigation.sh --dry-run mode:=real
 
 Options:
   --help       Show this help without loading ROS.
   --dry-run    Load the environment and print the command without launching nodes.
 
-Launch arguments are forwarded to nav_bringup/navigation.launch.py:
-  mode:=localization|mapping Default: localization; mapping uses live LiDAR on flat ground
-  terrain_dir:=PATH    Default: maps/<profile> (terrain/ when present)
-  params_file:=PATH    Full custom YAML; otherwise use installed sim/real profile defaults
-  profile:=sim|real    Default: sim (use_sim_time:=false also selects real)
-  use_sim_time:=BOOL   Default: true for sim, false for real
-  auto_bag:=BOOL       Default: true for real navigation; false disables the lightweight bag
-  cmd_vel_topic:=TOPIC Default: /cmd_vel (geometry_msgs/Twist)
-  require_trusted:=BOOL Default: true
-  rviz:=BOOL           Default: false
-  goal_x:=X goal_y:=Y  Optional: send one goal in map (metres) after navigation is ready
-  goal_yaw:=RADIANS   Default: 0.0 (faces map +X)
-  goal_wait_timeout:=SECONDS Default: 120.0; no goal is sent if readiness times out
-  serial_intents:=auto|true|false  Default: auto; map A4 home/target intents from
-                       /chassis/nav_intent to the same-named map landmark and send
-                       NavigateToPose once per change. auto enables this for the real
-                       localization profile when the terrain has home/target landmarks
-  landmarks_file:=PATH Annotated terrain.json holding home/target in map frame
-                       Default: <terrain_dir>/terrain.json
-  serial_goals:=BOOL  Legacy PointStamped input only; not compatible with A4 home/target intents
-  serial_target_topic:=TOPIC Default: /chassis/nav_target (geometry_msgs/PointStamped)
-
-Relative paths are resolved from the workspace root. ROS_DOMAIN_ID and ROS_LOG_DIR
-are inherited. Ctrl-C stops this launch; it does not stop external localization/sensors.
+Key launch arguments (nav_bringup/navigation.launch.py):
+  mode:=gazebo|real|replay       Default: auto (gazebo unless transport:=serial)
+  arena:=rmul|rmuc|custom_room   Gazebo world (auto-detected from navigation.yaml if empty)
+  launch_gazebo:=true|false      Start Gazebo Harmonic in gazebo mode (default: true)
+  launch_lidar:=true|false       Start livox_ros_driver2 in real mode (default: true)
+  gui:=true|false                Show Gazebo 3D GUI (default: true)
+  dynamic_obstacles:=auto|true|false  Patrolling opponent models in Gazebo
+  lidar:=auto|single|dual        LiDAR configuration (default: auto from hardware.yaml)
+  bag:=PATH                      MCAP bag/session directory for mode:=replay
+  replay_rate:=FLOAT             Bag replay speed multiplier (default: 1.0)
+  replay_loop:=true|false        Loop bag playback (default: false)
+  auto_record:=auto|true|false   10s-segmented MCAP auto-recording (default: auto)
+  default_control_locked:=auto|true|false  Start with emergency lock engaged (default: true in real)
+  navigation_config:=PATH        Path to navigation.yaml
+  hardware_config:=PATH          Path to hardware.yaml
+  session_dir:=PATH              Session output directory under logs/
 HELP
 }
 
@@ -60,12 +50,15 @@ for nav_arg in "$@"; do
 done
 
 NAV_WORKSPACE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+unset ROS_LOCALHOST_ONLY
+export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}"
+export FASTRTPS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE:-$NAV_WORKSPACE/config/fastdds_shm.xml}"
+
 for nav_setup in /opt/ros/jazzy/setup.bash "$NAV_WORKSPACE/install/setup.bash"; do
   if [[ ! -f "$nav_setup" ]]; then
     printf 'Missing setup file: %s. Install ROS Jazzy and build the workspace first.\n' "$nav_setup" >&2
     exit 2
   fi
-  # ROS setup scripts may reference unset variables; enable nounset afterwards.
   source "$nav_setup"
 done
 set -u

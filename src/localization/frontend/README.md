@@ -27,7 +27,7 @@ src/localization/frontend/
 └── package.xml
 ```
 
-全部节点参数来自标准 ROS 参数文件，且均为必填：缺失、类型错误或未知参数都会使节点启动失败。
+核心定位参数来自标准 ROS 参数文件（其中 `guard.max_valid_speed_mps`、`guard.max_single_step_jump_m` 为可选防护参数，缺省分别为 `5.0` / `0.40`），其余必填项缺失、类型错误或未知参数都会使节点启动失败。
 [config/example.yaml](config/example.yaml) 仅用于独立运行；完整系统使用 `bringup/config/common/frontend.yaml`。
 
 ## 环境与依赖
@@ -38,8 +38,8 @@ src/localization/frontend/
 | 编译与构建 | C++ ≥ 17、CMake ≥ 3.16、ament_cmake |
 | C++ 库 | Eigen ≥ 3.3、nanoflann、Threads、OpenMP C++ |
 | ROS 包 | rclcpp、sensor_msgs、nav_msgs、geometry_msgs、std_srvs、tf2、tf2_ros、launch、launch_ros、rviz2 |
-| 工作区包 | localization_interfaces、livox_ros_driver2 |
-| 驱动依赖 | Livox-SDK2、PCL、APR |
+| 工作区包 | localization_interfaces；`livox_ros_driver2` 可选（未安装 Livox-SDK2 时自动以纯 `PointCloud2` 模式编译，支持 Gazebo 与 `lidar_fusion` 融合输出） |
+| 驱动依赖 | Livox-SDK2、PCL、APR（仅实机启用 `livox_ros_driver2` 与 `input.type=livox` 时需要） |
 
 ## 快速开始
 

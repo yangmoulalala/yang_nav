@@ -31,6 +31,8 @@ private:
   std::string transport_ = "sim";  // sim | pty | serial_cdc
   std::string serial_port_ = "/dev/pnav_mcu";
   int serial_baud_ = 921600;
+  double rx_timeout_s_ = 0.2;
+  double reconnect_interval_s_ = 1.0;
   double encoder_sign_ = 1.0;  // MCU feeds back zero-calibrated gimbal yaw encoder; only sign convention is configurable
 
   std::mutex serial_mtx_;

@@ -31,11 +31,12 @@ def extract_leveled_frames_from_bag(bag_dir: Path, max_frames: int = 5):
         rosbag2_py.StorageOptions(uri=str(bag_dir), storage_id='mcap'),
         rosbag2_py.ConverterOptions('', ''),
     )
-    # Nominal MID-360 -> gimbal_nav rotation from URDF: Rz(pi) * Rx(-pi/12)
+    # Nominal MID-360 -> gimbal_nav rigid transform from URDF: R = Rz(pi) * Rx(-pi/12), t = [0.0558, -0.1636, 0.1366]
     a = -math.pi / 12.0
     Rx = np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]])
     Rz = np.array([[-1, 0, 0], [0, -1, 0], [0, 0, 1]])
     R = Rz @ Rx
+    t = np.array([0.0558, -0.1636, 0.1366], dtype=np.float64)
 
     frames = []
     while reader.has_next() and len(frames) < max_frames:
@@ -49,7 +50,7 @@ def extract_leveled_frames_from_bag(bag_dir: Path, max_frames: int = 5):
             z = raw[:, 8:12].view(np.float32).ravel()
             pts = np.column_stack([x, y, z])
             pts = pts[np.all(np.isfinite(pts), axis=1)]
-            frames.append((R @ pts.T).T)
+            frames.append((R @ pts.T).T + t)
     return np.vstack(frames) if frames else np.zeros((0, 3), dtype=np.float32)
 
 
@@ -72,12 +73,12 @@ def main():
     write_pcd_binary(scan_pcd, scan)
 
     cli = REPO / 'install' / 'pnav_localization' / 'lib' / 'pnav_localization' / 'pnav_match_cli'
-    # Try multiple start zones across the 12x8m RMUL arena to find the true real-car starting corner
+    # Try multiple start zones across the 8x12m RMUL self_field arena to find the true real-car starting corner
     best_line = ''
     best_inl = -1
     best_pose = (0.0, 0.0, 0.0)
-    for hx, hy in [(1.5, 1.5), (1.5, 6.5), (10.5, 1.5), (10.5, 6.5), (6.0, 4.0)]:
-        cmd = [str(cli), str(prior_pcd), str(scan_pcd), str(hx), str(hy), '0.0', '0.50']
+    for hx, hy in [(1.5, 1.5), (6.5, 1.5), (1.5, 10.5), (6.5, 10.5), (4.0, 6.0)]:
+        cmd = [str(cli), str(prior_pcd), str(scan_pcd), str(hx), str(hy), '90.0', '0.50', '0.05']
         out = subprocess.check_output(cmd, text=True).strip()
         print(f'  hint=({hx:4.1f},{hy:4.1f}) -> {out}')
         if 'inlier=' in out:
@@ -105,25 +106,25 @@ def main():
         x0, y0, yaw_deg = best_pose
         yr = math.radians(yaw_deg)
         c, s = math.cos(yr), math.sin(yr)
-        z_field = scan[:, 2] + 0.20
+        z_field = scan[:, 2] + 0.05
         low_scan = scan[(z_field >= 0.08) & (z_field <= 1.00)]
         wx = c * low_scan[:, 0] - s * low_scan[:, 1] + x0
         wy = s * low_scan[:, 0] + c * low_scan[:, 1] + y0
-        wz = low_scan[:, 2] + 0.20
+        wz = low_scan[:, 2] + 0.05
         pts_w = np.column_stack([wx, wy, wz])
-        roi = (wx >= -0.5) & (wx <= 12.5) & (wy >= -0.5) & (wy <= 8.5)
+        roi = (wx >= -0.5) & (wx <= 8.5) & (wy >= -0.5) & (wy <= 12.5)
         pts_w = pts_w[roi]
         dists, _ = tree.query(pts_w)
         inl_mask = dists <= 0.12
 
-        fig, ax = plt.subplots(figsize=(10, 6.8), dpi=130)
+        fig, ax = plt.subplots(figsize=(7.5, 10.5), dpi=130)
         ax.scatter(prior_low[::2, 0], prior_low[::2, 1], s=1.2, c='#9aa0a6', label='CAD Prior (z in 0.08-1.0m)')
         ax.scatter(pts_w[~inl_mask, 0], pts_w[~inl_mask, 1], s=4.0, c='#e53935', alpha=0.8, label=f'Outliers ({int((~inl_mask).sum())})')
         ax.scatter(pts_w[inl_mask, 0], pts_w[inl_mask, 1], s=4.5, c='#00c853', alpha=0.9, label=f'Inliers <=12cm ({int(inl_mask.sum())}, {100*inl_mask.mean():.1f}%)')
         ax.plot([x0], [y0], marker='*', markersize=14, color='#1e88e5', label=f'Matched Pose ({x0:.2f}, {y0:.2f}, {yaw_deg:.1f} deg)')
         ax.set_aspect('equal')
-        ax.set_xlim(-0.8, 12.8)
-        ax.set_ylim(-0.8, 8.8)
+        ax.set_xlim(-0.8, 8.8)
+        ax.set_ylim(-0.8, 12.8)
         ax.set_title(f'Phase 1 Real RMUL Bag vs STEP CAD Match (raw high/ceiling={ceiling_pct:.1f}% filtered)\n{best_line}')
         ax.set_xlabel('X (m, self_field)')
         ax.set_ylabel('Y (m, self_field)')

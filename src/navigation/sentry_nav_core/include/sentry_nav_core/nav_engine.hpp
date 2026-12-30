@@ -63,6 +63,7 @@ struct NavEngineConfig {
   float xy_goal_tolerance_m = 0.15f;
   float reacquire_distance_m = 0.25f;
   float replan_period_s = 0.20f;
+  float control_rate_hz = 50.0f;
   float stuck_check_window_s = 1.5f;
   float stuck_min_displacement_m = 0.05f;
   float stuck_escape_speed_mps = 0.45f;
@@ -170,6 +171,8 @@ public:
   bool loadConfigYaml(const std::string& yaml_path, std::string* error = nullptr);
   void configure(const NavEngineConfig& cfg);
   bool loadTerrainBin(const std::string& bin_path, std::string* error = nullptr);
+  void clearTerrain();
+  void resetForMapReload();
   TerrainGrid& terrain() { return terrain_; }
   const TerrainGrid& terrain() const { return terrain_; }
   const LocalCostmap& costmap() const { return costmap_; }
@@ -230,6 +233,7 @@ private:
   bool has_narrow_corridor_ = false;
   float narrow_corridor_axis_rad_ = 0.0f;
   double last_replan_s_ = -1e9;
+  double last_step_s_ = -1e9;
   PlanResult last_plan_;
 
   // Gate B overhead clearance & SLOPE_ALIGN exit persistence timers

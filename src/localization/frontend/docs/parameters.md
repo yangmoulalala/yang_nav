@@ -109,7 +109,7 @@ LiDAR → IMU 外参不是参数，启动时从 TF `frames.imu ← frames.lidar`
 | 键 | 类型 / 单位 | 示例值 | 说明 |
 | --- | --- | --- | --- |
 | `voxel_size` | 浮点，m | `0.5` | 在线平面地图的根体素边长；越小划分越细，正数 |
-| `maximum_roots` | 整数，体素根 | `1000000` | 地图根体素数量上限；继续新增时若超限则报错停止，不自动淘汰旧体素，须 `>0` |
+| `maximum_roots` | 整数，体素根 | `1000000` | 地图根体素数量上限；达到上限时安全忽略新增根体素而不中断里程计，须 `>0` |
 | `range_sigma` | 浮点，m | `0.02` | LiDAR 沿射线方向的测距标准差；用于计算点的不确定度，正数 |
 | `angle_sigma_degrees` | 浮点，度 | `0.05` | LiDAR 射线方向的角度标准差；用于计算点的不确定度，正数，单位为度 |
 
@@ -191,6 +191,15 @@ LiDAR → IMU 外参不是参数。节点构造时从 TF 查询
 | `session.wait_for_start` | 布尔 | `false` | 是否等待 `/localization_start` 的 `data=true` 请求后再接收输入；等待期间丢弃数据 |
 | `session.reset_mode` | 字符串 | `warm` | `warm` 保留速度、倾角和 IMU 零偏，重设位置与航向；条件不满足时冷启动。`cold` 始终重新初始化 |
 | `session.coordinated_reset` | 布尔 | `false` | 运行中输入中断后，是否交给后端协调重置；关闭则自行冷启动，统一 bringup 开启 |
+
+#### `guard` · 可选物理保险丝参数（2 项，可省略）
+
+由 `nav_bringup/launch/navigation.launch.py` 从 `config/navigation.yaml` 的 `zlio_guard` 节传入；未提供时使用安全默认值，不会触发 `rejectUnknown()`：
+
+| 键 | 类型 / 单位 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `guard.max_valid_speed_mps` | 浮点，m/s | `5.0` | 物理速度熔断上限；超限触发安全冷重启，须 `>0` |
+| `guard.max_single_step_jump_m` | 浮点，m | `0.40` | 常规帧间隔（`≤0.12 s`）单步最大允许位移跳变；帧间隔 `>0.12 s` 时按 `(dt - 0.12) * max_valid_speed_mps` 线性放宽，避免单帧丢包误熔断，须 `>0` |
 
 `use_sim_time` 由 launch 设置（默认 `false`），不属于参数文件必填项。
 

@@ -90,6 +90,9 @@ class DriveState:
             raise ValueError('angular.z must be finite')
         self.commands.update_velocity(vx, vy, stamp)
 
+    def measured_angle(self):
+        return (self.angle + self.yaw_offset + math.pi) % (2 * math.pi) - math.pi
+
     def output(self, stamp):
         if not self.online(stamp):
             return 0.0, 0.0
@@ -123,7 +126,7 @@ def main(args=None):
             self.fold_duration_s = max(0.0, float(self.declare_parameter('fold_duration_s', 0.35).value))
             self.fold_progress = 0.0
             self.fold_state = FOLD_UNFOLDED
-            self.last_fold_t = time.monotonic()
+            self.last_fold_t = None
             self.last_wz = 0.0
             self.last_wz_stamp = None
             self.tx_frames = 0
@@ -140,6 +143,7 @@ def main(args=None):
             self.create_subscription(Twist, '/cmd_vel', self.velocity, 1)
             self.create_subscription(UInt8, '/chassis/yaw_mode', self.on_yaw_mode, 10)
             self.create_subscription(Bool, '/chassis/pause_tx', self.on_pause_tx, 10)
+            self.create_subscription(Bool, '/sim/inject_fold_fault', self.on_inject_fold_fault, 10)
             self.create_subscription(JointState, '/sim/joint_states', self.feedback, 10)
             self.create_subscription(Float64, '/sim/turret_yaw', self.turn_turret, 1)
             steady = Clock(clock_type=ClockType.STEADY_TIME)
@@ -149,8 +153,27 @@ def main(args=None):
             self.get_logger().info('Gazebo MCU simulation: gimbal_nav XY at 100 Hz; yaw_mode=1/2 obeys angular.z; '
                                    'big-yaw feedback at 200 Hz.')
 
+        def _now_s(self) -> float:
+            """Use ROS sim clock once active (immune to RTF lag / Gazebo pause); fall back to monotonic."""
+            ns = self.get_clock().now().nanoseconds
+            if ns > 0:
+                return ns * 1e-9
+            return time.monotonic()
+
         def on_yaw_mode(self, msg):
             self.yaw_mode = int(msg.data)
+
+        def on_inject_fold_fault(self, msg):
+            if bool(msg.data):
+                self.fold_state = FOLD_FAULT
+                self.state.commands.invalidate_velocity()
+                self.last_wz = 0.0
+                self.last_wz_stamp = None
+                self.drive.publish(Twist())
+                self.get_logger().warn('Injected simulated FOLD_FAULT via /sim/inject_fold_fault')
+            elif self.fold_state == FOLD_FAULT:
+                self.fold_state = FOLD_FOLDED if self.fold_progress >= 1.0 else FOLD_UNFOLDED
+                self.get_logger().info('Cleared simulated FOLD_FAULT via /sim/inject_fold_fault')
 
         def on_pause_tx(self, msg):
             self.pause_tx = bool(msg.data)
@@ -164,7 +187,7 @@ def main(args=None):
         def velocity(self, msg):
             if self.pause_tx:
                 return
-            now = time.monotonic()
+            now = self._now_s()
             try:
                 self.state.velocity(msg.linear.x, msg.linear.y, msg.angular.z, now)
                 self.last_wz = float(msg.angular.z) if math.isfinite(msg.angular.z) else 0.0
@@ -179,7 +202,7 @@ def main(args=None):
             if 'yaw_joint' in msg.name:
                 index = msg.name.index('yaw_joint')
                 if index < len(msg.position):
-                    self.state.feedback(msg.position[index], time.monotonic())
+                    self.state.feedback(msg.position[index], self._now_s())
                     self.rx_frames += 1
 
         def turn_turret(self, msg):
@@ -187,8 +210,11 @@ def main(args=None):
                 self.target.publish(Float64(data=-msg.data))
 
         def publish_feedback(self):
-            now = time.monotonic()
-            dt = max(0.0, min(0.05, now - self.last_fold_t))
+            now = self._now_s()
+            if self.last_fold_t is None or now < self.last_fold_t:
+                dt = 0.0
+            else:
+                dt = min(0.05, now - self.last_fold_t)
             self.last_fold_t = now
             if self.fold_state != FOLD_FAULT:
                 if self.fold_duration_s <= 1e-3:
@@ -206,11 +232,11 @@ def main(args=None):
                 self.status.publish(Bool(data=online))
                 self.was_online = online
             if online:
-                self.angle.publish(Float32(data=self.state.angle))
+                self.angle.publish(Float32(data=self.state.measured_angle()))
                 self.fold_pub.publish(UInt8(data=int(self.fold_state)))
 
         def publish_status_json(self):
-            now = time.monotonic()
+            now = self._now_s()
             online = self.state.online(now)
             payload = {
                 'transport': 'gazebo',
@@ -220,14 +246,14 @@ def main(args=None):
                 'tx_frames': self.tx_frames,
                 'rx_frames': self.rx_frames,
                 'bad_crc': 0,
-                'yaw_enc': round(float(self.state.angle), 4),
+                'yaw_enc': round(float(self.state.measured_angle()), 4),
                 'fold_state': int(self.fold_state),
                 'fold_state_name': FOLD_STATE_NAMES.get(self.fold_state, 'UNKNOWN'),
             }
             self.status_json.publish(String(data=json.dumps(payload)))
 
         def tick(self):
-            now = time.monotonic()
+            now = self._now_s()
             cmd = Twist()
             if self.pause_tx or self.fold_state == FOLD_FAULT:
                 self.drive.publish(cmd)

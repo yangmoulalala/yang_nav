@@ -25,7 +25,13 @@ find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(localization_interfaces REQUIRED)
-find_package(livox_ros_driver2 REQUIRED)
+find_package(livox_ros_driver2 QUIET)
+set(_ZLIO_LIVOX_DEP "")
+if(livox_ros_driver2_FOUND)
+    set(_ZLIO_LIVOX_DEP livox_ros_driver2)
+else()
+    message(WARNING "livox_ros_driver2 not found; building frontend with PointCloud2 input only (Livox CustomMsg disabled)")
+endif()
 
 add_library(zlio
     src/config.cpp
@@ -62,14 +68,20 @@ add_library(zlio::zlio ALIAS zlio)
 add_library(zlio_component SHARED apps/node.cpp apps/parameters.cpp apps/input.cpp apps/ros.cpp apps/component.cpp)
 target_link_libraries(zlio_component zlio Threads::Threads)
 ament_target_dependencies(zlio_component rclcpp rclcpp_components sensor_msgs nav_msgs std_srvs tf2 tf2_ros
-    localization_interfaces livox_ros_driver2)
+    localization_interfaces ${_ZLIO_LIVOX_DEP})
+if(livox_ros_driver2_FOUND)
+    target_compile_definitions(zlio_component PUBLIC ZLIO_HAS_LIVOX_MSG=1)
+endif()
 rclcpp_components_register_nodes(zlio_component "zlio::ros::OdometryNode")
 
 add_executable(zlio_node apps/main.cpp apps/node.cpp apps/parameters.cpp apps/input.cpp
     apps/ros.cpp)
 target_link_libraries(zlio_node zlio Threads::Threads)
 ament_target_dependencies(zlio_node rclcpp sensor_msgs nav_msgs std_srvs tf2 tf2_ros
-    localization_interfaces livox_ros_driver2)
+    localization_interfaces ${_ZLIO_LIVOX_DEP})
+if(livox_ros_driver2_FOUND)
+    target_compile_definitions(zlio_node PRIVATE ZLIO_HAS_LIVOX_MSG=1)
+endif()
 add_executable(zlio_visualizer apps/visualization.cpp)
 target_include_directories(zlio_visualizer PRIVATE include)
 target_link_libraries(zlio_visualizer Eigen3::Eigen)

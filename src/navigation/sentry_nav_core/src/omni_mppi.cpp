@@ -649,18 +649,26 @@ MppiOutput OmniMppiController::solve(const MppiInput& in,
     costs[k] = J;
   }
 
-  // Softmax weighted blend (MPPI update)
-  const float min_J = *std::min_element(costs.begin(), costs.end());
+  // Softmax weighted blend (MPPI update; NaN-safe fallback to deterministic seed_u)
+  float min_J = std::numeric_limits<float>::infinity();
+  for (int k = 0; k < total_rollouts; ++k) {
+    if (std::isfinite(costs[k]) && costs[k] < min_J) min_J = costs[k];
+  }
   const float inv_lam = 1.0f / std::max(0.05f, cfg_.temperature);
   double w_sum = 0.0;
   std::vector<double> weights(total_rollouts, 0.0);
-  for (int k = 0; k < total_rollouts; ++k) {
-    const double w = std::exp(-static_cast<double>(costs[k] - min_J) * inv_lam);
-    weights[k] = w;
-    w_sum += w;
+  if (std::isfinite(min_J)) {
+    for (int k = 0; k < total_rollouts; ++k) {
+      if (!std::isfinite(costs[k])) continue;
+      const double w = std::exp(-static_cast<double>(costs[k] - min_J) * inv_lam);
+      if (std::isfinite(w)) {
+        weights[k] = w;
+        w_sum += w;
+      }
+    }
   }
 
-  if (w_sum <= 1e-12) {
+  if (!std::isfinite(w_sum) || w_sum <= 1e-12) {
     // Ultra-safe deterministic fallback to seed_u
     warm_u_ = seed_u;
   } else {

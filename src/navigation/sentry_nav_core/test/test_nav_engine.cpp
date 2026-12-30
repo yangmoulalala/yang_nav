@@ -3377,3 +3377,201 @@ TEST(NavEngineTest, TieredPhysicalPriorRayClearingClearsMovedBoxButProtectsCliff
   EXPECT_TRUE(eng.costmap().isCellOccupied(cw, rw, false)) << "Outer arena perimeter wall must NEVER be cleared!";
   EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(cw, rw));
 }
+
+// Regression N-01: Engaging emergency_locked while physically inside a tunnel MUST preserve
+// yaw_mode == YAW_TUNNEL_DUCK (never command YAW_FREE_SPIN and stand up into the 250mm lintel!).
+TEST(NavEngineTest, EmergencyLockInsideTunnelPreservesTunnelDuckYawMode) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+
+  eng.terrain().createSynthetic(200, 160, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(4.5f, 3.6f, 5.5f, 4.4f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(5.0, 4.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(8.0f, 4.0f);
+  in.has_new_cloud = false;
+  in.fold_state = FOLD_FOLDED;
+  in.has_fold_state = true;
+  const NavStepOutput inside = eng.step(in);
+  ASSERT_EQ(inside.passage_mode, PassageMode::TUNNEL_DUCK);
+  ASSERT_EQ(inside.yaw_mode, YAW_TUNNEL_DUCK);
+
+  in.now_s = 1.02;
+  in.emergency_locked = true;
+  const NavStepOutput locked = eng.step(in);
+  EXPECT_EQ(locked.nav_state, "EMERGENCY_LOCKED");
+  EXPECT_TRUE(locked.pause_tx_for_lock);
+  EXPECT_EQ(locked.passage_mode, PassageMode::TUNNEL_DUCK);
+  EXPECT_EQ(locked.yaw_mode, YAW_TUNNEL_DUCK)
+      << "Emergency lock inside tunnel must NEVER revert yaw_mode to YAW_FREE_SPIN!";
+  EXPECT_FLOAT_EQ(locked.vx_gimbal, 0.0f);
+  EXPECT_FLOAT_EQ(locked.vy_gimbal, 0.0f);
+  EXPECT_FLOAT_EQ(locked.wr_radps, 0.0f);
+}
+
+// Regression N-02: Persistent FOLD_FAULT while stopped at the WAITING_FOLD gate standoff (~0.62m
+// from lintel, still inside tunnel_duck_margin + r_circ + exit_hysteresis) MUST ban the tunnel
+// after fold_fault_reroute_s and release passage_mode to FREE_CRUISE instead of deadlocking!
+TEST(NavEngineTest, FoldFaultAtWaitingFoldGateBansTunnelAndReroutesAfterThreshold) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 10.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 10.0f;
+  cfg.require_fold_feedback = true;
+  cfg.tunnel_fold_gate_margin_m = 0.25f;
+  cfg.fold_fault_reroute_s = 3.0f;
+  eng.configure(cfg);
+
+  eng.terrain().createSynthetic(240, 200, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(5.0f, 0.0f, 6.0f, 2.55f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 3.45f, 6.0f, 6.75f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 2.60f, 6.0f, 3.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  // Stop at WAITING_FOLD standoff: x=4.35 -> dist to lintel (x=5.0) is 0.65m >= r_circ(0.42) + 0.15 = 0.57m,
+  // yet still inside bodyCompletelyOutsideTunnel(0.45 + 0.297 + 0.25 = 0.997m -> x < 4.003)!
+  NavStepInput in;
+  in.T_odom_gimbal = pose2d(4.35, 3.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(9.0f, 3.0f);
+  in.has_new_cloud = false;
+  in.has_fold_state = true;
+  in.fold_state = FOLD_FOLDING;
+  in.now_s = 1.0;
+  const NavStepOutput wait_out = eng.step(in);
+  ASSERT_EQ(wait_out.nav_state, "WAITING_FOLD");
+  ASSERT_EQ(wait_out.passage_mode, PassageMode::TUNNEL_DUCK);
+
+  // Inject persistent FOLD_FAULT for 3.2s (> 3.0s threshold)
+  in.fold_state = FOLD_FAULT;
+  NavStepOutput fault_out;
+  for (int i = 1; i <= 35; ++i) {
+    in.now_s = 1.0 + i * 0.1;
+    fault_out = eng.step(in);
+  }
+  EXPECT_EQ(fault_out.nav_state, "FOLD_FAULT");
+  EXPECT_EQ(fault_out.passage_mode, PassageMode::FREE_CRUISE)
+      << "Persistent FOLD_FAULT outside lintel at gate standoff must ban tunnel and release FREE_CRUISE!";
+  EXPECT_EQ(fault_out.yaw_mode, YAW_FREE_SPIN);
+
+  // When MCU clears fault back to UNFOLDED, robot immediately detours north instead of re-entering tunnel!
+  in.fold_state = FOLD_UNFOLDED;
+  in.now_s += 0.1;
+  const NavStepOutput recovered = eng.step(in);
+  EXPECT_EQ(recovered.nav_state, "NAVIGATING");
+  EXPECT_EQ(recovered.passage_mode, PassageMode::FREE_CRUISE);
+  float max_y = -1e9f;
+  for (const auto& pt : recovered.plan.path) max_y = std::max(max_y, pt.y());
+  EXPECT_GT(max_y, 6.5f) << "After FOLD_FAULT tunnel ban, robot must reroute through north corridor!";
+}
+
+// Regression N-03: 3D ray-clearing must clear dynamic ghosts even when the background wall is > 4.5m away (e.g. 8m).
+TEST(NavEngineTest, LongRangeRayClearsDynamicObstacleBeyondOldFourHalfMeterCap) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  cfg.costmap.obstacle_ttl_s = 5.0f;  // Long TTL so clearing MUST come from ray-clearing, not timeout!
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+
+  // Frame 1: Place a dynamic obstacle cluster at x=4.0, y=4.0 (2.5m ahead of robot at x=1.5, y=4.0)
+  {
+    NavStepInput in;
+    in.now_s = 1.0;
+    in.T_odom_gimbal = pose2d(1.5, 4.0, 0.0, 0.05);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(8.0f, 4.0f);
+    in.has_new_cloud = true;
+    for (int k = -2; k <= 2; ++k) {
+      in.cloud_in_gimbal.emplace_back(2.50f, 0.02f * k, 0.08f);
+      in.cloud_in_gimbal.emplace_back(2.52f, 0.02f * k, 0.10f);
+    }
+    eng.step(in);
+  }
+  int cd = 0, rd = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(4.0f, 4.0f, cd, rd));
+  ASSERT_TRUE(eng.costmap().isCellDynamicOccupied(cd, rd));
+
+  // Frame 2 (+0.1s, well before 5.0s TTL): Obstacle moved away; ray hits far background wall 8.0m away (x=9.5)!
+  {
+    NavStepInput in;
+    in.now_s = 1.1;
+    in.T_odom_gimbal = pose2d(1.5, 4.0, 0.0, 0.05);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(8.0f, 4.0f);
+    in.has_new_cloud = true;
+    for (int k = -4; k <= 4; ++k) {
+      in.cloud_in_gimbal.emplace_back(8.00f, 0.04f * k, 0.08f);
+    }
+    eng.step(in);
+  }
+  EXPECT_FALSE(eng.costmap().isCellDynamicOccupied(cd, rd))
+      << "8.0m background wall ray must clear dynamic ghost at 2.5m (old 4.5m cap leaked ghosts)!";
+}
+
+// Regression N-09 + Clock Rewind + Free Goal in 0.80m Corridor:
+TEST(NavEngineTest, ClearGoalExitsLookaheadDuckAndClockRewindRecoversCleanly) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 12.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+  eng.terrain().setRect(5.0f, 0.0f, 6.0f, 3.55f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 4.45f, 6.0f, 8.0f, TERRAIN_OBSTACLE);
+  eng.terrain().setRect(5.0f, 3.60f, 6.0f, 4.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  eng.terrain().rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+  eng.terrain().rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
+
+  // 1. Free goal centered inside the 0.80m corridor (sd ≈ 0.40m >= half_w 0.297m) must NOT set goal_in_obstacle!
+  NavStepInput in;
+  in.now_s = 10.0;
+  in.T_odom_gimbal = pose2d(3.95, 4.0, 0.0);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(5.5f, 4.0f);
+  in.has_new_cloud = false;
+  const NavStepOutput approached = eng.step(in);
+  EXPECT_EQ(approached.passage_mode, PassageMode::TUNNEL_DUCK);
+  EXPECT_FALSE(approached.plan.goal_in_obstacle)
+      << "Centered free goal inside 0.80m corridor must NOT trigger goal_in_obstacle blind ramming!";
+
+  // 2. Clear goal while strictly outside tunnel -> must exit lookahead TUNNEL_DUCK back to FREE_CRUISE!
+  in.has_goal = false;
+  NavStepOutput idle_out;
+  for (int i = 1; i <= 15; ++i) {
+    in.now_s = 10.0 + i * 0.05;
+    idle_out = eng.step(in);
+  }
+  EXPECT_EQ(idle_out.nav_state, "IDLE");
+  EXPECT_EQ(idle_out.passage_mode, PassageMode::FREE_CRUISE)
+      << "Clearing goal outside tunnel must release lookahead TUNNEL_DUCK!";
+  EXPECT_EQ(idle_out.yaw_mode, YAW_FREE_SPIN);
+
+  // 3. Backward clock rewind (t=10.75 -> t=1.00) must NOT freeze replanning!
+  in.now_s = 1.0;
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(2.0f, 4.0f);
+  const NavStepOutput rewound = eng.step(in);
+  EXPECT_EQ(rewound.nav_state, "NAVIGATING");
+  EXPECT_GE(rewound.plan.path.size(), 2u);
+  EXPECT_LT(rewound.vx_gimbal, -0.05f) << "After clock rewind, planner/controller must respond immediately!";
+}

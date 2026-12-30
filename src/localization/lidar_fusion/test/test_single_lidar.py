@@ -101,3 +101,29 @@ def test_all_body_points_produce_no_output(node):
     node.pub = SimpleNamespace(publish=output.append)
     node.on_clouds(cloud([(.1, 0., 0.)]))
     assert output == []
+
+
+def test_nonfinite_and_outlier_timestamps_do_not_crash_or_overflow(node):
+    # Regression: NaN/Inf per-point timestamp must be filtered cleanly; outlier t=0 must not overflow uint32 offset_time!
+    xyz, stamps = source('time', 1e-6, False).read(cloud([
+        (1., 0., 0., 100.),
+        (2., 0., 0., math.nan),
+        (3., 0., 0., math.inf),
+    ], timed=True))
+    np.testing.assert_allclose(xyz, [[1., 0., 0.]])
+    np.testing.assert_array_equal(stamps, [10_250_100_000])
+
+    node.inputs = [source('time', 1.0, True)]
+    output = []
+    node.pub = SimpleNamespace(publish=output.append)
+    # 3 normal points around t=1000.0s + 1 glitch point at t=0.0s (> uint32 max span of 4.29s!)
+    node.on_clouds(cloud([
+        (1., 0., 0., 1000.00),
+        (2., 0., 0., 1000.02),
+        (3., 0., 0., 1000.05),
+        (4., 0., 0., 0.00),
+    ], timed=True))
+    assert len(output) == 1
+    pts = point_cloud2.read_points(output[0])
+    assert len(pts) == 3
+    np.testing.assert_array_equal(pts['offset_time'], [0, 20_000_000, 50_000_000])

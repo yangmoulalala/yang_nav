@@ -602,3 +602,142 @@ TEST(LocalizerNodeTest, HotReloadMapAndSwitchToNoPriorResetsDeckElevationAndAuto
   std::filesystem::remove(cfg_path);
   std::filesystem::remove_all(session_dir);
 }
+
+// Regression L-02, L-07 & L-08:
+// 1) Late /tf_static arrival re-anchors cleanly without 180-deg yaw flip.
+// 2) Twist transform includes rigid-body lever-arm term (w x r_sensor_to_body).
+// 3) Epoch re-anchor is strictly 4-DOF (yaw + translation), never baking roll/pitch tilt into map -> lio_odom.
+TEST(LocalizerNodeTest, LateTfReanchorLeverArmTwistAndFourDofEpochReanchor) {
+  RclcppGuard guard;
+  const auto session_dir = std::filesystem::temp_directory_path() / "pnav_test_loc_lever_4dof";
+  std::filesystem::remove_all(session_dir);
+  const std::string cfg_path = writeTempNavConfig(
+      "pnav_test_loc_lever_4dof.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: false\n"
+      "  match_on_startup: false\n"
+      "  continuous_match_correction: false\n"
+      "arena:\n"
+      "  spawn_pose_self: [2.0, 3.0, 0.0]\n"
+      "  gimbal_height_m: 0.05\n");
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto loc_node = std::make_shared<pnav_localization::LocalizerNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("localizer_lever_4dof_tester");
+
+  std::vector<nav_msgs::msg::Odometry> odoms;
+  auto odom_sub = tester->create_subscription<nav_msgs::msg::Odometry>(
+      "/localization/odometry", 20, [&](const nav_msgs::msg::Odometry::SharedPtr m) { odoms.push_back(*m); });
+  auto pred_pub = tester->create_publisher<localization_interfaces::msg::FrontendOdometry>("/frontend/odometry", 20);
+  auto sess_pub = tester->create_publisher<localization_interfaces::msg::FrontendSession>(
+      "/frontend/session", rclcpp::QoS(5).reliable().transient_local());
+  auto tf_static_pub = tester->create_publisher<tf2_msgs::msg::TFMessage>(
+      "/tf_static", rclcpp::QoS(10).reliable().transient_local());
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(loc_node);
+  exec.add_node(tester);
+  auto pump = [&](int ms = 35) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) exec.spin_some();
+  };
+  pump(40);
+
+  // 1. First odom arrives BEFORE /tf_static (sensor at origin, identity pose)
+  {
+    localization_interfaces::msg::FrontendOdometry m;
+    m.instance_id = 1;
+    m.epoch = 1;
+    m.odometry.header.stamp = makeStamp(1, 0);
+    m.odometry.pose.pose.orientation.w = 1.0;
+    pred_pub->publish(m);
+    pump(35);
+  }
+  ASSERT_EQ(odoms.size(), 1u);
+  EXPECT_NEAR(odoms.back().pose.pose.position.x, 2.0, 1e-4);
+  EXPECT_NEAR(odoms.back().pose.pose.position.y, 3.0, 1e-4);
+
+  // 2. Late /tf_static arrives: mid360_imu_link -> gimbal_nav has t=(0.20, 0, 0) and 180-deg yaw!
+  {
+    tf2_msgs::msg::TFMessage tfm;
+    geometry_msgs::msg::TransformStamped ts;
+    ts.header.stamp = makeStamp(1, 10000000u);
+    ts.header.frame_id = "mid360_imu_link";
+    ts.child_frame_id = "gimbal_nav";
+    ts.transform.translation.x = 0.20;
+    ts.transform.rotation.z = 1.0;  // 180 deg yaw
+    ts.transform.rotation.w = 0.0;
+    tfm.transforms.push_back(ts);
+    tf_static_pub->publish(tfm);
+    pump(50);
+  }
+
+  // 3. Next odom with pure yaw spin w_z = +2.0 rad/s, v_sensor = 0:
+  //    - Pose must remain cleanly anchored at spawn (2.0, 3.0, yaw=0.0) without 180-deg flip!
+  //    - Lever-arm velocity: v_sensor + w x r = (0,0,0) + (0,0,2) x (0.20,0,0) = (0, +0.40, 0) in sensor;
+  //      rotated by R_body_sensor = Rz(-pi) -> (0, -0.40, 0) in body!
+  {
+    localization_interfaces::msg::FrontendOdometry m;
+    m.instance_id = 1;
+    m.epoch = 1;
+    m.odometry.header.stamp = makeStamp(1, 50000000u);
+    m.odometry.pose.pose.orientation.w = 1.0;
+    m.odometry.twist.twist.angular.z = 2.0;
+    pred_pub->publish(m);
+    pump(35);
+  }
+  ASSERT_EQ(odoms.size(), 2u);
+  EXPECT_NEAR(odoms.back().pose.pose.position.x, 2.0, 1e-3);
+  EXPECT_NEAR(odoms.back().pose.pose.position.y, 3.0, 1e-3);
+  const auto& q_late = odoms.back().pose.pose.orientation;
+  const double yaw_late = std::atan2(2.0 * (q_late.w * q_late.z + q_late.x * q_late.y),
+                                     1.0 - 2.0 * (q_late.y * q_late.y + q_late.z * q_late.z));
+  EXPECT_NEAR(yaw_late, 0.0, 1e-3) << "Late /tf_static must re-anchor cleanly without 180-deg flip!";
+  EXPECT_NEAR(odoms.back().twist.twist.linear.y, -0.40, 1e-3)
+      << "Lever-arm twist transform missing w x r_sensor_to_body!";
+
+  // 4. Tilt the robot momentarily (20 deg pitch) then advance epoch -> 4-DOF re-anchor must NOT bake tilt
+  //    into T_map_odom_ when the new epoch resumes level!
+  {
+    localization_interfaces::msg::FrontendOdometry m;
+    m.instance_id = 1;
+    m.epoch = 1;
+    m.odometry.header.stamp = makeStamp(1, 100000000u);
+    const Eigen::Quaterniond q_tilt(Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitY()));
+    m.odometry.pose.pose.orientation.w = q_tilt.w();
+    m.odometry.pose.pose.orientation.x = q_tilt.x();
+    m.odometry.pose.pose.orientation.y = q_tilt.y();
+    m.odometry.pose.pose.orientation.z = q_tilt.z();
+    pred_pub->publish(m);
+    pump(35);
+  }
+  {
+    localization_interfaces::msg::FrontendSession sess;
+    sess.instance_id = 1;
+    sess.epoch = 2;
+    sess_pub->publish(sess);
+    pump(30);
+
+    localization_interfaces::msg::FrontendOdometry m;
+    m.instance_id = 1;
+    m.epoch = 2;
+    m.odometry.header.stamp = makeStamp(1, 200000000u);
+    m.odometry.pose.pose.orientation.w = 1.0;  // Level in new epoch
+    pred_pub->publish(m);
+    pump(35);
+  }
+  ASSERT_GE(odoms.size(), 4u);
+  const auto& q_after = odoms.back().pose.pose.orientation;
+  const Eigen::Matrix3d R_after = Eigen::Quaterniond(q_after.w, q_after.x, q_after.y, q_after.z).toRotationMatrix();
+  // Z-axis of body must remain upright (R(2,2) ≈ 1.0), proving tilt was NOT baked into T_map_odom_!
+  EXPECT_NEAR(R_after(2, 2), 1.0, 1e-3) << "4-DOF epoch re-anchor baked transient pitch tilt into T_map_odom_!";
+
+  exec.remove_node(loc_node);
+  exec.remove_node(tester);
+  loc_node.reset();
+  tester.reset();
+  std::filesystem::remove(cfg_path);
+  std::filesystem::remove_all(session_dir);
+}

@@ -17,7 +17,53 @@ from nav_terrain.surface_project import Project
 from nav_terrain.surface_seg import SegParams
 from nav_terrain.terrain_export import COLORS, ExportConfig
 
-from .settings import WORKSPACE, flag, map_output, number, path as resolve_path, text, workspace_path
+WORKSPACE = Path(__file__).resolve().parents[2]
+
+
+def number(value, minimum, maximum, name):
+    if type(value) not in (int, float) or not np.isfinite(value) or not minimum <= value <= maximum:
+        raise ValueError(f'{name}必须在 {minimum} 到 {maximum} 之间')
+    return value
+
+
+def text(value, name, limit=400):
+    if not isinstance(value, str) or len(value) > limit or any(ord(char) < 32 for char in value):
+        raise ValueError(f'{name}格式无效')
+    return value.strip()
+
+
+def flag(value, name):
+    if type(value) is not bool:
+        raise ValueError(f'{name}需要布尔值')
+    return value
+
+
+def _normalize_path_str(value):
+    return str(value).strip().strip('"\'').replace('\\', '/')
+
+
+def resolve_path(value):
+    return (WORKSPACE / Path(_normalize_path_str(value)).expanduser()).resolve()
+
+
+def workspace_path(value, label):
+    raw = _normalize_path_str(text(value, label))
+    target = resolve_path(raw)
+    if not raw or not target.is_relative_to(WORKSPACE) or target == WORKSPACE:
+        raise ValueError(f'{label}须位于项目工作区内')
+    return target
+
+
+def map_output(value):
+    raw = _normalize_path_str(text(value, '输出路径'))
+    selected = WORKSPACE / Path(raw).expanduser()
+    target = selected.resolve()
+    root = WORKSPACE / 'maps'
+    if not target.is_relative_to(root) or target == root:
+        raise ValueError('输出须位于工作区 maps/ 下')
+    if selected.is_symlink() or (target.exists() and not target.is_dir()):
+        raise ValueError('输出路径须为实际目录')
+    return target
 
 
 TYPES = {-1: '未标注', 0: '平地', 2: '坡道', 3: '一级台阶', 4: '二级台阶',

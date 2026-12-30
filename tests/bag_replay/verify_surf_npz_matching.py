@@ -31,7 +31,7 @@ def main() -> int:
         if real_scan.is_file() and match_cli.is_file():
             out = subprocess.check_output([
                 str(match_cli), str(d / 'prior_low.pcd'), str(real_scan),
-                '1.5', '1.5', '1.5708', '0.50',
+                '1.5', '1.5', '90.0', '0.50', '0.05',
             ], text=True)
             print('[PASS] Real RMUL bag vs RMUL2027_3V3_V1.0.0_terrain/prior_low.pcd:\n ', out.strip())
             assert 'GREEN' in out, f'Expected GREEN match, got: {out}'

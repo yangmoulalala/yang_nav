@@ -116,7 +116,8 @@ bool runScenario(const ScenarioSpec& sc, const std::string& terrain_bin, const s
     true_terrain.setRect(5.5f, 0.1f, 6.3f, 3.60f, TERRAIN_OBSTACLE);
     true_terrain.setRect(5.5f, 4.40f, 6.3f, 7.9f, TERRAIN_OBSTACLE);
     true_terrain.setRect(5.5f, 3.60f, 6.3f, 4.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
-    true_terrain.rebuildTunnelTrigger(1.0f);
+    true_terrain.rebuildTunnelTrigger(cfg.tunnel_trigger_margin_m);
+    true_terrain.rebuildTunnelDuck(cfg.tunnel_duck_margin_m);
     eng.terrain() = true_terrain;
   } else if (sc.synthetic_slope_test) {
     eng.configure(cfg);

@@ -13,6 +13,7 @@
         <transport_id>yang_nav_shm</transport_id>
         <type>SHM</type>
         <segment_size>8388608</segment_size>
+        <maxMessageSize>4194304</maxMessageSize>
         <port_queue_capacity>1024</port_queue_capacity>
       </transport_descriptor>
     </transport_descriptors>

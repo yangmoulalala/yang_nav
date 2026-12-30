@@ -19,14 +19,14 @@ ros2 run sentry_gazebo teleop                        # 终端 2
 
 | 参数 | 默认 | 用途 |
 | --- | --- | --- |
-| `arena` | `rmul` | `rmul` / `rmuc` 场地 |
+| `arena` | `rmul` | `rmul`（RMUL 3v3）/ `rmuc`（RMUC 28×16m）/ `custom_room`（10×8m 非对称陌生房间） |
 | `gui` / `rviz` | `false` | Gazebo / RViz 窗口 |
-| `team` | 空 | `red` / `blue`，空使用场地默认出生方 |
+| `team` | 空 | `red` / `blue`，空使用场地默认出生方（`custom_room` 忽略） |
 | `uwb` | `true` | 仅 RMUC 发布裁判系统 UWB |
 | `gimbal_yaw_offset` | `0.0` | 与真车相同的 MCU +X 安装偏角，rad；不是关节角 |
-| `chassis` | `true` | MCU 速度接口；仅传感器专项回归用 `false` 并直接控制物理底盘 |
+| `chassis` | `true` | MCU 速度接口（同时读取 `config/sim.yaml` 的 `chassis_sim.free_spin_radps` 与 `fold_duration_s`）；仅传感器专项回归用 `false` 并直接控制物理底盘 |
 | `dynamic_obstacles` | `auto` | Gazebo 动态巡逻障碍物：`auto`（读取 `config/sim.yaml`，默认开启） / `true` / `false` |
-| `sim_config` | 空 | 可选 `config/sim.yaml` 路径，覆盖动态障碍物开关、速度倍率或自定义轨迹 |
+| `sim_config` | 空 | 可选 `config/sim.yaml` 路径，覆盖动态障碍物与 `chassis_sim` 参数 |
 | `generated_dir` | `$SENTRY_GAZEBO_GEN` 或 `/tmp/sentry_gazebo_generated` | 自动生成的 world 和资源环境 |
 
 ## 速度、底盘旋转与云台
@@ -45,7 +45,7 @@ ros2 topic pub --once /sim/turret_yaw std_msgs/msg/Float64 '{data: 1.0}'
 
 键盘 `w/s/a/d` 前后左右平移，`q/e` 转动云台，空格停车，`+/-` 调速，`x` 退出。仿真遥控的初始平移速度为 1.0 m/s，可用 `--ros-args -p linear_speed:=0.25` 指定低速启动。
 
-`/chassis/big_yaw` 为约 200 Hz 的 Float32 实测仿真关节角（rad，范围 `[-π, π)`，仿真约定 CCW +Z）；`/chassis/fold_state` 为约 200 Hz 的 UInt8 仿真折叠五态反馈（`0=UNFOLDED / 1=FOLDING / 2=FOLDED / 3=UNFOLDING / 4=FAULT`，默认折叠过渡时间 `fold_duration_s:=0.35` s，用于闭环联调过洞进洞门控）；`/chassis/big_yaw_online` 为 reliable + transient local 在线状态。失联时停止角度与折叠态发布，不补零、不重复旧值。仿真角度约定不构成对实物 MCU 零位与正方向的标定。
+`/chassis/big_yaw` 为约 200 Hz 的 Float32 实测仿真关节角（含 `gimbal_yaw_offset`，rad，范围 `[-π, π)`，仿真约定 CCW +Z）；`/chassis/fold_state` 为约 200 Hz 的 UInt8 仿真折叠五态反馈（`0=UNFOLDED / 1=FOLDING / 2=FOLDED / 3=UNFOLDING / 4=FAULT`，默认折叠过渡时间 `fold_duration_s:=0.35` s，可通过 `config/sim.yaml` 配置，并支持发布 `/sim/inject_fold_fault` `std_msgs/Bool` 注入/清除折叠故障用于闭环验证；超时与折叠进度优先使用 ROS `/clock` 仿真时钟，免疫低 RTF 与仿真暂停）；`/chassis/big_yaw_online` 为 reliable + transient local 在线状态。由于 `sentry_robot.urdf` 不含物理折臂关节，过洞高度压低在仿真中通过 `fold_state` 握手状态机进行逻辑建模。失联时停止角度与折叠态发布，不补零、不重复旧值。仿真角度约定不构成对实物 MCU 零位与正方向的标定。
 
 ## 定位与传感器
 
@@ -103,7 +103,7 @@ python3 tools/check_bringup_params.py
 ros2 topic hz /lidar_mid360/points
 ros2 topic hz /chassis/big_yaw
 ros2 run tf2_ros tf2_echo map gimbal_nav  # 需运行定位
-ROS_DOMAIN_ID=168 python3 tools/nav_regress/framework_accept.py --out /tmp/nav_accept
+bash cli.sh test --fast
 ```
 
 WSL 有多块显卡时，非交互 shell 显式设置 `MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA`，可用 `glxinfo -B` 检查渲染器。软件渲染会降低实时率与传感器频率。不要在同一 ROS domain/Gazebo partition 启动重复实例；通过原启动终端或其进程组停止旧实例。

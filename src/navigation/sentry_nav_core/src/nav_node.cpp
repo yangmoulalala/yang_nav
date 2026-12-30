@@ -160,15 +160,19 @@ NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", o
 
   std::string terrain_path = terrain_override;
   if (terrain_path.empty() && std::filesystem::exists(cfg_path)) {
-    const YAML::Node root = YAML::LoadFile(cfg_path);
-    if (const auto ar = root["arena"]; ar && ar["terrain_file"]) {
-      std::filesystem::path tf(ar["terrain_file"].as<std::string>());
-      if (tf.extension() == ".msgpack") tf.replace_extension(".bin");
-      if (tf.is_relative()) {
-        const auto ws_root = std::filesystem::absolute(cfg_path).parent_path().parent_path();
-        if (std::filesystem::exists(ws_root / tf)) tf = ws_root / tf;
+    try {
+      const YAML::Node root = YAML::LoadFile(cfg_path);
+      if (const auto ar = root["arena"]; ar && ar["terrain_file"]) {
+        std::filesystem::path tf(ar["terrain_file"].as<std::string>());
+        if (tf.extension() == ".msgpack") tf.replace_extension(".bin");
+        if (tf.is_relative()) {
+          const auto ws_root = std::filesystem::absolute(cfg_path).parent_path().parent_path();
+          if (std::filesystem::exists(ws_root / tf)) tf = ws_root / tf;
+        }
+        terrain_path = tf.string();
       }
-      terrain_path = tf.string();
+    } catch (const std::exception& e) {
+      RCLCPP_WARN(get_logger(), "Failed parsing terrain_file from %s: %s", cfg_path.c_str(), e.what());
     }
   }
   if (!terrain_path.empty() && std::filesystem::exists(terrain_path)) {
@@ -189,23 +193,29 @@ NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", o
   blackbox_.start((std::filesystem::path(session_dir) / "flight.jsonl").string(), 1.0);
 
   tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
-  tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
+  // Attach TransformListener to this node (intra-process TF in component_container_mt, zero extra node/socket!).
+  tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_, this, false);
+
+  control_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  cloud_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  rclcpp::SubscriptionOptions cloud_opts;
+  cloud_opts.callback_group = cloud_cb_group_;
 
   odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-      "/localization/odometry", 20, [this](const nav_msgs::msg::Odometry::SharedPtr m) { onOdom(m); });
+      "/localization/odometry", 20, [this](const nav_msgs::msg::Odometry::ConstSharedPtr m) { onOdom(m); });
   cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       "/lidar/points", rclcpp::SensorDataQoS(),
-      [this](const sensor_msgs::msg::PointCloud2::SharedPtr m) { onCloud(m); });
+      [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr m) { onCloud(m); }, cloud_opts);
   yaw_enc_sub_ = create_subscription<std_msgs::msg::Float32>(
-      "/chassis/big_yaw", 50, [this](const std_msgs::msg::Float32::SharedPtr m) { onYawEnc(m); });
+      "/chassis/big_yaw", 50, [this](const std_msgs::msg::Float32::ConstSharedPtr m) { onYawEnc(m); });
   fold_state_sub_ = create_subscription<std_msgs::msg::UInt8>(
-      "/chassis/fold_state", 50, [this](const std_msgs::msg::UInt8::SharedPtr m) { onFoldState(m); });
+      "/chassis/fold_state", 50, [this](const std_msgs::msg::UInt8::ConstSharedPtr m) { onFoldState(m); });
   goal_valid_sub_ = create_subscription<std_msgs::msg::Bool>(
-      "/chassis/goal_valid", 20, [this](const std_msgs::msg::Bool::SharedPtr m) { onGoalValid(m); });
+      "/chassis/goal_valid", 20, [this](const std_msgs::msg::Bool::ConstSharedPtr m) { onGoalValid(m); });
   goal_sub_ = create_subscription<geometry_msgs::msg::PointStamped>(
-      "/nav/goal_xy", 10, [this](const geometry_msgs::msg::PointStamped::SharedPtr m) { onGoalPoint(m); });
+      "/nav/goal_xy", 10, [this](const geometry_msgs::msg::PointStamped::ConstSharedPtr m) { onGoalPoint(m); });
   cmd_json_sub_ = create_subscription<std_msgs::msg::String>(
-      "/nav/command_json", 10, [this](const std_msgs::msg::String::SharedPtr m) { onCommandJson(m); });
+      "/nav/command_json", 10, [this](const std_msgs::msg::String::ConstSharedPtr m) { onCommandJson(m); });
 
   cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 20);
   yaw_mode_pub_ = create_publisher<std_msgs::msg::UInt8>("/chassis/yaw_mode", 20);
@@ -215,14 +225,16 @@ NavNode::NavNode(const rclcpp::NodeOptions& options) : Node("sentry_nav_core", o
   path_pub_ = create_publisher<nav_msgs::msg::Path>("/nav/path", 5);
   status_pub_ = create_publisher<std_msgs::msg::String>("/nav/status_json", 10);
 
-  control_timer_ = create_wall_timer(std::chrono::milliseconds(20), [this] { onTimer50Hz(); });
-  RCLCPP_INFO(get_logger(), "sentry_nav_core 50Hz engine started (locked=%d, odom_timeout_s=%.3f)",
-              emergency_locked_, odom_timeout_s_);
+  const int period_ms = std::max(5, static_cast<int>(std::round(1000.0 / std::max(10.0f, engine_.config().control_rate_hz))));
+  control_timer_ = create_wall_timer(
+      std::chrono::milliseconds(period_ms), [this] { onTimer50Hz(); }, control_cb_group_);
+  RCLCPP_INFO(get_logger(), "sentry_nav_core %.1fHz engine started (locked=%d, odom_timeout_s=%.3f)",
+              1000.0 / period_ms, emergency_locked_, odom_timeout_s_);
 }
 
 NavNode::~NavNode() { blackbox_.stop(); }
 
-void NavNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg) {
+void NavNode::onOdom(const nav_msgs::msg::Odometry::ConstSharedPtr msg) {
   if (!std::isfinite(msg->pose.pose.position.x) || !std::isfinite(msg->pose.pose.position.y) ||
       !std::isfinite(msg->pose.pose.position.z) || !std::isfinite(msg->pose.pose.orientation.w) ||
       !std::isfinite(msg->pose.pose.orientation.x) || !std::isfinite(msg->pose.pose.orientation.y) ||
@@ -237,18 +249,16 @@ void NavNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg) {
   if (q.norm() <= 1e-6) return;
   T_map_g.linear() = q.normalized().toRotationMatrix();
 
-  // Perform TF lookups outside mtx_ to avoid stalling control timer threads
+  // Single atomic TF lookup for map -> odom, deriving T_odom_gimbal = T_map_odom^-1 * T_map_g
+  // so T_map_odom * T_odom_gimbal == T_map_g is ALWAYS exact and never mixes pre/post-reanchor TF edges!
   Eigen::Isometry3d T_mo = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d T_og = T_map_g;
   try {
     const auto tf_mo = tf_buffer_->lookupTransform(map_frame_, odom_frame_, tf2::TimePointZero);
-    const auto tf_og = tf_buffer_->lookupTransform(odom_frame_, gimbal_frame_, tf2::TimePointZero);
     const Eigen::Isometry3d cand_mo = isoFromTf(tf_mo);
-    const Eigen::Isometry3d cand_og = isoFromTf(tf_og);
-    if (cand_mo.translation().allFinite() && cand_mo.linear().allFinite() &&
-        cand_og.translation().allFinite() && cand_og.linear().allFinite()) {
+    if (cand_mo.translation().allFinite() && cand_mo.linear().allFinite()) {
       T_mo = cand_mo;
-      T_og = cand_og;
+      T_og = T_mo.inverse() * T_map_g;
     }
   } catch (const tf2::TransformException&) {
   }
@@ -269,16 +279,24 @@ void NavNode::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg) {
   last_odom_rx_ = rx_steady;
 }
 
-void NavNode::onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
+void NavNode::onCloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
   int ox = -1, oy = -1, oz = -1;
   for (const auto& f : msg->fields) {
+    if (f.datatype != sensor_msgs::msg::PointField::FLOAT32) continue;
     if (f.name == "x") ox = static_cast<int>(f.offset);
     else if (f.name == "y") oy = static_cast<int>(f.offset);
     else if (f.name == "z") oz = static_cast<int>(f.offset);
   }
   if (ox < 0 || oy < 0 || oz < 0 || msg->point_step == 0) return;
+  if (static_cast<size_t>(ox) + sizeof(float) > msg->point_step ||
+      static_cast<size_t>(oy) + sizeof(float) > msg->point_step ||
+      static_cast<size_t>(oz) + sizeof(float) > msg->point_step) {
+    return;
+  }
 
-  const size_t n = static_cast<size_t>(msg->width) * msg->height;
+  const size_t n_pts_cap = msg->data.size() / msg->point_step;
+  const size_t n = std::min(static_cast<size_t>(msg->width) * static_cast<size_t>(msg->height), n_pts_cap);
+  if (n == 0) return;
   std::vector<Eigen::Vector3f> pts;
   pts.reserve(n);
   const uint8_t* data = msg->data.data();
@@ -290,12 +308,11 @@ void NavNode::onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
     } catch (const tf2::TransformException&) {
     }
   }
-  // Lookup odom -> gimbal_nav at the EXACT cloud capture timestamp to prevent turret-sweep ghost obstacles!
+  // Non-blocking lookup of odom -> gimbal_nav at cloud capture timestamp (never sleeps 20ms stalling callbacks!)
   Eigen::Isometry3d T_og_cloud = Eigen::Isometry3d::Identity();
   bool has_cloud_tf = false;
   try {
-    const auto tf_og = tf_buffer_->lookupTransform(odom_frame_, gimbal_frame_, msg->header.stamp,
-                                                   tf2::durationFromSec(0.02));
+    const auto tf_og = tf_buffer_->lookupTransform(odom_frame_, gimbal_frame_, msg->header.stamp);
     T_og_cloud = isoFromTf(tf_og);
     has_cloud_tf = true;
   } catch (const tf2::TransformException&) {
@@ -328,13 +345,13 @@ void NavNode::onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
   ++cloud_seq_;
 }
 
-void NavNode::onYawEnc(const std_msgs::msg::Float32::SharedPtr msg) {
+void NavNode::onYawEnc(const std_msgs::msg::Float32::ConstSharedPtr msg) {
   if (!std::isfinite(msg->data)) return;
   std::lock_guard<std::mutex> lk(mtx_);
   yaw_enc_rad_ = msg->data;
 }
 
-void NavNode::onFoldState(const std_msgs::msg::UInt8::SharedPtr msg) {
+void NavNode::onFoldState(const std_msgs::msg::UInt8::ConstSharedPtr msg) {
   if (msg->data > FOLD_FAULT) return;
   const auto rx_steady = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lk(mtx_);
@@ -343,7 +360,7 @@ void NavNode::onFoldState(const std_msgs::msg::UInt8::SharedPtr msg) {
   last_fold_state_rx_ = rx_steady;
 }
 
-void NavNode::onGoalValid(const std_msgs::msg::Bool::SharedPtr msg) {
+void NavNode::onGoalValid(const std_msgs::msg::Bool::ConstSharedPtr msg) {
   if (msg->data) return;
   std::lock_guard<std::mutex> lk(mtx_);
   if (goal_source_ == GoalSource::MCU) {
@@ -352,7 +369,7 @@ void NavNode::onGoalValid(const std_msgs::msg::Bool::SharedPtr msg) {
   }
 }
 
-void NavNode::onGoalPoint(const geometry_msgs::msg::PointStamped::SharedPtr msg) {
+void NavNode::onGoalPoint(const geometry_msgs::msg::PointStamped::ConstSharedPtr msg) {
   if (!std::isfinite(msg->point.x) || !std::isfinite(msg->point.y)) return;
   std::lock_guard<std::mutex> lk(mtx_);
   goal_xy_ = Eigen::Vector2f(static_cast<float>(msg->point.x), static_cast<float>(msg->point.y));
@@ -360,26 +377,31 @@ void NavNode::onGoalPoint(const geometry_msgs::msg::PointStamped::SharedPtr msg)
   goal_source_ = GoalSource::MCU;
 }
 
-void NavNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
+void NavNode::onCommandJson(const std_msgs::msg::String::ConstSharedPtr msg) {
   const std::string& js = msg->data;
   std::string action;
   if (!extractJsonString(js, "action", action)) return;
 
-  std::lock_guard<std::mutex> lk(mtx_);
   if (action == "set_goal") {
     double gx = 0.0, gy = 0.0;
     if (extractJsonDouble(js, "x", gx) && extractJsonDouble(js, "y", gy)) {
+      std::lock_guard<std::mutex> lk(mtx_);
       goal_xy_ = Eigen::Vector2f(static_cast<float>(gx), static_cast<float>(gy));
       has_goal_ = true;
       goal_source_ = GoalSource::WEBUI;
     }
   } else if (action == "clear_goal") {
+    std::lock_guard<std::mutex> lk(mtx_);
     has_goal_ = false;
     goal_source_ = GoalSource::NONE;
   } else if (action == "set_lock") {
     bool locked = true;
-    if (extractJsonBool(js, "locked", locked)) emergency_locked_ = locked;
+    if (extractJsonBool(js, "locked", locked)) {
+      std::lock_guard<std::mutex> lk(mtx_);
+      emergency_locked_ = locked;
+    }
   } else if (action == "set_use_prior") {
+    std::lock_guard<std::mutex> elk(engine_mtx_);
     bool up = true;
     if (extractJsonBool(js, "use_prior_terrain_map", up)) engine_.setUsePriorTerrain(up);
     bool fpc = false;
@@ -390,12 +412,14 @@ void NavNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
   } else if (action == "set_free_prior_clear") {
     bool fpc = false;
     if (extractJsonBool(js, "allow_free_prior_ray_clear", fpc)) {
+      std::lock_guard<std::mutex> elk(engine_mtx_);
       engine_.setAllowFreePriorRayClear(fpc);
       RCLCPP_INFO(get_logger(), "Live updated allow_free_prior_ray_clear -> %d", fpc ? 1 : 0);
     }
   } else if (action == "reload_map") {
-    reloadMapFromConfigLocked();
+    reloadMapFromConfig();
   } else if (action == "set_quick_params" || action == "set_obs_z_max" || action == "set_max_vel") {
+    std::lock_guard<std::mutex> elk(engine_mtx_);
     double zmax = 0.0;
     if (extractJsonDouble(js, "obs_z_max_m", zmax) || extractJsonDouble(js, "normal_obs_z_max_m", zmax)) {
       engine_.setObsZMax(static_cast<float>(zmax));
@@ -409,40 +433,62 @@ void NavNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
   }
 }
 
-void NavNode::reloadMapFromConfigLocked() {
+void NavNode::reloadMapFromConfig() {
   if (config_path_.empty() || !std::filesystem::exists(config_path_)) return;
-  std::string err;
-  if (!engine_.loadConfigYaml(config_path_, &err)) {
-    RCLCPP_WARN(get_logger(), "Hot-reload nav config failed: %s", err.c_str());
-    return;
-  }
-  const YAML::Node root = YAML::LoadFile(config_path_);
-  std::string terrain_path;
-  if (const auto ar = root["arena"]; ar && ar["terrain_file"]) {
-    std::filesystem::path tf(ar["terrain_file"].as<std::string>());
-    if (tf.extension() == ".msgpack") tf.replace_extension(".bin");
-    if (tf.is_relative()) {
-      const auto ws_root = std::filesystem::absolute(config_path_).parent_path().parent_path();
-      if (std::filesystem::exists(ws_root / tf)) tf = ws_root / tf;
+  double new_odom_timeout = -1.0;
+  double new_fold_timeout = -1.0;
+  {
+    std::lock_guard<std::mutex> elk(engine_mtx_);
+    std::string err;
+    if (!engine_.loadConfigYaml(config_path_, &err)) {
+      RCLCPP_WARN(get_logger(), "Hot-reload nav config failed: %s", err.c_str());
+      return;
     }
-    terrain_path = tf.string();
-  }
-  if (!terrain_path.empty() && std::filesystem::exists(terrain_path)) {
-    if (engine_.loadTerrainBin(terrain_path, &err)) {
-      loaded_terrain_path_ = terrain_path;
-      const auto& tg = engine_.terrain();
-      RCLCPP_INFO(get_logger(),
-                  "Hot-reloaded 2.5D terrain.bin: %s (%dx%d @ %.3fm, origin=[%.3f, %.3f])",
-                  terrain_path.c_str(), tg.width(), tg.height(), tg.resolution(), tg.originX(), tg.originY());
+    if (std::isfinite(engine_.config().odom_timeout_s) && engine_.config().odom_timeout_s > 0.0f) {
+      new_odom_timeout = static_cast<double>(engine_.config().odom_timeout_s);
+    }
+    if (std::isfinite(engine_.config().fold_state_timeout_s) && engine_.config().fold_state_timeout_s > 0.0f) {
+      new_fold_timeout = static_cast<double>(engine_.config().fold_state_timeout_s);
+    }
+    std::string terrain_path;
+    try {
+      const YAML::Node root = YAML::LoadFile(config_path_);
+      if (const auto ar = root["arena"]; ar && ar["terrain_file"]) {
+        std::filesystem::path tf(ar["terrain_file"].as<std::string>());
+        if (tf.extension() == ".msgpack") tf.replace_extension(".bin");
+        if (tf.is_relative()) {
+          const auto ws_root = std::filesystem::absolute(config_path_).parent_path().parent_path();
+          if (std::filesystem::exists(ws_root / tf)) tf = ws_root / tf;
+        }
+        terrain_path = tf.string();
+      }
+    } catch (const std::exception& e) {
+      RCLCPP_WARN(get_logger(), "Hot-reload YAML parse error (%s): %s", config_path_.c_str(), e.what());
+      return;
+    }
+    if (!terrain_path.empty() && std::filesystem::exists(terrain_path)) {
+      if (engine_.loadTerrainBin(terrain_path, &err)) {
+        loaded_terrain_path_ = terrain_path;
+        const auto& tg = engine_.terrain();
+        RCLCPP_INFO(get_logger(),
+                    "Hot-reloaded 2.5D terrain.bin: %s (%dx%d @ %.3fm, origin=[%.3f, %.3f])",
+                    terrain_path.c_str(), tg.width(), tg.height(), tg.resolution(), tg.originX(), tg.originY());
+      } else {
+        RCLCPP_WARN(get_logger(), "Hot-reload terrain.bin failed (%s): %s", terrain_path.c_str(), err.c_str());
+      }
     } else {
-      RCLCPP_WARN(get_logger(), "Hot-reload terrain.bin failed (%s): %s", terrain_path.c_str(), err.c_str());
+      engine_.clearTerrain();
+      loaded_terrain_path_.clear();
     }
-  } else {
-    loaded_terrain_path_.clear();
   }
-  // Clear active goal so robot never drives toward an old-map coordinate after hot-swapping maps!
-  has_goal_ = false;
-  goal_source_ = GoalSource::NONE;
+  // Clear active goal & refresh timeout parameters outside engine_mtx_ (maintains lock ordering!)
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    has_goal_ = false;
+    goal_source_ = GoalSource::NONE;
+    if (new_odom_timeout > 0.0) odom_timeout_s_ = new_odom_timeout;
+    if (new_fold_timeout > 0.0) fold_state_timeout_s_ = new_fold_timeout;
+  }
 }
 
 void NavNode::onTimer50Hz() {
@@ -520,30 +566,34 @@ void NavNode::onTimer50Hz() {
   }
   last_odom_fresh_ = freshness.fresh;
 
-  const NavStepOutput out = engine_.step(in);
+  NavStepOutput out;
+  {
+    std::lock_guard<std::mutex> elk(engine_mtx_);
+    out = engine_.step(in);
+  }
 
-  std_msgs::msg::Bool pause_match;
-  pause_match.data = out.pause_match_update;
-  pause_match_pub_->publish(pause_match);
+  auto pause_match = std::make_unique<std_msgs::msg::Bool>();
+  pause_match->data = out.pause_match_update;
+  pause_match_pub_->publish(std::move(pause_match));
 
-  std_msgs::msg::Bool lock_msg;
-  lock_msg.data = out.pause_tx_for_lock;
-  lock_tx_pub_->publish(lock_msg);
+  auto lock_msg = std::make_unique<std_msgs::msg::Bool>();
+  lock_msg->data = out.pause_tx_for_lock;
+  lock_tx_pub_->publish(std::move(lock_msg));
 
-  std_msgs::msg::UInt8 ym;
-  ym.data = out.yaw_mode;
-  yaw_mode_pub_->publish(ym);
+  auto ym = std::make_unique<std_msgs::msg::UInt8>();
+  ym->data = out.yaw_mode;
+  yaw_mode_pub_->publish(std::move(ym));
 
-  std_msgs::msg::Bool hole;
-  hole.data = (out.is_through_hole != 0);
-  hole_pub_->publish(hole);
+  auto hole = std::make_unique<std_msgs::msg::Bool>();
+  hole->data = (out.is_through_hole != 0);
+  hole_pub_->publish(std::move(hole));
 
   if (!out.pause_tx_for_lock) {
-    geometry_msgs::msg::Twist tw;
-    tw.linear.x = out.vx_gimbal;
-    tw.linear.y = out.vy_gimbal;
-    tw.angular.z = out.wr_radps;
-    cmd_vel_pub_->publish(tw);
+    auto tw = std::make_unique<geometry_msgs::msg::Twist>();
+    tw->linear.x = out.vx_gimbal;
+    tw->linear.y = out.vy_gimbal;
+    tw->angular.z = out.wr_radps;
+    cmd_vel_pub_->publish(std::move(tw));
   }
 
   ++tick_count_;
@@ -552,9 +602,10 @@ void NavNode::onTimer50Hz() {
   const float yaw_g = static_cast<float>(std::atan2(T_mg.linear()(1, 0), T_mg.linear()(0, 0)));
   const float yaw_b = yaw_g - in.yaw_enc_rad;
 
-  // Publish WebUI telemetry at 10Hz (every 5 ticks) and blackbox at 20Hz (every 2-3 ticks)
+  // Publish WebUI telemetry at 10Hz (every 5 ticks) and blackbox at ~17-20Hz (every 3 ticks)
   if (tick_count_ % 5 == 0) {
-    publishTelemetry(out, pos, yaw_g, yaw_b);
+    std::lock_guard<std::mutex> elk(engine_mtx_);
+    publishTelemetryLocked(out, pos, yaw_g, yaw_b, in.has_goal, in.goal_xy);
   }
   if (tick_count_ % 3 == 0) {
     std::ostringstream bb;
@@ -574,8 +625,9 @@ void NavNode::onTimer50Hz() {
   }
 }
 
-void NavNode::publishTelemetry(const NavStepOutput& out, const Eigen::Vector2f& pos_xy,
-                               float yaw_gimbal, float yaw_base) {
+void NavNode::publishTelemetryLocked(const NavStepOutput& out, const Eigen::Vector2f& pos_xy,
+                                     float yaw_gimbal, float yaw_base,
+                                     bool has_goal_snap, const Eigen::Vector2f& goal_snap) {
   if (!out.plan.path.empty()) {
     nav_msgs::msg::Path pmsg;
     pmsg.header.stamp = now();
@@ -590,14 +642,6 @@ void NavNode::publishTelemetry(const NavStepOutput& out, const Eigen::Vector2f& 
       pmsg.poses.push_back(ps);
     }
     path_pub_->publish(pmsg);
-  }
-
-  bool has_goal_snap = false;
-  Eigen::Vector2f goal_snap{0.f, 0.f};
-  {
-    std::lock_guard<std::mutex> lk(mtx_);
-    has_goal_snap = has_goal_;
-    goal_snap = goal_xy_;
   }
 
   std::ostringstream os;

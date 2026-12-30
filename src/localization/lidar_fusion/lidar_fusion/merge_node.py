@@ -14,6 +14,7 @@
 输出帧头取所有输入点中最早的时刻，保证 offset_time 非负。
 """
 import sys
+import time
 
 import message_filters
 import numpy as np
@@ -110,18 +111,26 @@ class Input:
                              % (self.topic, self.time_field, names))
         fields = ('x', 'y', 'z') + ((self.time_field,) if timed else ())
         points = point_cloud2.read_points(cloud, field_names=fields, skip_nans=True)
+        if len(points) == 0:
+            return np.empty((0, 3), dtype=np.float64), np.empty((0,), dtype=np.int64)
         xyz = np.stack([points['x'], points['y'], points['z']], axis=-1).astype(np.float64)
         base = stamp_ns(cloud.header.stamp)
         if timed:
-            t = points[self.time_field].astype(np.float64) * self.time_scale * 1e9
-            t = np.round(t).astype(np.int64) + (0 if self.time_absolute else base)
+            t_raw = points[self.time_field].astype(np.float64) * self.time_scale * 1e9
+            keep = np.isfinite(xyz).all(axis=1) & np.isfinite(t_raw)
+            xyz = xyz[keep]
+            t = np.round(t_raw[keep]).astype(np.int64) + (0 if self.time_absolute else base)
         else:
+            keep = np.isfinite(xyz).all(axis=1)
+            xyz = xyz[keep]
             t = np.full(len(xyz), base, dtype=np.int64)
-        keep = np.isfinite(xyz).all(axis=1)
-        return xyz[keep], t[keep]
+        return xyz, t
 
 
 class MergeNode(Node):
+    _SECONDARY_TIMEOUT_S = 0.5
+    _MAX_SPAN_NS = 4_000_000_000  # 4.0s (< uint32 max 4.29s)
+
     def __init__(self):
         super().__init__('lidar_merge')
         dual = required(self, 'dual', Parameter.Type.BOOL)
@@ -135,30 +144,81 @@ class MergeNode(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.pub = self.create_publisher(PointCloud2, 'lidar/points', QOS)
+        self._last_sync_mono = time.monotonic()
 
         if len(self.inputs) == 2:
             subs = [message_filters.Subscriber(self, PointCloud2, i.topic, qos_profile=QOS)
                     for i in self.inputs]
             self.sync = message_filters.ApproximateTimeSynchronizer(subs, 10, slop)
             self.sync.registerCallback(self.on_clouds)
+            # Single-LiDAR resilience fallback: if secondary drops out > 0.5s, publish primary solo.
+            subs[0].registerCallback(self._on_primary_watchdog)
         else:
             self.create_subscription(PointCloud2, self.inputs[0].topic, self.on_clouds, QOS)
         self.get_logger().info('merging %s -> %s (frame %s)' % (
             ' + '.join(self.resolve_topic_name(i.topic) for i in self.inputs),
             self.pub.topic_name, self.output_frame))
 
+    def _on_primary_watchdog(self, primary_cloud):
+        if time.monotonic() - self._last_sync_mono <= self._SECONDARY_TIMEOUT_S:
+            return
+        self.get_logger().warn(
+            'secondary lidar timed out (>%.1fs); publishing primary-only cloud'
+            % self._SECONDARY_TIMEOUT_S,
+            throttle_duration_sec=2.0,
+        )
+        try:
+            part = self.in_output_frame(self.inputs[0], primary_cloud)
+        except TransformException as error:
+            self.get_logger().warn('waiting for TF: %s' % error, throttle_duration_sec=2.0)
+            return
+        except ValueError as error:
+            self.get_logger().error(str(error), throttle_duration_sec=2.0)
+            return
+        self._publish_merged([part], primary_cloud.header)
+
     def in_output_frame(self, source, cloud):
         """按 tf2 把点云变换到输出坐标系，并剔除近距离车体点。"""
         xyz, t = source.read(cloud)
         keep = np.linalg.norm(xyz, axis=1) >= self.min_range
         xyz, t = xyz[keep], t[keep]
-        if cloud.header.frame_id != self.output_frame:
+        if len(xyz) and cloud.header.frame_id != self.output_frame:
             m = matrix_of(self.tf_buffer.lookup_transform(
                 self.output_frame, cloud.header.frame_id, Time()).transform)
             xyz = xyz @ m[:3, :3].T + m[:3, 3]
         return xyz, t
 
+    def _publish_merged(self, parts, template_header):
+        xyz = np.concatenate([p[0] for p in parts])
+        t = np.concatenate([p[1] for p in parts])
+        if not len(t):
+            return
+        # Guard against outlier point timestamps (e.g. timestamp==0 hardware glitch) overflowing uint32 offset_time.
+        if int(t.max() - t.min()) > self._MAX_SPAN_NS:
+            med = int(np.median(t))
+            valid_t = np.abs(t - med) <= 2_000_000_000
+            dropped = int(len(t) - np.count_nonzero(valid_t))
+            if dropped > 0:
+                self.get_logger().warn(
+                    'dropped %d point(s) with outlier timestamps (>2s from scan median)' % dropped,
+                    throttle_duration_sec=2.0,
+                )
+            xyz, t = xyz[valid_t], t[valid_t]
+            if not len(t):
+                return
+        base = max(0, int(t.min()))
+        offsets = np.clip(t - base, 0, 0xFFFFFFFF).astype(np.uint32)
+        out = np.empty(len(t), dtype=DTYPE)
+        out['x'], out['y'], out['z'] = xyz.T
+        out['offset_time'] = offsets
+        header = template_header
+        header.frame_id = self.output_frame
+        header.stamp.sec, header.stamp.nanosec = divmod(base, 1_000_000_000)
+        self.pub.publish(point_cloud2.create_cloud(header, FIELDS, out))
+
     def on_clouds(self, *clouds):
+        if len(clouds) == 2:
+            self._last_sync_mono = time.monotonic()
         try:
             parts = [self.in_output_frame(i, c) for i, c in zip(self.inputs, clouds)]
         except TransformException as error:
@@ -167,18 +227,7 @@ class MergeNode(Node):
         except ValueError as error:
             self.get_logger().error(str(error), throttle_duration_sec=2.0)
             return
-        xyz = np.concatenate([p[0] for p in parts])
-        t = np.concatenate([p[1] for p in parts])
-        if not len(t):
-            return
-        base = int(t.min())
-        out = np.empty(len(t), dtype=DTYPE)
-        out['x'], out['y'], out['z'] = xyz.T
-        out['offset_time'] = t - base
-        header = clouds[0].header
-        header.frame_id = self.output_frame
-        header.stamp.sec, header.stamp.nanosec = divmod(base, 1_000_000_000)
-        self.pub.publish(point_cloud2.create_cloud(header, FIELDS, out))
+        self._publish_merged(parts, clouds[0].header)
 
 
 def main():

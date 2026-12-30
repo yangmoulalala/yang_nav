@@ -2,6 +2,9 @@
 # Record an existing ROS session: mapping, localization, navigation or debugging.
 set -e -o pipefail
 RECORD_WS=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+unset ROS_LOCALHOST_ONLY
+export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}"
+export FASTRTPS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE:-$RECORD_WS/config/fastdds_shm.xml}"
 # Help and preview require neither ROS nor a built workspace.
 for record_arg in "$@"; do
   case "$record_arg" in

@@ -97,7 +97,7 @@ bool segmentEsdfSafe(const Eigen::Vector2f& a,
       if (!allow_nogo && costmap.isCellSoftNoGo(c, r)) return false;
       if (!allow_tactical && costmap.tacticalMask().isMasked(c, r)) return false;
     }
-    if (!ignore_dynamic && costmap.planningSignedDistance(p.x(), p.y(), false) < min_sd) {
+    if (costmap.planningSignedDistance(p.x(), p.y(), ignore_dynamic) < min_sd) {
       return false;
     }
   }
@@ -181,7 +181,7 @@ void smoothPathConvexEsdf(std::vector<Eigen::Vector2f>& pts,
         return false;
       }
     }
-    if (!ignore_dynamic && costmap.planningSignedDistance(cand.x(), cand.y(), false) < min_sd) {
+    if (costmap.planningSignedDistance(cand.x(), cand.y(), ignore_dynamic) < min_sd) {
       return false;
     }
     return true;
@@ -215,10 +215,10 @@ void smoothPathConvexEsdf(std::vector<Eigen::Vector2f>& pts,
       // Corner is hugging an obstacle: project target smoothly onto the min_sd ESDF isosurface
       // (elastic-band wrap around pillar/wall corners without pinning kinks!).
       bool accepted = false;
-      if (!ignore_dynamic && orig_sd[i] > 0.05f) {
+      if (orig_sd[i] > 0.05f) {
         Eigen::Vector2f proj = target;
         for (int pstep = 0; pstep < 2; ++pstep) {
-          const float sd_p = costmap.planningSignedDistance(proj.x(), proj.y(), false);
+          const float sd_p = costmap.planningSignedDistance(proj.x(), proj.y(), ignore_dynamic);
           if (sd_p >= min_sd) break;
           const Eigen::Vector2f grad = costmap.signedGradient(proj.x(), proj.y());
           const float gn = grad.norm();
@@ -382,6 +382,24 @@ double AlwaysPlanAStar::evaluatePathCost(const std::vector<Eigen::Vector2f>& pat
   if (path.size() < 2) return 1e9;
   const size_t best_i = closestWaypointIndex(path, robot_xy);
   double total = 0.0;
+  // Include connecting cost from robot_xy to active_path_[best_i] so hysteresis never pins the robot
+  // to an unreachable stale path on the far side of a wall after a bump or relocalization jump!
+  const Eigen::Vector2f conn = path[best_i] - robot_xy;
+  const float conn_len = conn.norm();
+  if (conn_len > 1e-3f) {
+    const float step = std::max(0.03f, 0.5f * costmap.resolution());
+    const int n_steps = std::max(1, static_cast<int>(std::ceil(conn_len / step)));
+    const float sub_len = conn_len / static_cast<float>(n_steps);
+    for (int s = 1; s <= n_steps; ++s) {
+      const Eigen::Vector2f p = robot_xy + (static_cast<float>(s) / static_cast<float>(n_steps)) * conn;
+      int c = 0, r = 0;
+      float cell_c = 1.0f;
+      if (costmap.worldToCell(p.x(), p.y(), c, r)) {
+        cell_c = costmap.cellTraversalCost(c, r, /*ignore_dynamic=*/false);
+      }
+      total += static_cast<double>(sub_len) * static_cast<double>(cell_c);
+    }
+  }
   for (size_t i = best_i; i + 1 < path.size(); ++i) {
     const float seg = (path[i + 1] - path[i]).norm();
     int c = 0, r = 0;
@@ -704,10 +722,15 @@ bool AlwaysPlanAStar::runAStar(const Eigen::Vector2f& start_xy,
       if (isClosed(nidx)) continue;
 
       const float cell_cost = costmap.cellTraversalCost(nc, nr, ignore_dynamic);
-      // Prevent 8-connected diagonal corner-cutting across 1-cell thin static walls / forbidden zones
+      // Prevent 8-connected diagonal corner-cutting across 1-cell thin static or no-prior scanned walls
       float corner_pen = 0.0f;
-      if (k >= 4 && costmap.isCellStaticBaseOccupied(nc, cr) && costmap.isCellStaticBaseOccupied(cc, nr)) {
-        corner_pen = 5000.0f;
+      if (k >= 4) {
+        if (costmap.isCellStaticBaseOccupied(nc, cr) && costmap.isCellStaticBaseOccupied(cc, nr)) {
+          corner_pen = 5000.0f;
+        } else if (!ignore_dynamic && !costmap.usesPrior() &&
+                   costmap.isCellOccupied(nc, cr, false) && costmap.isCellOccupied(cc, nr, false)) {
+          corner_pen = 650.0f;
+        }
       }
       const float tent_g = g_cur + step_len[k] * cell_cost + corner_pen;
       if (tent_g < getG(nidx)) {
@@ -768,8 +791,11 @@ PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
   int gc = 0, gr = 0;
   const bool goal_in_grid = costmap.worldToCell(res.effective_goal.x(), res.effective_goal.y(), gc, gr);
   const float goal_sd = costmap.planningSignedDistance(res.effective_goal.x(), res.effective_goal.y(), false);
-  const float r_circ = 0.5f * std::sqrt(2.0f) * costmap.chassisWidth();
-  if (goal_in_grid && (costmap.isCellStaticBaseOccupied(gc, gr) || costmap.isCellOccupied(gc, gr, false) || goal_sd < r_circ)) {
+  const float half_w = 0.5f * costmap.chassisWidth();
+  // Only flag goal_in_obstacle when the goal cell is occupied or tighter than aligned chassis half-width
+  // (never trigger blind obstacle-ramming for free goals inside valid 0.80m tunnels/corridors!).
+  if (goal_in_grid &&
+      (costmap.isCellStaticBaseOccupied(gc, gr) || costmap.isCellOccupied(gc, gr, false) || goal_sd < half_w)) {
     res.goal_in_obstacle = true;
   }
 
@@ -798,8 +824,19 @@ PlanResult AlwaysPlanAStar::plan(const Eigen::Vector2f& start_xy,
   double cand_cost = 1e9;
   bool ok = runAStar(start_xy, res.effective_goal, costmap, /*ignore_dynamic=*/false, prior_terrain, cand_path, cand_cost);
 
-  // If dynamic obstacles drove cost excessively high (completely sealed corridor), also compute static fallback
-  if (!ok || cand_cost > 120.0) {
+  // If dynamic obstacles completely sealed ALL corridors (only in prior-map mode where static walls exist;
+  // never ignore dynamic obstacles in no-prior mode where ALL walls live in dyn_occ_!), compute static fallback.
+  auto pathHitsDynamic = [&](const std::vector<Eigen::Vector2f>& p) -> bool {
+    for (const auto& pt : p) {
+      int c = 0, r = 0;
+      if (costmap.worldToCell(pt.x(), pt.y(), c, r) &&
+          !costmap.isCellTunnelBody(c, r) && costmap.isCellDynamicOccupied(c, r)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (costmap.usesPrior() && (!ok || (cand_cost > 120.0 && pathHitsDynamic(cand_path)))) {
     std::vector<Eigen::Vector2f> fb_path;
     double fb_cost = 1e9;
     if (runAStar(start_xy, res.effective_goal, costmap, /*ignore_dynamic=*/true, prior_terrain, fb_path, fb_cost) &&

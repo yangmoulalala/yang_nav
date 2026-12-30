@@ -533,24 +533,23 @@ def build_auto_flat_terrain_from_cloud(
     if len(pts) < 30:
         raise ValueError(f'有效点云点数不足: {pcd_path.name}')
 
-    # Robustly estimate modal floor elevation z_floor from points near ground ([-0.50, 0.60]m).
+    # Robustly estimate modal floor elevation z_floor ONLY when genuine ground points exist
+    # (never shift or overwrite wall-only prior_low.pcd clouds that lack floor returns!).
+    z_floor = 0.0
+    is_wall_only_prior = (pcd_path.name == 'prior_low.pcd')
     low_z = pts[(pts[:, 2] >= -0.50) & (pts[:, 2] <= 0.60), 2]
-    if len(low_z) >= 20:
+    if not is_wall_only_prior and len(low_z) >= 20:
         edges = np.arange(-0.52, 0.64, 0.02)
         hist, _ = np.histogram(low_z, bins=edges)
         peak = int(np.argmax(hist))
         z_floor_raw = float(0.5 * (edges[peak] + edges[peak + 1]))
-    else:
-        z_floor_raw = float(np.percentile(pts[:, 2], 10.0))
-
-    # Normalize custom flat-room floor elevation cleanly to z=0.0 so relocalization never has a 30cm Z offset
-    # if the scan was captured right after switching off an elevated deck map (e.g. RMUC z=0.30m)!
-    if abs(z_floor_raw) > 0.03:
-        pts = pts.copy()
-        pts[:, 2] -= z_floor_raw
-        if pcd_path.name in ('map_full.pcd', 'prior_low.pcd'):
-            _write_pcd_xyz_binary(pcd_path, pts)
-    z_floor = 0.0
+        floor_support = int(hist[peak])
+        # Only normalize when the lowest dense horizontal mode clearly represents a floor sheet.
+        if abs(z_floor_raw) > 0.03 and floor_support >= max(20, int(0.05 * len(pts))):
+            pts = pts.copy()
+            pts[:, 2] -= z_floor_raw
+            if pcd_path.name == 'map_full.pcd':
+                _write_pcd_xyz_binary(pcd_path, pts)
 
     # Build a standard Surface Project so the result is both immediately runnable AND editable in WebUI!
     params = SegParams(
@@ -566,6 +565,7 @@ def build_auto_flat_terrain_from_cloud(
     floor_ids: list[int] = []
     tunnel_ids: list[int] = []
     obs_ids: list[int] = []
+    incline_arr = proj.stats.get('incline')
     for pid in proj.ids():
         mask = (proj.owner == pid)
         if not mask.any():
@@ -573,7 +573,7 @@ def build_auto_flat_terrain_from_cloud(
         z_med = float(np.nanmedian(proj.surf.z[mask]))
         cl_vals = proj.surf.clearance[mask]
         finite_cl = cl_vals[np.isfinite(cl_vals)]
-        tilt = float(proj.stats['tilt_deg'][pid]) if 'tilt_deg' in proj.stats else 0.0
+        tilt = float(incline_arr[pid]) if (incline_arr is not None and pid < len(incline_arr)) else 0.0
         if abs(z_med - z_floor) <= 0.12 and tilt <= 16.0:
             if finite_cl.size > 0 and (finite_cl.size / float(cl_vals.size)) >= 0.45:
                 cl_med = float(np.median(finite_cl))
@@ -586,8 +586,17 @@ def build_auto_flat_terrain_from_cloud(
 
     if floor_ids:
         proj.set_ann(floor_ids, type=FLAT, passable=True)
-    if tunnel_ids:
-        proj.set_ann(tunnel_ids, type=TUNNEL, passable=True)
+    for pid in tunnel_ids:
+        # Estimate principal tunnel axis via 2D PCA so yaw alignment / direction field is valid.
+        tys, txs = np.where(proj.owner == pid)
+        tunnel_dir_deg = None
+        if len(txs) >= 4:
+            tpts = np.column_stack([txs.astype(float), tys.astype(float)])
+            tpts -= tpts.mean(axis=0)
+            _, eigvecs = np.linalg.eigh(tpts.T @ tpts)
+            axis = eigvecs[:, -1]
+            tunnel_dir_deg = math.degrees(math.atan2(float(axis[1]), float(axis[0]))) % 360.0
+        proj.set_ann([pid], type=TUNNEL, passable=True, dir=tunnel_dir_deg)
     if obs_ids:
         proj.set_ann(obs_ids, type=OBSTACLE, passable=False)
 
@@ -621,7 +630,8 @@ def build_auto_flat_terrain_from_cloud(
         tmap.extra['source'] = str(pcd_path)
     else:
         # Also mark any overhanging/mid-height obstacle points (e.g. 0.10..0.55m walls or lab table edges)
-        # that aren't under a recognized TUNNEL roof as OBSTACLE!
+        # that aren't under a recognized TUNNEL roof as OBSTACLE, setting physical wall elevation AND
+        # syncing into proj so re-opening auto_terrain.surf.npz in the WebUI Editor preserves them!
         h, w = tmap.terrain.shape
         ox, oy = float(tmap.origin[0]), float(tmap.origin[1])
         res = float(tmap.resolution)
@@ -631,15 +641,33 @@ def build_auto_flat_terrain_from_cloud(
             rr = np.floor((mid_pts[:, 1] - oy) / res).astype(np.int64)
             inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
             counts = np.zeros((h, w), dtype=np.int32)
+            z_max_cell = np.full((h, w), -np.inf, dtype=np.float32)
             np.add.at(counts, (rr[inb], cc[inb]), 1)
+            np.maximum.at(z_max_cell, (rr[inb], cc[inb]), mid_pts[inb, 2].astype(np.float32))
             wall_hits = (counts >= 2) & (tmap.terrain != TUNNEL)
-            tmap.terrain[wall_hits] = OBSTACLE
+            if wall_hits.any():
+                tmap.terrain[wall_hits] = OBSTACLE
+                if tmap.elevation is not None:
+                    prev_z = np.nan_to_num(tmap.elevation[wall_hits], nan=float(z_floor))
+                    tmap.elevation[wall_hits] = np.maximum(prev_z, z_max_cell[wall_hits])
+                # Sync into proj.owner + proj.surf.z as a dedicated OBSTACLE patch
+                if proj.owner is not None and proj.owner.shape == wall_hits.shape:
+                    new_obs_pid = int(proj.owner.max()) + 1
+                    proj.owner[wall_hits] = new_obs_pid
+                    proj.surf.z[wall_hits] = np.maximum(
+                        np.nan_to_num(proj.surf.z[wall_hits], nan=float(z_floor)),
+                        z_max_cell[wall_hits],
+                    )
+                    proj.ann[new_obs_pid] = {'type': OBSTACLE, 'passable': False, 'dir': None}
 
     out_dir.mkdir(parents=True, exist_ok=True)
     surf_path = out_dir / 'auto_terrain.surf.npz'
     proj.save(surf_path)
 
-    cfg = ExportConfig(speed_limits={'tunnel': 35, 'slope': 60, 'undulation': 50})
+    cfg = ExportConfig(
+        tunnel_trigger_margin_m=tunnel_trigger_margin_m,
+        speed_limits={'tunnel': 35, 'slope': 60, 'undulation': 50},
+    )
     meta, zones = export_full(tmap, out_dir, cfg, source=str(pcd_path),
                               metadata={**rep, 'frame': 'map', 'auto_generated': True, 'z_floor_m': round(z_floor, 3)})
     # Ensure prior_low.pcd exists alongside terrain.bin (export_full already regenerates it when pcd_path != prior_low.pcd)

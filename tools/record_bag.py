@@ -20,9 +20,9 @@ import threading
 import time
 
 WS=Path(__file__).resolve().parents[1]
-SUMMARY_TOPICS = '''/cmd_vel /cmd_vel_nav /backend_node/localization_state /nav_mode
-/navigation/goal_accepted /navigate_to_pose/_action/status /navigate_through_poses/_action/status
-/chassis/nav_intent /compute_path_to_pose/_action/status /collision_monitor_state /rosout'''.split()
+SUMMARY_TOPICS = '''/cmd_vel /localization/odometry /localization/status_json
+/nav/status_json /nav/path /chassis/yaw_mode /chassis/big_yaw /chassis/fold_state
+/chassis/goal_valid /chassis/status_json /rosout'''.split()
 SUMMARY_RESERVE = 5 * 1024**3
 SUMMARY_LIMIT = 256 * 1024**2
 SUMMARY_MCAP_SPLIT_SECONDS = 10
@@ -31,32 +31,15 @@ MCAP_MAGIC = b'\x89MCAP0\r\n'
 SENSOR_TOPICS='''/livox/lidar /livox/imu /unilidar/cloud /lidar/points
 /lidar_mid360/points /lidar_l2/points /lidar_mid360/imu'''.split()
 TOPICS=SENSOR_TOPICS+'''
-/tf /tf_static /robot_description /joint_states /chassis/joint_states
+/tf /tf_static /robot_description
 /odometry /lidar_odometry /frontend/frame /frontend/odometry /frontend/session
-/localization/odometry /localization/lio_world_cloud
-/backend_node/localization_state /backend_node/localization_diagnostics /backend_node/localization_pose
-/backend_node/odom_path /backend_node/optimized_path
-/backend_node/debug/aligned_source /backend_node/debug/target
-/cmd_vel /cmd_vel_nav /cmd_vel_smoothed /cmd_vel_collision_checked
-/chassis/yaw_target /chassis/pass_hole /chassis/nav_intent
-/chassis/big_yaw /chassis/big_yaw_online
-/uwb_pose /diagnostics /parameter_events /rosout /localization_start
-/initialpose /goal_pose /plan /plan_smoothed /local_plan /transformed_global_plan
-/map /nav_map /speed_filter_mask /speed_filter_info /costmap_filter_info /speed_limit
-/global_costmap/costmap /global_costmap/costmap_updates /global_costmap/published_footprint
-/local_costmap/costmap /local_costmap/costmap_updates /local_costmap/published_footprint
-/nav/obstacles /nav/clearing /nav/observation /nav_mode /nav_zone_state
-/nav_zones/markers /nav_zones/tracker /collision_monitor_state /behavior_tree_log'''.split()
-# Action feedback and status are hidden ROS topics. Goal/result services are not
-# topics and require server-side service introspection to be recorded.
-for action in ('navigate_to_pose', 'navigate_through_poses', 'follow_path',
-               'compute_path_to_pose', 'compute_path_through_poses', 'smooth_path',
-               'spin', 'backup', 'wait'):
-    TOPICS += [f'/{action}/_action/feedback', f'/{action}/_action/status']
-LATCHED_TOPICS='''/tf_static /robot_description /frontend/session /chassis/big_yaw_online
-/backend_node/localization_state /backend_node/localization_diagnostics
-/map /nav_map /speed_filter_mask /speed_filter_info /costmap_filter_info /nav_mode /nav_zone_state /nav_zones/markers'''.split()
-LATCHED_TOPICS += [topic for topic in TOPICS if topic.endswith('/_action/status')]
+/localization/odometry /localization/status_json /localization/command_json
+/nav/status_json /nav/command_json /nav/path /nav/local_trajectory /nav/pause_match_update
+/cmd_vel /goal_pose
+/chassis/yaw_mode /chassis/pause_tx /chassis/big_yaw /chassis/big_yaw_online
+/chassis/fold_state /chassis/goal_valid /chassis/status_json
+/uwb_pose /diagnostics /parameter_events /rosout'''.split()
+LATCHED_TOPICS='''/tf_static /robot_description /frontend/session /chassis/big_yaw_online'''.split()
 
 
 def capture(command, timeout=8):
@@ -162,8 +145,9 @@ def main():
     out.mkdir(parents=True,exist_ok=False)
     # colcon would otherwise discover the snapshotted packages inside config/
     (out/'COLCON_IGNORE').write_text('recording snapshot of src/, not a colcon source tree\n')
-    sources=['src/localization/bringup/config','src/localization/bringup/launch',
-             'src/platform/sentry_description/urdf','src/navigation/nav_bringup','src/navigation/nav_behaviors','src/navigation/nav_safety','src/navigation/nav_terrain']
+    sources=['config', 'src/localization/bringup/config', 'src/localization/bringup/launch',
+             'src/platform/sentry_description/urdf', 'src/navigation/nav_bringup',
+             'src/navigation/sentry_nav_core', 'src/navigation/nav_terrain']
     if not args.summary:
         config=out/'config';config.mkdir()
         for relative in sources:
@@ -180,7 +164,6 @@ def main():
         qos[topic]=dict(reliability='reliable',durability='transient_local',history='keep_last',depth=100)
     if args.summary:
         qos = {topic: policy for topic, policy in qos.items() if topic in topics}
-        qos['/navigation/goal_accepted'] = dict(reliability='reliable', durability='transient_local', history='keep_last', depth=1)
     import yaml
     qos_path=out/'qos.yaml';qos_path.write_text(yaml.safe_dump(qos,sort_keys=True))
     split_seconds = SUMMARY_MCAP_SPLIT_SECONDS if durable else (30 if args.summary else 120)

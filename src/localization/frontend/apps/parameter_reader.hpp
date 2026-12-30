@@ -36,6 +36,21 @@ public:
         return parameter.as_double();
     }
 
+    /// 读取可选浮点参数（缺失时返回默认值，且登记为已消费参数，不会被 rejectUnknown 拒绝）。
+    double optionalReal(const std::string& name, double fallback) {
+        consumed_.insert(name);
+        if (!node_.has_parameter(name))
+            return fallback;
+        const auto parameter = node_.get_parameter(name);
+        if (parameter.get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET)
+            return fallback;
+        if (parameter.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER)
+            return static_cast<double>(parameter.as_int());
+        if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE)
+            throw typeError(parameter, "double");
+        return parameter.as_double();
+    }
+
     /// 读取整数参数。
     std::int64_t integer(const std::string& name) {
         const auto parameter = require(name);

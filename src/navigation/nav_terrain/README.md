@@ -1,13 +1,13 @@
 # nav_terrain
 
-Python 模块安装到 ROS 工作区环境。`terrain_map.TerrainMap` 读写地形栅格，`point_cloud` 和 `mesh_io` 读取输入，`surface_seg` 分割面片，`surface_project.Project` 管理标注。`terrain_export.export` 接受 `ExportConfig`、输出目录和来源标识，导出导航地形包。运行时由 `terrain_obstacles.py` 读取该包并过滤实时观测。[源码](nav_terrain)、[测试](test)
+Python 模块安装到 ROS 工作区环境。`terrain_map.TerrainMap` 读写地形栅格，`point_cloud` 和 `mesh_io` 读取输入，`surface_seg` 分割面片，`surface_project.Project` 管理标注与原点重设（`set_origin`），`terrain_v2` 负责生成车端 C++20 零依赖二进制地形 `terrain.bin`（`PNAVTRN2`）、先验低空点云 `prior_low.pcd` 及自定义场地一键平地地形（`build_auto_flat_terrain_from_cloud`），`terrain_export.export` 导出完整地形包。[源码](nav_terrain)、[测试](test)
 
 软件打开场地模型或先验点云后，自动把地面分割成**平面 / 斜面面片**，只给出几何信息（坡度、朝向、面积、高度等），
-**不猜测地形类型**。类型、可通过性、方向和面片大小全部由人工标注 / 修正，最后导出 Nav2 地形包。
+**不猜测地形类型**。类型、可通过性、方向和面片大小全部由人工标注 / 修正（或对自扫平地房间调用一键自动分类），最后导出供 `sentry_nav_core` 与 `pnav_localization` 直接加载的 v2 地形包。
 
 ## 1. 启动
 
-从仓库根目录运行 `bash tools/start_web_ui.sh`，在浏览器打开「地形标注」。可输入工作区内的模型、点云、建图目录或 `.surf.npz` 工程路径。地形功能使用 numpy、scipy、opencv 和 pyyaml。读取 STEP 需要在 WebUI 的 Python 环境安装 `cadquery-ocp`。[工作台操作与 STEP 环境配置](../../../docs/web-ui.md)
+从仓库根目录运行 `bash cli.sh run-web`（或 `bash tools/start_web_ui.sh`），在浏览器打开「地形标注」页。可输入工作区内的模型、点云、建图目录或 `.surf.npz` 工程路径。地形功能使用 numpy、scipy、opencv 和 pyyaml。读取 STEP 需要在 WebUI 的 Python 环境安装 `cadquery-ocp`。
 
 ## 2. 输入
 
@@ -27,8 +27,8 @@ Python 模块安装到 ROS 工作区环境。`terrain_map.TerrainMap` 读写地�
 1. **高程栅格**
    - 模型：每格一条竖直射线，地面 = 头顶净空 ≥ `min_clear` 的最低朝上表面（隧道里取地板而不是顶棚），记录净空；
      坡度直接取俯视看到的三角面法向（精确，不平滑）。
-   - 点云：栅格 `max(resolution, cloud_res)`（默认 5 cm）；每格取上方空出 ≥ `min_clear` 的最低点簇为地面（同样能识别隧道地板和净空），
-     补小于 0.5 m² 的空洞，保边滤波；坡度由高差在 `cloud_smooth` 半径内平滑求得。
+   - 点云：栅格 `max(resolution, cloud_res)`（默认 5 cm）；每格取上方空出 ≥ `min_clear`（默认 0.20 m）的最低点簇为地面（支持 5 cm 体素化点云的 3×3 邻域地板佐证，可准确识别 250 mm 隧道地板和净空，同时继续过滤孤立地下噪点），
+     补小于 0.5 m² 的空洞并同步插值隧道净空，保边滤波；坡度由高差在 `cloud_smooth` 半径内平滑求得。
 2. **分割**：相邻格高差 > `jump` 或一侧有顶棚一侧没有时断开；坡度 < `flat_deg` 为平面；相邻斜面法向差 < `normal_deg` 合并；
    小于 `min_area` 的碎块并入相邻面片，仍然过小的碎块并入高差 ≤ `clutter_dz` 的大块，否则相连碎块合成一个“杂物”面片。
 3. **面片几何**：每块最小二乘平面，得到坡度、上坡方位、拟合残差；多向坡（如堡垒六边形坡、山脊）按俯视方向分组，每个坡面单独给方向。
@@ -51,22 +51,22 @@ Python 模块安装到 ROS 工作区环境。`terrain_map.TerrainMap` 读写地�
 `ann` 每个面片：`type`（标签编号，-1 = 未标注）、`passable`、`dir`（手动方向，度；null = 几何方向）、`rev`（几何方向反向）。
 栅格约定同 `terrain_map`：行 = y（第 0 行最小 y），`origin` 为格 (0, 0) 左下角坐标。
 
-### 4.2 Nav2 地形包
+### 4.2 导航地形包（v2 主文件 + 兼容产物）
 
 | 文件 | 内容 |
 |---|---|
+| `terrain.bin` | **v2 车端 C++ 主文件（`PNAVTRN2`，零外部依赖）**：36 字节文件头 + `label(u8)`、`tunnel_trigger(u8)`、`z_ground(f32)`、`clearance(f32)`、`dir_rad(f32)`，由 `sentry_nav_core` 与 `pnav_localization` 直接加载 |
+| `prior_low.pcd` | 与 `terrain.bin` 严格同坐标系（同步应用 `set_origin` 变换并剔除地面点）的低空墙体先验点云，供 `pnav_localization` 匹配 |
 | `terrain.msgpack` | 合成后的标注地图（terrain / direction / elevation / clearance），可用 `terrain_export.py` 换参数重新导出 |
-| `nav_map.pgm` / `.yaml` | Nav2 静态地图（raw 模式）：像素 0 = 空闲，1–99 = 代价，100 = 障碍，255 = 未知（ROS 占用值 -1）。障碍旁膨胀带上限 `max_band_cost`；方向地形本体代价 `terrain_cost` |
-| `speed_mask.pgm` / `.yaml` | 限速百分比（raw 模式）：隧道 35、坡道 60、起伏路段 50，其余 0 = 不限速 |
-| `direction_map.png` | 三通道：方向角编码 / 强度 / 标签（HWSentryNav26 格式） |
+| `nav_map.pgm` / `.yaml` | 兼容占用图（raw 模式）：像素 0 = 空闲，1–99 = 代价，100 = 障碍，255 = 未知 |
+| `speed_mask.pgm` / `.yaml` | 限速百分比（raw 模式）：默认隧道 35、坡道 60、起伏路段 50，其余 0 = 不限速 |
+| `direction_map.png` | 三通道：方向角编码 / 强度 / 标签 |
 | `terrain.png` | 标签颜色预览 |
-| `zones.yaml` | 每个连通方向区域：类型、中心、轴线、尺寸、入口 / 出口、高度范围，以及通行方向、是否可反向、是否贴合中轴等策略。同一标签的连通域还会在**方向突变 > `--direction-split-deg`（默认 20°）**处断开，所以多向坡（堡垒六边形坡、山脊）每个坡面各出一条记录，而不是一个盖住整个环的框 |
-| `terrain.json` | 栅格元数据、各标签格数、膨胀参数、限速、`frame`、`registration`，以及 `unannotated_cells`、`blocked_cells`、`no_data_cells` |
+| `zones.yaml` | 每个连通方向区域：类型、中心、轴线、尺寸、入口 / 出口、高度范围与通行策略 |
+| `terrain.json` | 栅格元数据、各标签格数、膨胀参数、限速、`frame`、`source_transform`、`registration`，以及 `unannotated_cells`、`blocked_cells`、`no_data_cells` |
 
-**导出规则**：有观测的格子按标注类型写入；有观测但禁止通过或未标注的格子为障碍。**无高程观测的格子为 UNKNOWN（terrain 标签 255）**，导出后 `/nav_map` 中为 -1，不作为静态障碍膨胀源。未知区域的方向强度为 0，地面高度为 NaN。
-全局和局部代价地图均启用 `track_unknown_space`，保留未知区域；实时点云清除射线可将实际观测到的空闲区域更新为空闲。规划器默认 `allow_unknown: false`，只通过已知可通行区域。旧地形包可以从 `.surf.npz` 工程重新导出；直接重新导出带高程的旧 `terrain.msgpack` 时，高程为 NaN 的格子也会转换为 UNKNOWN。
-方向：坡道 = 上坡方向，台阶 = 由低到高，隧道 / 起伏 = 通行方向（长轴）；多向坡按各坡面分别写入（方向栅格与 `zones.yaml` 都是每个坡面独立一条）。
-Nav2 将这些方向区域统一作为有方向约束的通行区处理。当前默认策略为：隧道和起伏双向沿轴通过；坡面和台阶沿标注的正方向通行并朝向该方向；隧道贴中轴，开放地形保留规划器选定的横向位置。导出到 `zones.yaml` 的策略字段可供 Nav2 直接读取。
+**导出与运行时规则**：有观测的格子按标注类型写入；有观测但禁止通过或未标注的格子为障碍；**无高程观测的格子为 UNKNOWN（标签 255）**。在 v2 `sentry_nav_core` 中，场外边界与裸悬崖构成不可擦除的硬安全层，场内孤立未知格保持乐观通行代价，绝不拒航。
+方向：坡道 = 上坡方向，台阶 = 由低到高，隧道 / 起伏 = 通行方向（长轴）；导出 `terrain.bin` 时会自动将隧道/坡道轴向传播至接近触发环，供 3-DOF MPPI 提前边走边对齐。
 
 ### 4.3 标签
 

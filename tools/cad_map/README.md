@@ -1,25 +1,42 @@
-# CAD 网格转点云
+# CAD 先验地图与半场拼接工具
 
-`cad_to_cloud.py` 接收以米为单位、位于场地/world 坐标系中的二进制 STL 或 `mesh.npz`（数组 `V`、`F`），
-按表面面积采样并体素化，输出 XYZ + intensity 的二进制 PCD。依赖 Python 3、NumPy 和 SciPy。
-STEP 须先由其他工具三角化；本脚本不直接读取 STEP，也不生成包含关键帧和描述子的后端地图包。
+本目录提供从官方场地 3D 模型生成 v2 先验点云/地形包，以及半场扫描 180° 对称拼接的离线脚本。
 
-在 WSL 项目根目录运行：
+## 1. `cad_map_builder.py`（v2 主力工具）
+
+直接读取官方 `.step` / `.stl` / `.npz` 场地模型，输出全套己方视角统一坐标系资产：
+- `prior_low.pcd`：低空场内对称墙体先验点云（5 cm 体素，自动适配 RMUC 多高程平台的上层高度上限）；
+- `field.stl`：米制二进制 STL 网格；
+- `terrain.bin`（`PNAVTRN2`）、`terrain.msgpack`、`terrain.json`、`terrain.png`：修复 250 mm 矮洞净空提取，并通过高度连续性连通分析保留 RMUC 坡道连通高台、隔离无坡道垂直障碍台。
 
 ```bash
-source install/setup.bash
-python3 tools/cad_map/cad_to_cloud.py --help
+python3 tools/cad_map/cad_map_builder.py \
+  --mesh maps/field_models/RMUL2027_3V3_V1.0.0.step \
+  --out maps/cad_rmul
+```
+
+> 读取 `.step` 文件需安装 `cadquery-ocp`（如 `~/.venvs/nav-terrain/bin/python`）。
+
+## 2. `stitch_half_field.py`（半场 180° 中心对称拼全场）
+
+将仅扫描己方半场的低空点云绕场地中心 `(length/2, width/2)`（或 `--center-x / --center-y`）旋转 180° 合并降采样；若过滤后无有效点则以非零状态码退出。
+
+```bash
+python3 tools/cad_map/stitch_half_field.py \
+  --in-pcd maps/custom/half_scan/prior_low.pcd \
+  --out-pcd maps/custom/half_scan/prior_stitched.pcd \
+  --length 8.0 --width 12.0
+```
+（RMUL 3v3 为 `8.0 × 12.0 m`，RMUC 7v7 为 `28.0 × 16.0 m`。）
+
+## 3. `cad_to_cloud.py`（离线 STL/NPZ 点云采样与对比）
+
+用于将已三角化的二进制 STL 或 `mesh.npz` 采样为 PCD，并可选按 `terrain.json` 中的 `registration` 变换到地图坐标系与 SLAM 点云对比：
+
+```bash
 python3 tools/cad_map/cad_to_cloud.py \
   --mesh /absolute/path/field_mesh.npz \
   --registration-from maps/sim/terrain/terrain.json \
   --voxel 0.05 --out /tmp/cad/cad_map.pcd \
   --compare maps/sim/map.pcd
 ```
-
-`--registration-from` 读取 `registration.rpy_deg` 和 `registration.t_world_map`（也接受这两项直接位于 JSON 根部），
-其变换方向为 map → world；输出点云使用逆变换进入地图坐标系。未给出此参数时，输出仍在场地/world 系。
-`--z-min`、`--z-max` 按三角形中心的场地高度筛选；`--spacing` 控制表面采样密度，`--voxel` 控制最终体素大小。
-
-`--compare` 只打印与 SLAM 点云的近邻距离和 ICP 对齐统计；只有同时指定 `--refine-out /tmp/cad/refined.pcd`
-才额外写出经 ICP 细调的 CAD 点云，原始 `--out` 文件保留。输出文件应使用独立路径，避免覆盖已有地图。
-它不会修改地形标注或现有后端地图包。地图的正式保存与加载见[定位系统](../../src/localization/README.md)。

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -81,15 +82,18 @@ bool readPcdFile(const std::string& path, PointList& out_points, std::string* er
 
   int off_x = -1, off_y = -1, off_z = -1;
   int idx_x = -1, idx_y = -1, idx_z = -1;
+  int col_x = -1, col_y = -1, col_z = -1;
+  int col_cursor = 0;
   int stride = 0;
   for (size_t i = 0; i < fields.size(); ++i) {
     if (sizes[i] <= 0 || sizes[i] > 16 || counts[i] <= 0 || counts[i] > 64) {
       if (error) *error = "invalid PCD field size/count in " + path;
       return false;
     }
-    if (fields[i] == "x") { off_x = stride; idx_x = static_cast<int>(i); }
-    else if (fields[i] == "y") { off_y = stride; idx_y = static_cast<int>(i); }
-    else if (fields[i] == "z") { off_z = stride; idx_z = static_cast<int>(i); }
+    if (fields[i] == "x") { off_x = stride; idx_x = static_cast<int>(i); col_x = col_cursor; }
+    else if (fields[i] == "y") { off_y = stride; idx_y = static_cast<int>(i); col_y = col_cursor; }
+    else if (fields[i] == "z") { off_z = stride; idx_z = static_cast<int>(i); col_z = col_cursor; }
+    col_cursor += counts[i];
     const int64_t next_stride = static_cast<int64_t>(stride) + static_cast<int64_t>(sizes[i]) * counts[i];
     if (next_stride <= 0 || next_stride > 4096) {
       if (error) *error = "invalid PCD stride in " + path;
@@ -154,9 +158,9 @@ bool readPcdFile(const std::string& path, PointList& out_points, std::string* er
       std::vector<float> vals;
       float v;
       while (iss >> v) vals.push_back(v);
-      const int need = std::max({idx_x, idx_y, idx_z});
+      const int need = std::max({col_x, col_y, col_z});
       if (static_cast<int>(vals.size()) > need) {
-        const float x = vals[idx_x], y = vals[idx_y], z = vals[idx_z];
+        const float x = vals[col_x], y = vals[col_y], z = vals[col_z];
         if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
           out_points.emplace_back(x, y, z);
         }
@@ -199,7 +203,11 @@ bool writePcdAtomic(const std::string& path, const PointList& points, std::strin
     size_t left = bytes;
     while (left > 0) {
       ssize_t n = ::write(fd, p, left);
-      if (n <= 0) return false;
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      if (n == 0) return false;
       p += n;
       left -= static_cast<size_t>(n);
     }

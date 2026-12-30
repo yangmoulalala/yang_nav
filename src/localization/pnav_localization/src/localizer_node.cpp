@@ -49,17 +49,26 @@ inline geometry_msgs::msg::TransformStamped makeTf(
 PointList decodeCloudXYZ(const sensor_msgs::msg::PointCloud2& msg) {
   int ox = -1, oy = -1, oz = -1;
   for (const auto& f : msg.fields) {
+    if (f.datatype != sensor_msgs::msg::PointField::FLOAT32) continue;
     if (f.name == "x") ox = static_cast<int>(f.offset);
     else if (f.name == "y") oy = static_cast<int>(f.offset);
     else if (f.name == "z") oz = static_cast<int>(f.offset);
   }
   PointList out;
   if (ox < 0 || oy < 0 || oz < 0 || msg.point_step == 0) return out;
-  const size_t n = static_cast<size_t>(msg.width) * static_cast<size_t>(msg.height);
+  const uint32_t step = msg.point_step;
+  if (static_cast<uint32_t>(ox) + sizeof(float) > step ||
+      static_cast<uint32_t>(oy) + sizeof(float) > step ||
+      static_cast<uint32_t>(oz) + sizeof(float) > step) {
+    return out;
+  }
+  const size_t declared = static_cast<size_t>(msg.width) * static_cast<size_t>(msg.height);
+  const size_t max_in_buf = msg.data.size() / static_cast<size_t>(step);
+  const size_t n = std::min(declared, max_in_buf);
   out.reserve(n);
   const uint8_t* data = msg.data.data();
   for (size_t i = 0; i < n; ++i) {
-    const uint8_t* ptr = data + i * msg.point_step;
+    const uint8_t* ptr = data + i * step;
     float x = 0.f, y = 0.f, z = 0.f;
     std::memcpy(&x, ptr + ox, sizeof(float));
     std::memcpy(&y, ptr + oy, sizeof(float));
@@ -140,7 +149,8 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& options)
   // Initialize T_map_odom from spawn_pose_self + terrain ground elevation so pose is valid before matching!
   T_map_odom_ = Eigen::Isometry3d::Identity();
   T_map_odom_.linear() = Eigen::AngleAxisd(spawn_yaw_, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-  T_map_odom_.translation() = Eigen::Vector3d(spawn_x_, spawn_y_, targetAnchorZ(spawn_x_, spawn_y_));
+  T_map_odom_.translation() =
+      Eigen::Vector3d(spawn_x_, spawn_y_, targetAnchorZ(spawn_x_, spawn_y_, use_prior_terrain_map_));
   last_T_map_body_ = T_map_odom_;
 
   // Configure background power-safe auto-mappers:
@@ -151,8 +161,14 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& options)
   auto_mapper_.start();
   full_mapper_.start();
 
+  // Dedicated callback group for 200Hz /frontend/odometry so heavy ICP / status / command callbacks
+  // on the default group can NEVER stall 200Hz TF and odometry output.
+  pred_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  rclcpp::SubscriptionOptions pred_opts;
+  pred_opts.callback_group = pred_cb_group_;
+
   tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
-  tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
+  tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_, this, false);
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
   odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("/localization/odometry", 20);
@@ -160,22 +176,29 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& options)
 
   pred_sub_ = create_subscription<localization_interfaces::msg::FrontendOdometry>(
       "/frontend/odometry", 50,
-      [this](const localization_interfaces::msg::FrontendOdometry::SharedPtr m) { onFrontendOdometry(m); });
+      [this](localization_interfaces::msg::FrontendOdometry::ConstSharedPtr m) {
+        onFrontendOdometry(std::move(m));
+      },
+      pred_opts);
   frame_sub_ = create_subscription<localization_interfaces::msg::FrontendFrame>(
       "/frontend/frame", 10,
-      [this](const localization_interfaces::msg::FrontendFrame::SharedPtr m) { onFrontendFrame(m); });
+      [this](localization_interfaces::msg::FrontendFrame::ConstSharedPtr m) {
+        onFrontendFrame(std::move(m));
+      });
   session_sub_ = create_subscription<localization_interfaces::msg::FrontendSession>(
       "/frontend/session", rclcpp::QoS(5).reliable().transient_local(),
-      [this](const localization_interfaces::msg::FrontendSession::SharedPtr m) { onFrontendSession(m); });
+      [this](localization_interfaces::msg::FrontendSession::ConstSharedPtr m) {
+        onFrontendSession(std::move(m));
+      });
   pause_sub_ = create_subscription<std_msgs::msg::Bool>(
       "/nav/pause_match_update", 10,
-      [this](const std_msgs::msg::Bool::SharedPtr m) {
+      [this](std_msgs::msg::Bool::ConstSharedPtr m) {
         std::lock_guard<std::mutex> lk(state_mtx_);
         pause_match_update_ = m->data;
       });
   cmd_sub_ = create_subscription<std_msgs::msg::String>(
       "/localization/command_json", 10,
-      [this](const std_msgs::msg::String::SharedPtr m) { onCommandJson(m); });
+      [this](std_msgs::msg::String::ConstSharedPtr m) { onCommandJson(std::move(m)); });
 
   trigger_match_srv_ = create_service<std_srvs::srv::Trigger>(
       "/localization/trigger_match",
@@ -186,7 +209,7 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& options)
 
   RCLCPP_INFO(get_logger(),
               "pnav_localizer ready (prior=%zu pts, switches=[prior=%d, startup=%d, cont=%d], spawn=[%.2f,%.2f,%.2f])",
-              matcher_.priorPointCount(), use_prior_terrain_map_, match_on_startup_,
+              cached_prior_pts_.load(), use_prior_terrain_map_, match_on_startup_,
               continuous_match_correction_, spawn_x_, spawn_y_, spawn_yaw_);
 }
 
@@ -199,11 +222,49 @@ LocalizerNode::~LocalizerNode() {
   full_mapper_.stop();
 }
 
+void LocalizerNode::refreshMatcherCacheLocked() {
+  // Assumes matcher_mtx_ is locked.
+  const auto& mc = matcher_.config();
+  cached_match_z_min_.store(mc.match_z_min_m, std::memory_order_relaxed);
+  cached_match_z_max_.store(mc.match_z_max_m, std::memory_order_relaxed);
+  cached_prior_pts_.store(matcher_.priorPointCount(), std::memory_order_relaxed);
+  cached_has_prior_.store(matcher_.hasPrior(), std::memory_order_relaxed);
+}
+
+void LocalizerNode::reloadPriorLocked() {
+  // Assumes matcher_mtx_ is locked.
+  std::string pcd_path;
+  bool has_terr = false;
+  double min_tz = 0.0, max_tz = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    pcd_path = prior_pcd_path_;
+    has_terr = terrain_elev_.valid();
+    min_tz = min_terrain_z_;
+    max_tz = max_terrain_z_;
+  }
+  const auto& mc = matcher_.config();
+  if (!pcd_path.empty() && std::filesystem::exists(pcd_path)) {
+    std::string err;
+    const float prior_z_min = has_terr ? static_cast<float>(min_tz) + mc.match_z_min_m : -100.0f;
+    const float prior_z_max = has_terr ? static_cast<float>(max_tz) + mc.match_z_max_m : -100.0f;
+    if (!matcher_.loadPriorFile(pcd_path, &err, prior_z_min, prior_z_max)) {
+      RCLCPP_WARN(get_logger(), "Failed loading prior %s: %s", pcd_path.c_str(), err.c_str());
+    }
+  }
+  refreshMatcherCacheLocked();
+}
+
 void LocalizerNode::syncAutoMapperConfig() {
   bool use_prior = false;
+  bool has_terr = false;
+  double min_tz = 0.0, max_tz = 0.0;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     use_prior = use_prior_terrain_map_;
+    has_terr = terrain_elev_.valid();
+    min_tz = min_terrain_z_;
+    max_tz = max_terrain_z_;
   }
   MatcherConfig mc;
   bool has_prior_roi = false;
@@ -218,12 +279,17 @@ void LocalizerNode::syncAutoMapperConfig() {
 
   AutoMapperConfig am_cfg;
   am_cfg.voxel_size_m = 0.05f;
-  if (use_prior && terrain_elev_.valid()) {
-    am_cfg.z_min_m = static_cast<float>(min_terrain_z_) + mc.match_z_min_m;
-    am_cfg.z_max_m = static_cast<float>(max_terrain_z_) + mc.match_z_max_m;
-  } else {
+  if (use_prior && has_terr) {
+    am_cfg.z_min_m = static_cast<float>(min_tz) + mc.match_z_min_m;
+    am_cfg.z_max_m = static_cast<float>(max_tz) + mc.match_z_max_m;
+  } else if (use_prior) {
     am_cfg.z_min_m = mc.match_z_min_m;
     am_cfg.z_max_m = mc.match_z_max_m;
+  } else {
+    // In no-prior / unfamiliar-room mode, onFrontendFrame filters pts_map_low relative to live
+    // robot_floor_z; keep auto_mapper_ vertical bounds wide so multi-floor ramps aren't clipped.
+    am_cfg.z_min_m = -2.0f;
+    am_cfg.z_max_m = 4.0f;
   }
   am_cfg.z_max_m = std::max(am_cfg.z_max_m, am_cfg.z_min_m + 0.10f);
   am_cfg.arena_length_m = mc.arena_length_m;
@@ -238,12 +304,12 @@ void LocalizerNode::syncAutoMapperConfig() {
   auto_mapper_.configure(am_cfg);
 
   AutoMapperConfig full_cfg = am_cfg;
-  if (use_prior && terrain_elev_.valid()) {
-    full_cfg.z_min_m = static_cast<float>(min_terrain_z_) - 0.30f;
-    full_cfg.z_max_m = static_cast<float>(max_terrain_z_) + 1.80f;
+  if (use_prior && has_terr) {
+    full_cfg.z_min_m = static_cast<float>(min_tz) - 0.30f;
+    full_cfg.z_max_m = static_cast<float>(max_tz) + 1.80f;
   } else {
-    full_cfg.z_min_m = -0.30f;
-    full_cfg.z_max_m = 1.80f;
+    full_cfg.z_min_m = -2.0f;
+    full_cfg.z_max_m = 4.0f;
   }
   full_cfg.max_voxels = 220000;
   full_cfg.output_pcd_path = (std::filesystem::path(session_dir_) / "auto_map" / "map_full.pcd").string();
@@ -255,11 +321,29 @@ void LocalizerNode::loadNavigationConfig(const std::string& path) {
     RCLCPP_WARN(get_logger(), "Config %s not found; using built-in struct defaults", path.c_str());
     return;
   }
-  const YAML::Node root = YAML::LoadFile(path);
+  YAML::Node root;
+  try {
+    root = YAML::LoadFile(path);
+  } catch (const std::exception& e) {
+    RCLCPP_ERROR(get_logger(), "Failed parsing YAML config %s: %s; keeping previous settings",
+                 path.c_str(), e.what());
+    return;
+  }
+
+  bool use_prior = use_prior_terrain_map_;
+  bool match_startup = match_on_startup_;
+  bool cont_match = continuous_match_correction_;
+  double sp_x = spawn_x_, sp_y = spawn_y_, sp_yaw = spawn_yaw_;
+  double body_h = body_height_m_;
+  std::string new_prior_path;
+  std::string new_terrain_path;
+  TerrainElevation new_terrain;
+  double new_min_z = 0.0, new_max_z = 0.0;
+
   if (const auto sw = root["switches"]) {
-    use_prior_terrain_map_ = sw["use_prior_terrain_map"].as<bool>(use_prior_terrain_map_);
-    match_on_startup_ = sw["match_on_startup"].as<bool>(match_on_startup_);
-    continuous_match_correction_ = sw["continuous_match_correction"].as<bool>(continuous_match_correction_);
+    use_prior = sw["use_prior_terrain_map"].as<bool>(use_prior);
+    match_startup = sw["match_on_startup"].as<bool>(match_startup);
+    cont_match = sw["continuous_match_correction"].as<bool>(cont_match);
   }
 
   MatcherConfig mc;
@@ -267,18 +351,13 @@ void LocalizerNode::loadNavigationConfig(const std::string& path) {
     mc.arena_length_m = ar["length_m"].as<float>(8.0f);
     mc.arena_width_m = ar["width_m"].as<float>(12.0f);
     if (const auto sp = ar["spawn_pose_self"]; sp && sp.size() == 3) {
-      spawn_x_ = sp[0].as<double>();
-      spawn_y_ = sp[1].as<double>();
-      spawn_yaw_ = sp[2].as<double>();
+      sp_x = sp[0].as<double>();
+      sp_y = sp[1].as<double>();
+      sp_yaw = sp[2].as<double>();
     }
-    body_height_m_ = ar["gimbal_height_m"]
-                         ? ar["gimbal_height_m"].as<double>(0.05)
-                         : ar["sensor_height_m"].as<double>(0.05);
-    prior_pcd_path_.clear();
-    terrain_file_path_.clear();
-    terrain_elev_ = TerrainElevation{};
-    min_terrain_z_ = 0.0;
-    max_terrain_z_ = 0.0;
+    body_h = ar["gimbal_height_m"]
+                 ? ar["gimbal_height_m"].as<double>(0.05)
+                 : ar["sensor_height_m"].as<double>(0.05);
     const std::string pdir = ar["prior_map_dir"].as<std::string>("");
     if (!pdir.empty()) {
       std::filesystem::path dir_p(pdir);
@@ -288,7 +367,7 @@ void LocalizerNode::loadNavigationConfig(const std::string& path) {
       }
       const std::filesystem::path p1 = dir_p / "prior_low.pcd";
       const std::filesystem::path p2 = dir_p / "map.pcd";
-      prior_pcd_path_ = std::filesystem::exists(p1) ? p1.string() : p2.string();
+      new_prior_path = std::filesystem::exists(p1) ? p1.string() : p2.string();
     }
     std::string tfile = ar["terrain_file"].as<std::string>("");
     if (tfile.empty() && !pdir.empty()) {
@@ -301,14 +380,14 @@ void LocalizerNode::loadNavigationConfig(const std::string& path) {
         const auto ws_root = std::filesystem::absolute(path).parent_path().parent_path();
         if (std::filesystem::exists(ws_root / tp)) tp = ws_root / tp;
       }
-      terrain_file_path_ = tp.string();
+      new_terrain_path = tp.string();
       std::string terr_err;
-      if (std::filesystem::exists(tp) && terrain_elev_.loadBin(tp.string(), &terr_err)) {
-        min_terrain_z_ = terrain_elev_.minPassableZ();
-        max_terrain_z_ = terrain_elev_.maxPassableZ();
+      if (std::filesystem::exists(tp) && new_terrain.loadBin(tp.string(), &terr_err)) {
+        new_min_z = new_terrain.minPassableZ();
+        new_max_z = new_terrain.maxPassableZ();
         RCLCPP_INFO(get_logger(), "Loaded terrain elevation %s (spawn_ground_z=%.3fm, ground_z=[%.3f..%.3f]m)",
-                    tp.string().c_str(), terrain_elev_.groundZAt(spawn_x_, spawn_y_, 0.0),
-                    min_terrain_z_, max_terrain_z_);
+                    tp.string().c_str(), new_terrain.groundZAt(sp_x, sp_y, 0.0),
+                    new_min_z, new_max_z);
       } else if (std::filesystem::exists(tp)) {
         RCLCPP_WARN(get_logger(), "Failed loading terrain elevation %s: %s", tp.string().c_str(), terr_err.c_str());
       }
@@ -345,24 +424,44 @@ void LocalizerNode::loadNavigationConfig(const std::string& path) {
   {
     std::lock_guard<std::mutex> mlk(matcher_mtx_);
     matcher_.setConfig(mc);
-    matcher_.setTerrainElevation(terrain_elev_.valid() ? &terrain_elev_ : nullptr);
-    if (!prior_pcd_path_.empty() && std::filesystem::exists(prior_pcd_path_)) {
+    matcher_.setTerrainElevation(new_terrain.valid() ? &new_terrain : nullptr);
+    if (!new_prior_path.empty() && std::filesystem::exists(new_prior_path)) {
       std::string err;
-      const float prior_z_min = terrain_elev_.valid()
-                                    ? static_cast<float>(min_terrain_z_) + mc.match_z_min_m
+      const float prior_z_min = new_terrain.valid()
+                                    ? static_cast<float>(new_min_z) + mc.match_z_min_m
                                     : -100.0f;
-      const float prior_z_max = terrain_elev_.valid()
-                                    ? static_cast<float>(max_terrain_z_) + mc.match_z_max_m
+      const float prior_z_max = new_terrain.valid()
+                                    ? static_cast<float>(new_max_z) + mc.match_z_max_m
                                     : -100.0f;
-      if (!matcher_.loadPriorFile(prior_pcd_path_, &err, prior_z_min, prior_z_max)) {
-        RCLCPP_WARN(get_logger(), "Failed loading prior %s: %s", prior_pcd_path_.c_str(), err.c_str());
+      if (!matcher_.loadPriorFile(new_prior_path, &err, prior_z_min, prior_z_max)) {
+        RCLCPP_WARN(get_logger(), "Failed loading prior %s: %s", new_prior_path.c_str(), err.c_str());
       }
     }
+    refreshMatcherCacheLocked();
+  }
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    use_prior_terrain_map_ = use_prior;
+    match_on_startup_ = match_startup;
+    continuous_match_correction_ = cont_match;
+    spawn_x_ = sp_x;
+    spawn_y_ = sp_y;
+    spawn_yaw_ = sp_yaw;
+    body_height_m_ = body_h;
+    prior_pcd_path_ = new_prior_path;
+    terrain_file_path_ = new_terrain_path;
+    terrain_elev_ = std::move(new_terrain);
+    min_terrain_z_ = new_min_z;
+    max_terrain_z_ = new_max_z;
   }
 }
 
 void LocalizerNode::reloadMapFromConfig() {
-  // Wait for any in-flight async match thread before replacing matcher prior/terrain.
+  // Bump generation first so any in-flight match thread knows its result is stale, then join it.
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    ++match_gen_;
+  }
   {
     std::lock_guard<std::mutex> tlk(match_thread_mtx_);
     if (match_thread_.joinable()) match_thread_.join();
@@ -370,8 +469,10 @@ void LocalizerNode::reloadMapFromConfig() {
   loadNavigationConfig(config_path_);
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
+    ++match_gen_;
     startup_match_done_ = false;
     has_pending_match_ = false;
+    last_match_has_ref_ = false;
     last_startup_attempt_s_ = -1e9;
     last_continuous_match_s_ = -1e9;
     last_match_ = MatchResult{};
@@ -380,10 +481,11 @@ void LocalizerNode::reloadMapFromConfig() {
     } else {
       T_map_odom_ = Eigen::Isometry3d::Identity();
       T_map_odom_.linear() = Eigen::AngleAxisd(spawn_yaw_, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-      T_map_odom_.translation() = Eigen::Vector3d(spawn_x_, spawn_y_, targetAnchorZ(spawn_x_, spawn_y_));
+      T_map_odom_.translation() =
+          Eigen::Vector3d(spawn_x_, spawn_y_, targetAnchorZ(spawn_x_, spawn_y_, use_prior_terrain_map_));
       last_T_map_body_ = T_map_odom_;
     }
-    loc_mode_str_ = (use_prior_terrain_map_ && match_on_startup_ && matcher_.hasPrior())
+    loc_mode_str_ = (use_prior_terrain_map_ && match_on_startup_ && cached_has_prior_.load())
                         ? "WAIT_STARTUP_MATCH"
                         : "PURE_LIO";
     loc_detail_str_ = "reloaded map & spawn from config";
@@ -391,7 +493,7 @@ void LocalizerNode::reloadMapFromConfig() {
   syncAutoMapperConfig();
   RCLCPP_INFO(get_logger(),
               "Hot-reloaded map config (prior=%zu pts, path=%s, spawn=[%.2f,%.2f,%.2f], use_prior=%d)",
-              matcher_.priorPointCount(), prior_pcd_path_.c_str(), spawn_x_, spawn_y_, spawn_yaw_,
+              cached_prior_pts_.load(), prior_pcd_path_.c_str(), spawn_x_, spawn_y_, spawn_yaw_,
               use_prior_terrain_map_);
 }
 
@@ -412,18 +514,51 @@ bool LocalizerNode::lookupImuFromBody() {
                                       tf.transform.translation.z);
     Eigen::Quaterniond q(tf.transform.rotation.w, tf.transform.rotation.x,
                          tf.transform.rotation.y, tf.transform.rotation.z);
-    T.linear() = q.normalized().toRotationMatrix();
+    if (q.norm() > 1e-6) T.linear() = q.normalized().toRotationMatrix();
     std::lock_guard<std::mutex> lk(state_mtx_);
+    if (has_body_extrinsic_) return true;
     T_sensor_body_ = T;
     has_body_extrinsic_ = true;
+    if (has_odom_) {
+      // Late /tf_static arrival after initial ZLIO frames: re-anchor T_map_odom_ cleanly with the
+      // true sensor->body extrinsic so a 180deg yaw / -15deg pitch offset never flips map pose!
+      const Eigen::Isometry3d T_odom_body_new = last_T_odom_sensor_ * T_sensor_body_;
+      last_T_odom_body_ = T_odom_body_new;
+      const bool still_at_spawn =
+          !startup_match_done_ && (last_T_odom_sensor_.translation().norm() < 0.15);
+      if (still_at_spawn) {
+        applyMapBodyPose(spawn_x_, spawn_y_, spawn_yaw_, /*anchor_z=*/true, &T_odom_body_new);
+      } else {
+        const double target_yaw = yawOf(last_T_map_body_.linear());
+        const double odom_yaw = yawOf(T_odom_body_new.linear());
+        const double dyaw = wrapAngle(target_yaw - odom_yaw);
+        Eigen::Isometry3d Rz = Eigen::Isometry3d::Identity();
+        Rz.linear() = Eigen::AngleAxisd(dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        T_map_odom_ = Rz;
+        T_map_odom_.translation() =
+            last_T_map_body_.translation() - Rz.linear() * T_odom_body_new.translation();
+        last_T_map_body_ = T_map_odom_ * T_odom_body_new;
+      }
+      accum_frames_.clear();
+      ++match_gen_;
+      RCLCPP_INFO(get_logger(),
+                  "Resolved late TF %s <- %s; re-anchored map->%s cleanly (at_spawn=%d)",
+                  sensor_frame_.c_str(), body_frame_.c_str(), odom_frame_.c_str(), still_at_spawn);
+    }
     return true;
   } catch (const tf2::TransformException&) {
     return false;
   }
 }
 
-void LocalizerNode::onFrontendSession(const localization_interfaces::msg::FrontendSession::SharedPtr msg) {
+void LocalizerNode::onFrontendSession(localization_interfaces::msg::FrontendSession::ConstSharedPtr msg) {
   std::lock_guard<std::mutex> lk(state_mtx_);
+  if (msg->failed) {
+    loc_mode_str_ = "FRONTEND_FAILED";
+    loc_detail_str_ = "ZLIO frontend reported fatal failure";
+    RCLCPP_ERROR(get_logger(), "ZLIO frontend reported failed=true (instance=%lu, epoch=%lu)",
+                 msg->instance_id, msg->epoch);
+  }
   if (!has_instance_) {
     current_instance_id_ = msg->instance_id;
     current_epoch_ = msg->epoch;
@@ -442,6 +577,7 @@ void LocalizerNode::onFrontendSession(const localization_interfaces::msg::Fronte
     last_startup_attempt_s_ = -1e9;
     last_continuous_match_s_ = -1e9;
     accum_frames_.clear();
+    ++match_gen_;
     if (has_odom_) pending_epoch_reanchor_ = true;
     RCLCPP_WARN(get_logger(), "Frontend instance changed -> reset stamp gate & scheduled re-anchor (epoch=%lu)",
                 msg->epoch);
@@ -452,9 +588,10 @@ void LocalizerNode::onFrontendSession(const localization_interfaces::msg::Fronte
     return;
   }
   if (has_epoch_ && msg->epoch > current_epoch_) {
-    // ZLIO performed an autonomous warm reset -> mark pending seamless re-anchor at last valid map pose!
+    // ZLIO performed an autonomous reset -> mark pending seamless 4-DOF re-anchor at last valid map pose!
     pending_epoch_reanchor_ = has_odom_;
     accum_frames_.clear();
+    ++match_gen_;
     RCLCPP_WARN(get_logger(), "ZLIO epoch changed %lu -> %lu; scheduling seamless re-anchor at last map pose",
                 current_epoch_, msg->epoch);
   }
@@ -462,7 +599,7 @@ void LocalizerNode::onFrontendSession(const localization_interfaces::msg::Fronte
   has_epoch_ = true;
 }
 
-void LocalizerNode::onFrontendOdometry(const localization_interfaces::msg::FrontendOdometry::SharedPtr msg) {
+void LocalizerNode::onFrontendOdometry(localization_interfaces::msg::FrontendOdometry::ConstSharedPtr msg) {
   lookupImuFromBody();
   const Eigen::Isometry3d T_odom_sensor = isoFromPoseMsg(msg->odometry.pose.pose);
   bool allow_unused = false;
@@ -503,6 +640,7 @@ bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
       has_instance_ = true;
       current_epoch_ = epoch;
       has_epoch_ = true;
+      ++match_gen_;
       if (has_odom_) pending_epoch_reanchor_ = true;
       RCLCPP_WARN(get_logger(), "Clock/instance reset detected (stamp_ns=%ld, epoch=%lu); resetting stamp gate",
                   static_cast<long>(stamp_ns), epoch);
@@ -521,6 +659,7 @@ bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
         current_epoch_ = epoch;
         pending_epoch_reanchor_ = has_odom_;
         accum_frames_.clear();
+        ++match_gen_;
         RCLCPP_WARN(get_logger(), "ZLIO epoch advanced -> scheduling seamless re-anchor (epoch=%lu)", epoch);
       }
 
@@ -542,31 +681,41 @@ bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
       const double dyaw = wrapAngle(spawn_yaw_ - odom_yaw);
       Eigen::Isometry3d Rz = Eigen::Isometry3d::Identity();
       Rz.linear() = Eigen::AngleAxisd(dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-      const double target_z = targetAnchorZ(spawn_x_, spawn_y_);
+      const double target_z = targetAnchorZ(spawn_x_, spawn_y_, use_prior_terrain_map_);
       T_map_odom_ = Rz;
       T_map_odom_.translation() =
           Eigen::Vector3d(spawn_x_, spawn_y_, target_z) - Rz.linear() * T_odom_body.translation();
       has_odom_ = true;
       pending_epoch_reanchor_ = false;
-      loc_mode_str_ = (use_prior_terrain_map_ && match_on_startup_ && matcher_.hasPrior())
+      loc_mode_str_ = (use_prior_terrain_map_ && match_on_startup_ && cached_has_prior_.load())
                           ? "WAIT_STARTUP_MATCH"
                           : "PURE_LIO";
       loc_detail_str_ = "ZLIO active";
     } else if (pending_epoch_reanchor_) {
-      // Apply seamless re-anchor ONLY on a valid accepted post-reset frame/odom!
-      T_map_odom_ = last_T_map_body_ * T_odom_body.inverse();
+      // Apply seamless 4-DOF (yaw + translation) re-anchor ONLY on an accepted post-reset frame/odom
+      // so transient roll/pitch tilt during a fuse/reset is NEVER baked into map -> lio_odom!
+      const double target_yaw = yawOf(last_T_map_body_.linear());
+      const double odom_yaw = yawOf(T_odom_body.linear());
+      const double dyaw = wrapAngle(target_yaw - odom_yaw);
+      Eigen::Isometry3d Rz = Eigen::Isometry3d::Identity();
+      Rz.linear() = Eigen::AngleAxisd(dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+      T_map_odom_ = Rz;
+      T_map_odom_.translation() =
+          last_T_map_body_.translation() - Rz.linear() * T_odom_body.translation();
       pending_epoch_reanchor_ = false;
       accum_frames_.clear();
-      RCLCPP_INFO(get_logger(), "Applied seamless ZLIO epoch re-anchor preserving last_T_map_body_");
+      RCLCPP_INFO(get_logger(), "Applied seamless 4-DOF ZLIO epoch re-anchor preserving last_T_map_body_");
     }
 
     last_published_stamp_ns_ = stamp_ns;
     has_published_stamp_ = true;
+    last_T_odom_sensor_ = T_odom_sensor;
     last_T_odom_body_ = T_odom_body;
     T_map_odom_snap = T_map_odom_;
     T_map_body = T_map_odom_snap * T_odom_body;
     last_T_map_body_ = T_map_body;
-    last_sensor_wall_s_ = now().seconds();
+    last_sensor_steady_ = std::chrono::steady_clock::now();
+    has_sensor_steady_ = true;
     allow_frame_processing = true;
   }
 
@@ -577,33 +726,35 @@ bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
   tfs.push_back(makeTf(odom_msg.header.stamp, odom_frame_, body_frame_, T_odom_body));
   tf_broadcaster_->sendTransform(tfs);
 
-  nav_msgs::msg::Odometry out = odom_msg;
-  out.header.frame_id = map_frame_;
-  out.child_frame_id = body_frame_;
-  out.pose.pose.position.x = T_map_body.translation().x();
-  out.pose.pose.position.y = T_map_body.translation().y();
-  out.pose.pose.position.z = T_map_body.translation().z();
+  auto out = std::make_unique<nav_msgs::msg::Odometry>(odom_msg);
+  out->header.frame_id = map_frame_;
+  out->child_frame_id = body_frame_;
+  out->pose.pose.position.x = T_map_body.translation().x();
+  out->pose.pose.position.y = T_map_body.translation().y();
+  out->pose.pose.position.z = T_map_body.translation().z();
   const Eigen::Quaterniond q(T_map_body.linear());
-  out.pose.pose.orientation.x = q.x();
-  out.pose.pose.orientation.y = q.y();
-  out.pose.pose.orientation.z = q.z();
-  out.pose.pose.orientation.w = q.w();
+  out->pose.pose.orientation.x = q.x();
+  out->pose.pose.orientation.y = q.y();
+  out->pose.pose.orientation.z = q.z();
+  out->pose.pose.orientation.w = q.w();
 
-  // Rotate twist from sensor_frame (mid360_imu_link) into body_frame (gimbal_nav)!
+  // Rigid-body lever-arm twist transform from sensor_frame (mid360_imu_link) into body_frame (gimbal_nav):
+  // v_body = R_body_sensor * (v_sensor + w_sensor x r_sensor_to_body)
   const Eigen::Matrix3d R_body_sensor = T_sensor_body_snap.linear().transpose();
   const Eigen::Vector3d v_sensor(odom_msg.twist.twist.linear.x, odom_msg.twist.twist.linear.y,
                                  odom_msg.twist.twist.linear.z);
   const Eigen::Vector3d w_sensor(odom_msg.twist.twist.angular.x, odom_msg.twist.twist.angular.y,
                                  odom_msg.twist.twist.angular.z);
-  const Eigen::Vector3d v_body = R_body_sensor * v_sensor;
+  const Eigen::Vector3d v_body =
+      R_body_sensor * (v_sensor + w_sensor.cross(T_sensor_body_snap.translation()));
   const Eigen::Vector3d w_body = R_body_sensor * w_sensor;
-  out.twist.twist.linear.x = v_body.x();
-  out.twist.twist.linear.y = v_body.y();
-  out.twist.twist.linear.z = v_body.z();
-  out.twist.twist.angular.x = w_body.x();
-  out.twist.twist.angular.y = w_body.y();
-  out.twist.twist.angular.z = w_body.z();
-  odom_pub_->publish(out);
+  out->twist.twist.linear.x = v_body.x();
+  out->twist.twist.linear.y = v_body.y();
+  out->twist.twist.linear.z = v_body.z();
+  out->twist.twist.angular.x = w_body.x();
+  out->twist.twist.angular.y = w_body.y();
+  out->twist.twist.angular.z = w_body.z();
+  odom_pub_->publish(std::move(out));
   return true;
 }
 
@@ -629,7 +780,7 @@ PointList LocalizerNode::buildAccumulatedLeveledCloud(const Eigen::Isometry3d& T
   return merged;
 }
 
-void LocalizerNode::onFrontendFrame(const localization_interfaces::msg::FrontendFrame::SharedPtr msg) {
+void LocalizerNode::onFrontendFrame(localization_interfaces::msg::FrontendFrame::ConstSharedPtr msg) {
   lookupImuFromBody();
   const Eigen::Isometry3d T_odom_sensor = isoFromPoseMsg(msg->odometry.pose.pose);
   bool allow_frame = false;
@@ -642,6 +793,12 @@ void LocalizerNode::onFrontendFrame(const localization_interfaces::msg::Frontend
 
   bool do_startup = false;
   bool do_continuous = false;
+  bool use_prior_snap = false;
+  uint64_t gen_snap = 0;
+  uint64_t epoch_snap = 0;
+  uint64_t inst_snap = 0;
+  double sp_x_snap = 0.0, sp_y_snap = 0.0, sp_yaw_snap = 0.0;
+  double body_h_snap = 0.05;
   Eigen::Isometry3d T_odom_body_latest;
   Eigen::Isometry3d T_map_body_latest;
   PointList leveled_cloud;
@@ -663,12 +820,22 @@ void LocalizerNode::onFrontendFrame(const localization_interfaces::msg::Frontend
     T_odom_body_latest = T_odom_sensor * T_sensor_body_;
     T_map_body_latest = T_map_odom_ * T_odom_body_latest;
     T_map_sensor = T_map_odom_ * T_odom_sensor;
+    use_prior_snap = use_prior_terrain_map_;
+    gen_snap = match_gen_;
+    epoch_snap = current_epoch_;
+    inst_snap = current_instance_id_;
+    sp_x_snap = spawn_x_;
+    sp_y_snap = spawn_y_;
+    sp_yaw_snap = spawn_yaw_;
+    body_h_snap = body_height_m_;
 
-    if (use_prior_terrain_map_ && matcher_.hasPrior() && match_on_startup_ && !startup_match_done_ &&
+    const bool has_prior = cached_has_prior_.load(std::memory_order_relaxed);
+    if (use_prior_terrain_map_ && has_prior && match_on_startup_ && !startup_match_done_ &&
         !match_busy_.load() && accum_frames_.size() >= 2 && (stamp_s - last_startup_attempt_s_ >= 3.0)) {
       do_startup = true;
       last_startup_attempt_s_ = stamp_s;
-    } else if (use_prior_terrain_map_ && matcher_.hasPrior() && continuous_match_correction_ &&
+    } else if (use_prior_terrain_map_ && has_prior && continuous_match_correction_ &&
+               (!match_on_startup_ || startup_match_done_) &&
                !pause_match_update_ && !match_busy_.load() &&
                (stamp_s - last_continuous_match_s_ >= continuous_period_s_)) {
       do_continuous = true;
@@ -681,34 +848,25 @@ void LocalizerNode::onFrontendFrame(const localization_interfaces::msg::Frontend
   // - auto_mapper_: low-band static walls (prior_low.pcd), excluding confirmed prior floors when prior is active
   // - full_mapper_: floor + walls + 250mm lintels (map_full.pcd) for custom/unfamiliar room terrain annotation
   {
-    bool use_prior_now = false;
-    {
-      std::lock_guard<std::mutex> lk(state_mtx_);
-      use_prior_now = use_prior_terrain_map_;
-    }
-    float rel_min = 0.08f, rel_max = 1.00f;
-    {
-      std::lock_guard<std::mutex> mlk(matcher_mtx_);
-      rel_min = matcher_.config().match_z_min_m;
-      rel_max = matcher_.config().match_z_max_m;
-    }
+    const float rel_min = cached_match_z_min_.load(std::memory_order_relaxed);
+    const float rel_max = cached_match_z_max_.load(std::memory_order_relaxed);
     PointList pts_map_low;
     PointList pts_map_full;
     pts_map_low.reserve(pts_sensor.size());
     pts_map_full.reserve(pts_sensor.size());
     const Eigen::Matrix3f R = T_map_sensor.linear().cast<float>();
     const Eigen::Vector3f t = T_map_sensor.translation().cast<float>();
-    const float robot_floor_z = static_cast<float>(T_map_body_latest.translation().z() - body_height_m_);
+    const float robot_floor_z = static_cast<float>(T_map_body_latest.translation().z() - body_h_snap);
     for (const auto& p : pts_sensor) {
       const Eigen::Vector3f pw = R * p + t;
       pts_map_full.push_back(pw);
-      if (use_prior_now && terrain_elev_.valid()) {
+      if (use_prior_snap && terrain_elev_.valid()) {
         if (terrain_elev_.isConfirmedFloorPoint(pw.x(), pw.y(), pw.z(), rel_min)) continue;
         float lz_min = 0.f, lz_max = 0.f;
         if (terrain_elev_.localBandAt(pw.x(), pw.y(), rel_min, rel_max, lz_min, lz_max)) {
           if (pw.z() < lz_min || pw.z() > lz_max) continue;
         }
-      } else if (std::abs(robot_floor_z) > 0.10f) {
+      } else {
         if (pw.z() < robot_floor_z + rel_min || pw.z() > robot_floor_z + rel_max) continue;
       }
       pts_map_low.push_back(pw);
@@ -719,7 +877,7 @@ void LocalizerNode::onFrontendFrame(const localization_interfaces::msg::Frontend
 
   if (do_startup) {
     // Run heavy full-yaw sweep asynchronously so 200Hz TF publishing NEVER stalls!
-    launchAsyncMatch(spawn_x_, spawn_y_, spawn_yaw_, /*auto_apply=*/true);
+    launchAsyncMatch(sp_x_snap, sp_y_snap, sp_yaw_snap, /*auto_apply=*/true);
   } else if (do_continuous && !leveled_cloud.empty()) {
     MatchResult res;
     float warn_ratio = 0.35f;
@@ -729,12 +887,18 @@ void LocalizerNode::onFrontendFrame(const localization_interfaces::msg::Frontend
       std::lock_guard<std::mutex> mlk(matcher_mtx_);
       computeLocalMatchBand(T_map_body_latest.translation().x(),
                             T_map_body_latest.translation().y(),
-                            z_min_override, z_max_override);
+                            use_prior_snap, z_min_override, z_max_override);
       res = matcher_.refineLocal(leveled_cloud, T_map_body_latest, -1.0, z_min_override, z_max_override);
       warn_ratio = matcher_.config().warn_inlier_ratio;
     }
     std::lock_guard<std::mutex> lk(state_mtx_);
-    last_match_ = res;
+    // Reject stale soft-match result if map/pose/epoch/instance changed while refineLocal ran.
+    if (match_gen_ != gen_snap || current_epoch_ != epoch_snap || current_instance_id_ != inst_snap) {
+      return;
+    }
+    if (!has_pending_match_) {
+      last_match_ = res;
+    }
     if (res.inlier_ratio >= warn_ratio && res.inlier_count >= 20) {
       // Gentle soft pull-back clamped per step (preserves Z on RMUC slopes!)
       const Eigen::Vector2d dxy = res.pose_map.translation().head<2>() - T_map_body_latest.translation().head<2>();
@@ -756,16 +920,17 @@ void LocalizerNode::onFrontendFrame(const localization_interfaces::msg::Frontend
   }
 }
 
-double LocalizerNode::targetAnchorZ(double x, double y) const {
-  if (!use_prior_terrain_map_ || !terrain_elev_.valid()) {
+double LocalizerNode::targetAnchorZ(double x, double y, bool use_prior) const {
+  if (!use_prior || !terrain_elev_.valid()) {
     return body_height_m_;
   }
   return terrain_elev_.groundZAt(x, y, 0.0) + body_height_m_;
 }
 
-void LocalizerNode::computeLocalMatchBand(double x, double y, float& z_min_out, float& z_max_out) const {
+void LocalizerNode::computeLocalMatchBand(double x, double y, bool use_prior,
+                                          float& z_min_out, float& z_max_out) const {
   const auto& mc = matcher_.config();
-  if (!use_prior_terrain_map_ || !terrain_elev_.valid()) {
+  if (!use_prior || !terrain_elev_.valid()) {
     z_min_out = mc.match_z_min_m;
     z_max_out = mc.match_z_max_m;
     return;
@@ -783,7 +948,8 @@ void LocalizerNode::applyMapBodyPose(double x, double y, double yaw, bool anchor
   const double dyaw = wrapAngle(yaw - odom_yaw);
   Eigen::Isometry3d Rz = Eigen::Isometry3d::Identity();
   Rz.linear() = Eigen::AngleAxisd(dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-  const double target_z = anchor_z ? targetAnchorZ(x, y) : (T_map_odom_ * T_ob).translation().z();
+  const double target_z =
+      anchor_z ? targetAnchorZ(x, y, use_prior_terrain_map_) : (T_map_odom_ * T_ob).translation().z();
   T_map_odom_ = Rz;
   T_map_odom_.translation() = Eigen::Vector3d(x, y, target_z) - Rz.linear() * T_ob.translation();
   last_T_map_body_ = T_map_odom_ * last_T_odom_body_;
@@ -805,64 +971,97 @@ void LocalizerNode::launchAsyncMatch(double hint_x, double hint_y, double hint_y
 void LocalizerNode::runStartupOrManualMatch(double hint_x, double hint_y, double hint_yaw, bool auto_apply) {
   PointList leveled_cloud;
   Eigen::Isometry3d T_odom_body_ref = Eigen::Isometry3d::Identity();
+  uint64_t gen_snap = 0;
+  uint64_t epoch_snap = 0;
+  uint64_t inst_snap = 0;
+  bool use_prior_snap = false;
+  double anchor_z = body_height_m_;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     if (accum_frames_.empty()) return;
+    gen_snap = match_gen_;
+    epoch_snap = current_epoch_;
+    inst_snap = current_instance_id_;
+    use_prior_snap = use_prior_terrain_map_;
     T_odom_body_ref = last_T_odom_body_;
+    anchor_z = targetAnchorZ(hint_x, hint_y, use_prior_snap);
     leveled_cloud = buildAccumulatedLeveledCloud(T_odom_body_ref, accum_frames_.back().stamp_s);
   }
   Eigen::Isometry3d hint = Eigen::Isometry3d::Identity();
   hint.linear() = Eigen::AngleAxisd(hint_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-  hint.translation() = Eigen::Vector3d(hint_x, hint_y, targetAnchorZ(hint_x, hint_y));
+  hint.translation() = Eigen::Vector3d(hint_x, hint_y, anchor_z);
 
   MatchResult res;
   {
     std::lock_guard<std::mutex> mlk(matcher_mtx_);
     float z_min_override = -100.0f;
     float z_max_override = -100.0f;
-    computeLocalMatchBand(hint_x, hint_y, z_min_override, z_max_override);
+    computeLocalMatchBand(hint_x, hint_y, use_prior_snap, z_min_override, z_max_override);
     res = matcher_.matchAroundHint(leveled_cloud, hint, /*full_yaw_sweep=*/true, z_min_override, z_max_override);
   }
 
   std::lock_guard<std::mutex> lk(state_mtx_);
+  if (match_gen_ != gen_snap || current_epoch_ != epoch_snap || current_instance_id_ != inst_snap) {
+    RCLCPP_WARN(get_logger(), "Discarding stale async match result (gen/epoch/instance changed during ICP)");
+    return;
+  }
   last_match_ = res;
-  has_pending_match_ = true;
+  last_match_T_odom_body_ = T_odom_body_ref;
+  last_match_epoch_ = epoch_snap;
+  last_match_instance_id_ = inst_snap;
+  last_match_has_ref_ = true;
   if (auto_apply && res.confidence == MatchConfidence::GREEN) {
     applyMapBodyPose(res.pose_map.translation().x(), res.pose_map.translation().y(),
                      yawOf(res.pose_map.linear()), /*anchor_z=*/true, &T_odom_body_ref);
     startup_match_done_ = true;
+    has_pending_match_ = false;
     loc_mode_str_ = "LOCKED_MATCHED";
     loc_detail_str_ = "startup auto-applied: " + res.summary;
     RCLCPP_INFO(get_logger(), "Startup match applied: %s", res.summary.c_str());
   } else if (auto_apply) {
     // Non-GREEN at startup (e.g. crowd blocking start box): keep spawn pose & retry every 3s!
+    has_pending_match_ = true;
     loc_mode_str_ = "PURE_LIO_WARN";
     loc_detail_str_ = "non-GREEN startup match (kept spawn; will retry): " + res.summary;
     RCLCPP_WARN(get_logger(), "Startup match %s (not GREEN); keeping spawn pose & retrying in 3s",
                 res.summary.c_str());
+  } else {
+    has_pending_match_ = true;
   }
 }
 
 void LocalizerNode::onTriggerMatch(const std_srvs::srv::Trigger::Request::SharedPtr,
                                    std_srvs::srv::Trigger::Response::SharedPtr res) {
-  runStartupOrManualMatch(spawn_x_, spawn_y_, spawn_yaw_, /*auto_apply=*/false);
+  double hx = 0.0, hy = 0.0, hyaw = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    hx = spawn_x_;
+    hy = spawn_y_;
+    hyaw = spawn_yaw_;
+  }
+  runStartupOrManualMatch(hx, hy, hyaw, /*auto_apply=*/false);
   std::lock_guard<std::mutex> lk(state_mtx_);
   res->success = true;
   res->message = last_match_.summary;
 }
 
-void LocalizerNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
+void LocalizerNode::onCommandJson(std_msgs::msg::String::ConstSharedPtr msg) {
   const std::string& js = msg->data;
   std::string action;
   if (!extractJsonString(js, "action", action)) return;
 
   if (action == "reset_spawn") {
     std::lock_guard<std::mutex> lk(state_mtx_);
+    ++match_gen_;
     applyMapBodyPose(spawn_x_, spawn_y_, spawn_yaw_);
     loc_mode_str_ = "PURE_LIO";
     loc_detail_str_ = "reset to spawn_pose_self";
   } else if (action == "apply_pose") {
-    double x = 0.0, y = 0.0, yaw = spawn_yaw_;
+    double x = 0.0, y = 0.0, yaw = 0.0;
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      yaw = spawn_yaw_;
+    }
     const bool ok_x = extractJsonDouble(js, "x", x);
     const bool ok_y = extractJsonDouble(js, "y", y);
     if (!ok_x || !ok_y || !std::isfinite(x) || !std::isfinite(y)) {
@@ -876,6 +1075,7 @@ void LocalizerNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
       }
     }
     std::lock_guard<std::mutex> lk(state_mtx_);
+    ++match_gen_;
     applyMapBodyPose(x, y, yaw);
     startup_match_done_ = true;
     has_pending_match_ = false;
@@ -887,15 +1087,27 @@ void LocalizerNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
       RCLCPP_WARN(get_logger(), "Ignoring apply_candidate: no match candidate available yet");
       return;
     }
+    ++match_gen_;
+    const bool same_session = last_match_has_ref_ &&
+                              (last_match_epoch_ == current_epoch_) &&
+                              (last_match_instance_id_ == current_instance_id_);
     applyMapBodyPose(last_match_.pose_map.translation().x(),
                      last_match_.pose_map.translation().y(),
-                     yawOf(last_match_.pose_map.linear()));
+                     yawOf(last_match_.pose_map.linear()),
+                     /*anchor_z=*/true,
+                     same_session ? &last_match_T_odom_body_ : nullptr);
     startup_match_done_ = true;
     has_pending_match_ = false;
     loc_mode_str_ = "LOCKED_MATCHED";
     loc_detail_str_ = "candidate approved: " + last_match_.summary;
   } else if (action == "trigger_match") {
-    double hx = spawn_x_, hy = spawn_y_, hyaw = spawn_yaw_;
+    double hx = 0.0, hy = 0.0, hyaw = 0.0;
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      hx = spawn_x_;
+      hy = spawn_y_;
+      hyaw = spawn_yaw_;
+    }
     extractJsonDouble(js, "x", hx);
     extractJsonDouble(js, "y", hy);
     extractJsonDouble(js, "yaw", hyaw);
@@ -913,6 +1125,9 @@ void LocalizerNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
       extractJsonBool(js, "match_on_startup", match_on_startup_);
       extractJsonBool(js, "continuous_match_correction", continuous_match_correction_);
       switched_to_no_prior = (prev_prior && !use_prior_terrain_map_);
+      if (prev_prior != use_prior_terrain_map_ || reset_origin) {
+        ++match_gen_;
+      }
       if (!use_prior_terrain_map_) {
         if (reset_origin || switched_to_no_prior) {
           spawn_x_ = 0.0;
@@ -940,6 +1155,7 @@ void LocalizerNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
         mc.match_z_min_m = static_cast<float>(zmin);
         mc.match_z_max_m = static_cast<float>(zmax);
         matcher_.setConfig(mc);
+        reloadPriorLocked();
       }
     }
     if (reset_origin || switched_to_no_prior) {
@@ -952,6 +1168,7 @@ void LocalizerNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
   } else if (action == "reset_zero") {
     {
       std::lock_guard<std::mutex> lk(state_mtx_);
+      ++match_gen_;
       spawn_x_ = 0.0;
       spawn_y_ = 0.0;
       spawn_yaw_ = 0.0;
@@ -974,6 +1191,7 @@ void LocalizerNode::onCommandJson(const std_msgs::msg::String::SharedPtr msg) {
         mc.match_z_min_m = static_cast<float>(zmin);
         mc.match_z_max_m = static_cast<float>(zmax);
         matcher_.setConfig(mc);
+        reloadPriorLocked();
         RCLCPP_INFO(get_logger(), "Live updated match_z_max_m -> %.3fm (z_min=%.3fm)",
                     mc.match_z_max_m, mc.match_z_min_m);
       }
@@ -993,17 +1211,16 @@ void LocalizerNode::publishStatusJson() {
   std::ostringstream os;
   os << std::fixed << std::setprecision(3);
 
-  float match_z_min_m = 0.08f;
-  float match_z_max_m = 0.50f;
-  {
-    std::lock_guard<std::mutex> mlk(matcher_mtx_);
-    match_z_min_m = matcher_.config().match_z_min_m;
-    match_z_max_m = matcher_.config().match_z_max_m;
-  }
+  const float match_z_min_m = cached_match_z_min_.load(std::memory_order_relaxed);
+  const float match_z_max_m = cached_match_z_max_.load(std::memory_order_relaxed);
+  const size_t prior_pts = cached_prior_pts_.load(std::memory_order_relaxed);
 
   std::lock_guard<std::mutex> lk(state_mtx_);
-  const double now_s = now().seconds();
-  const double sensor_age_s = (last_sensor_wall_s_ > 0.0) ? std::max(0.0, now_s - last_sensor_wall_s_) : 99.0;
+  const double sensor_age_s =
+      has_sensor_steady_
+          ? std::max(0.0, std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - last_sensor_steady_).count())
+          : 99.0;
   const double px = last_T_map_body_.translation().x();
   const double py = last_T_map_body_.translation().y();
   const double pz = last_T_map_body_.translation().z();
@@ -1021,7 +1238,7 @@ void LocalizerNode::publishStatusJson() {
      << "\"match_on_startup\":" << (match_on_startup_ ? "true" : "false") << ","
      << "\"continuous_match_correction\":" << (continuous_match_correction_ ? "true" : "false")
      << "},"
-     << "\"prior_points\":" << matcher_.priorPointCount() << ","
+     << "\"prior_points\":" << prior_pts << ","
      << "\"loaded_prior_path\":\"" << jsonEscape(prior_pcd_path_) << "\","
      << "\"loaded_terrain_path\":\"" << jsonEscape(terrain_file_path_) << "\","
      << "\"match_z_min_m\":" << match_z_min_m << ","

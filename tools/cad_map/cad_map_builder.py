@@ -136,11 +136,31 @@ def build_auto_terrain_map(tri: np.ndarray, resolution: float = 0.05, min_clear:
     is_tunnel = valid & inside_arena & np.isfinite(cl) & (cl >= min_clear) & (cl < 0.36)
     # Slopes: passable incline between 4 deg and max_passable_slope_deg
     is_slope = valid & inside_arena & (~is_tunnel) & (slope_deg >= 4.0) & (slope_deg <= max_passable_slope_deg)
-    # Steep faces, elevated non-slope platforms (> max_step_z), hollow walls outside arena, or impassably low headroom
+
+    # Height-continuous reachability for elevated decks (e.g. RMUC ramped central highland / spawn deck):
+    # A flat cell with z > max_step_z is still passable FLAT if connected to base ground (z <= max_step_z)
+    # or a passable SLOPE/TUNNEL via steps |dz| <= max_step_z; sheer vertical walls / un-ramped podiums
+    # (like RMUL 200mm highlands) remain OBSTACLE!
+    cand_passable = valid & inside_arena & (slope_deg <= max_passable_slope_deg) & (~(np.isfinite(cl) & (cl < min_clear)))
+    base_floor_z = float(np.nanpercentile(z[cand_passable], 5.0)) if cand_passable.any() else 0.0
+    reachable = cand_passable & ((z <= base_floor_z + max_step_z) | is_slope | is_tunnel)
+    from collections import deque
+    q = deque(zip(*np.nonzero(reachable)))
+    while q:
+        r, c = q.popleft()
+        zc = float(z[r, c])
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < h and 0 <= nc < w and cand_passable[nr, nc] and not reachable[nr, nc]:
+                if abs(float(z[nr, nc]) - zc) <= max_step_z:
+                    reachable[nr, nc] = True
+                    q.append((nr, nc))
+
+    # Steep faces, unreachable elevated walls/podiums, hollow walls outside arena, or impassably low headroom
     is_wall = valid & (~is_tunnel) & (~is_slope) & (
         (~inside_arena)
         | (slope_deg > max_passable_slope_deg)
-        | (z > max_step_z)
+        | (~reachable)
         | (np.isfinite(cl) & (cl < min_clear))
     )
 
@@ -223,17 +243,30 @@ def main():
     # 1. Binary STL for fast sim/WebUI loading
     write_binary_stl(out / 'field.stl', tri)
 
-    # 2. Low-band prior point cloud (strictly field-internal symmetric geometry)
-    pts_all = sample_surface(tri, args.spacing, np.random.default_rng(42))
-    pts_low = pts_all[(pts_all[:, 2] >= args.z_min) & (pts_all[:, 2] <= args.z_max)]
-    pts_low = voxel_downsample(pts_low, args.voxel)
-    write_pcd_binary(out / 'prior_low.pcd', pts_low)
-    print(f'[cad_map_builder] Wrote prior_low.pcd: {len(pts_low)} pts (z in [{args.z_min}, {args.z_max}])')
-
-    # 3. Unified 2.5D terrain package (fixing 250mm tunnel floor extraction!)
-    arena_bounds = (0.02, 7.98, 0.02, 11.98) if is_rmul_step else None
+    # 2. Unified 2.5D terrain package (fixing 250mm tunnel floor extraction & multi-elevation decks!)
+    if is_rmul_step:
+        arena_bounds = (0.02, 7.98, 0.02, 11.98)
+    elif is_rmuc_step:
+        # RMUC 2027 is 28.0 x 16.0 m; clip perimeter fence skirt cleanly regardless of centered vs corner offset
+        x_lo, x_hi = float(tri[:, :, 0].min()), float(tri[:, :, 0].max())
+        y_lo, y_hi = float(tri[:, :, 1].min()), float(tri[:, :, 1].max())
+        cx, cy = 0.5 * (x_lo + x_hi), 0.5 * (y_lo + y_hi)
+        arena_bounds = (cx - 13.98, cx + 13.98, cy - 7.98, cy + 7.98)
+    else:
+        arena_bounds = None
     tmap = build_auto_terrain_map(tri, resolution=args.terrain_res, min_clear=args.min_clear,
                                   arena_bounds=arena_bounds)
+
+    # 3. Low-band prior point cloud (adapts upper Z cap to max passable deck height on multi-elevation arenas!)
+    passable_mask = np.isin(tmap.terrain, [FLAT, SLOPE, TUNNEL]) & np.isfinite(tmap.elevation)
+    max_passable_z = float(tmap.elevation[passable_mask].max()) if passable_mask.any() else 0.0
+    eff_z_max = max(args.z_max, max_passable_z + args.z_max)
+    pts_all = sample_surface(tri, args.spacing, np.random.default_rng(42))
+    pts_low = pts_all[(pts_all[:, 2] >= args.z_min) & (pts_all[:, 2] <= eff_z_max)]
+    pts_low = voxel_downsample(pts_low, args.voxel)
+    write_pcd_binary(out / 'prior_low.pcd', pts_low)
+    print(f'[cad_map_builder] Wrote prior_low.pcd: {len(pts_low)} pts (z in [{args.z_min}, {eff_z_max:.2f}])')
+
     meta = export_v2(
         tmap, out, source=str(args.mesh),
         tunnel_trigger_margin_m=args.tunnel_margin,
