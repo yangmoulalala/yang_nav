@@ -239,7 +239,7 @@ void LocalizerNode::reloadPriorLocked() {
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     pcd_path = prior_pcd_path_;
-    has_terr = terrain_elev_.valid();
+    has_terr = terrain_elev_ && terrain_elev_->valid();
     min_tz = min_terrain_z_;
     max_tz = max_terrain_z_;
   }
@@ -262,7 +262,7 @@ void LocalizerNode::syncAutoMapperConfig() {
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     use_prior = use_prior_terrain_map_;
-    has_terr = terrain_elev_.valid();
+    has_terr = terrain_elev_ && terrain_elev_->valid();
     min_tz = min_terrain_z_;
     max_tz = max_terrain_z_;
   }
@@ -450,7 +450,7 @@ void LocalizerNode::loadNavigationConfig(const std::string& path) {
     body_height_m_ = body_h;
     prior_pcd_path_ = new_prior_path;
     terrain_file_path_ = new_terrain_path;
-    terrain_elev_ = std::move(new_terrain);
+    terrain_elev_ = std::make_shared<const TerrainElevation>(std::move(new_terrain));
     min_terrain_z_ = new_min_z;
     max_terrain_z_ = new_max_z;
   }
@@ -458,9 +458,13 @@ void LocalizerNode::loadNavigationConfig(const std::string& path) {
 
 void LocalizerNode::reloadMapFromConfig() {
   // Bump generation first so any in-flight match thread knows its result is stale, then join it.
+  std::string prev_prior_path;
+  bool had_locked_pose = false;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     ++match_gen_;
+    prev_prior_path = prior_pcd_path_;
+    had_locked_pose = has_odom_ && startup_match_done_;
   }
   {
     std::lock_guard<std::mutex> tlk(match_thread_mtx_);
@@ -470,14 +474,17 @@ void LocalizerNode::reloadMapFromConfig() {
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     ++match_gen_;
-    startup_match_done_ = false;
+    const bool same_map = !prev_prior_path.empty() && prev_prior_path == prior_pcd_path_;
+    startup_match_done_ = same_map && had_locked_pose;
     has_pending_match_ = false;
     last_match_has_ref_ = false;
     last_startup_attempt_s_ = -1e9;
     last_continuous_match_s_ = -1e9;
     last_match_ = MatchResult{};
     if (has_odom_) {
-      applyMapBodyPose(spawn_x_, spawn_y_, spawn_yaw_, /*anchor_z=*/true);
+      if (!same_map || !had_locked_pose) {
+        applyMapBodyPose(spawn_x_, spawn_y_, spawn_yaw_, /*anchor_z=*/true);
+      }
     } else {
       T_map_odom_ = Eigen::Isometry3d::Identity();
       T_map_odom_.linear() = Eigen::AngleAxisd(spawn_yaw_, Eigen::Vector3d::UnitZ()).toRotationMatrix();
@@ -856,14 +863,19 @@ void LocalizerNode::onFrontendFrame(localization_interfaces::msg::FrontendFrame:
     pts_map_full.reserve(pts_sensor.size());
     const Eigen::Matrix3f R = T_map_sensor.linear().cast<float>();
     const Eigen::Vector3f t = T_map_sensor.translation().cast<float>();
+    std::shared_ptr<const TerrainElevation> terr_snap;
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      terr_snap = terrain_elev_;
+    }
     const float robot_floor_z = static_cast<float>(T_map_body_latest.translation().z() - body_h_snap);
     for (const auto& p : pts_sensor) {
       const Eigen::Vector3f pw = R * p + t;
       pts_map_full.push_back(pw);
-      if (use_prior_snap && terrain_elev_.valid()) {
-        if (terrain_elev_.isConfirmedFloorPoint(pw.x(), pw.y(), pw.z(), rel_min)) continue;
+      if (use_prior_snap && terr_snap && terr_snap->valid()) {
+        if (terr_snap->isConfirmedFloorPoint(pw.x(), pw.y(), pw.z(), rel_min)) continue;
         float lz_min = 0.f, lz_max = 0.f;
-        if (terrain_elev_.localBandAt(pw.x(), pw.y(), rel_min, rel_max, lz_min, lz_max)) {
+        if (terr_snap->localBandAt(pw.x(), pw.y(), rel_min, rel_max, lz_min, lz_max)) {
           if (pw.z() < lz_min || pw.z() > lz_max) continue;
         }
       } else {
@@ -921,21 +933,26 @@ void LocalizerNode::onFrontendFrame(localization_interfaces::msg::FrontendFrame:
 }
 
 double LocalizerNode::targetAnchorZ(double x, double y, bool use_prior) const {
-  if (!use_prior || !terrain_elev_.valid()) {
+  if (!use_prior || !terrain_elev_ || !terrain_elev_->valid()) {
     return body_height_m_;
   }
-  return terrain_elev_.groundZAt(x, y, 0.0) + body_height_m_;
+  return terrain_elev_->groundZAt(x, y, 0.0) + body_height_m_;
 }
 
 void LocalizerNode::computeLocalMatchBand(double x, double y, bool use_prior,
                                           float& z_min_out, float& z_max_out) const {
+  std::shared_ptr<const TerrainElevation> terr_snap;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    terr_snap = terrain_elev_;
+  }
   const auto& mc = matcher_.config();
-  if (!use_prior || !terrain_elev_.valid()) {
+  if (!use_prior || !terr_snap || !terr_snap->valid()) {
     z_min_out = mc.match_z_min_m;
     z_max_out = mc.match_z_max_m;
     return;
   }
-  const float gz = static_cast<float>(terrain_elev_.groundZAt(x, y, 0.0));
+  const float gz = static_cast<float>(terr_snap->groundZAt(x, y, 0.0));
   z_min_out = gz + mc.match_z_min_m;
   z_max_out = gz + mc.match_z_max_m;
 }

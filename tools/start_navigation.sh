@@ -32,7 +32,7 @@ Key launch arguments (nav_bringup/navigation.launch.py):
   replay_rate:=FLOAT             Bag replay speed multiplier (default: 1.0)
   replay_loop:=true|false        Loop bag playback (default: false)
   auto_record:=auto|true|false   10s-segmented MCAP auto-recording (default: auto)
-  default_control_locked:=auto|true|false  Start with emergency lock engaged (default: true in real)
+  default_control_locked:=auto|true|false  Start with emergency lock engaged (default: false; real-car unlock handled by MCU)
   navigation_config:=PATH        Path to navigation.yaml
   hardware_config:=PATH          Path to hardware.yaml
   session_dir:=PATH              Session output directory under logs/

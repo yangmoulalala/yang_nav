@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <!--
-  yang_nav v2 local-host pure Shared-Memory (SHM) FastDDS profile.
-  - Opens zero network sockets: strictly isolated to the local host on dual-NIC
-    robots (Livox Ethernet + Wi-Fi) without relying on deprecated ROS_LOCALHOST_ONLY=1.
-  - Immune to WSL2 networkingMode=mirrored UDPv4 loopback/firewall drops.
-  - 8 MiB SHM segment handles full-rate PointCloud2 streams without fragmentation.
+  yang_nav v2 local-host FastDDS profile (SHM + strict 127.0.0.1 loopback UDPv4).
+  - Strictly isolated to the local host (interfaceWhiteList=127.0.0.1): zero traffic leaves
+    the machine over Livox Ethernet or Wi-Fi.
+  - 8 MiB SHM segment handles full-rate PointCloud2 streams without fragmentation when
+    FastDDS SHM Host::id matches.
+  - 127.0.0.1 UDPv4 guarantees local discovery & telemetry stay connected even when a systemd
+    service starts at boot before NICs get IPs (or when Wi-Fi/Ethernet changes alter SHM Host::id).
 -->
 <dds>
   <profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
@@ -16,12 +18,20 @@
         <maxMessageSize>4194304</maxMessageSize>
         <port_queue_capacity>1024</port_queue_capacity>
       </transport_descriptor>
+      <transport_descriptor>
+        <transport_id>yang_nav_lo_udp</transport_id>
+        <type>UDPv4</type>
+        <interfaceWhiteList>
+          <address>127.0.0.1</address>
+        </interfaceWhiteList>
+      </transport_descriptor>
     </transport_descriptors>
     <participant profile_name="yang_nav_shm_participant" is_default_profile="true">
       <rtps>
         <useBuiltinTransports>false</useBuiltinTransports>
         <userTransports>
           <transport_id>yang_nav_shm</transport_id>
+          <transport_id>yang_nav_lo_udp</transport_id>
         </userTransports>
       </rtps>
     </participant>

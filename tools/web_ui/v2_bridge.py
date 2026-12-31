@@ -313,6 +313,41 @@ def list_selectable_maps() -> dict:
             if has_prior or has_terrain:
                 rel_dir = str(p.relative_to(WORKSPACE))
                 rel_terrain = str(tbin.relative_to(WORKSPACE)) if has_terrain else ''
+                lower = rel_dir.lower()
+                if lower.startswith('maps/custom/') or '/custom/' in f'/{lower}/':
+                    venue = 'custom'
+                    short_name = p.name
+                    venue_tag = '自定义'
+                elif 'rmuc' in lower:
+                    venue = 'rmuc'
+                    short_name = p.name
+                    venue_tag = '7V7'
+                elif 'rmul' in lower or 'cad_rmul' in lower:
+                    venue = 'rmul'
+                    short_name = p.name
+                    venue_tag = '3V3'
+                else:
+                    venue = 'custom'
+                    short_name = p.name
+                    venue_tag = '地图'
+                edit_source = ''
+                for cand in (
+                    p / 'annotation.surf.npz',
+                    p / 'auto_terrain.surf.npz',
+                    p / 'map_full.pcd',
+                    p / 'prior_low.pcd',
+                    p / 'map.pcd',
+                ):
+                    if cand.is_file():
+                        edit_source = str(cand.relative_to(WORKSPACE))
+                        break
+                try:
+                    mtime = max(
+                        (f.stat().st_mtime for f in (tbin, p / 'prior_low.pcd', p / 'map_full.pcd') if f.is_file()),
+                        default=p.stat().st_mtime,
+                    )
+                except OSError:
+                    mtime = 0.0
                 label_tags = []
                 if has_prior:
                     label_tags.append('点云')
@@ -323,8 +358,14 @@ def list_selectable_maps() -> dict:
                     'terrain_file': rel_terrain,
                     'has_prior': has_prior,
                     'has_terrain': has_terrain,
-                    'label': f'{rel_dir}（{"+".join(label_tags)}）',
+                    'venue': venue,
+                    'short_name': short_name,
+                    'edit_source': edit_source,
+                    'mtime': mtime,
+                    'label': f'[{venue_tag}] {short_name}（{"+".join(label_tags)} · {rel_dir}）',
                 })
+    # Sort: newest modified first within each venue so freshly saved custom maps appear right at the top
+    items.sort(key=lambda x: (-float(x.get('mtime', 0.0)), x['map_dir']))
     return {'current': get_nav_arena(), 'maps': items}
 
 
@@ -363,10 +404,10 @@ def _validate_terrain_bin(tpath: Path) -> tuple[int, int, float, float, float]:
     return int(w), int(h), float(res), float(ox), float(oy)
 
 
-_PCD_BOUNDS_CACHE: dict[str, tuple[tuple[int, int], tuple[float, float, float, float]]] = {}
+_PCD_BOUNDS_CACHE: dict[str, tuple[tuple[int, int], tuple[float, float, float, float, np.ndarray]]] = {}
 
 
-def _get_pcd_bounds_xy(pcd_path: Path) -> tuple[float, float, float, float] | None:
+def _get_pcd_bounds_and_sample_xy(pcd_path: Path) -> tuple[float, float, float, float, np.ndarray] | None:
     if not pcd_path.is_file():
         return None
     st = pcd_path.stat()
@@ -383,36 +424,91 @@ def _get_pcd_bounds_xy(pcd_path: Path) -> tuple[float, float, float, float] | No
         pts = read_pcd(pcd_path)
         if len(pts) == 0:
             return None
-        bounds = (float(pts[:, 0].min()), float(pts[:, 0].max()),
-                  float(pts[:, 1].min()), float(pts[:, 1].max()))
+        step = max(1, len(pts) // 2000)
+        sample_xy = np.ascontiguousarray(pts[::step, :2], dtype=np.float32)
+        bounds = (
+            float(pts[:, 0].min()), float(pts[:, 0].max()),
+            float(pts[:, 1].min()), float(pts[:, 1].max()),
+            sample_xy,
+        )
         _PCD_BOUNDS_CACHE[key] = (sig, bounds)
         return bounds
     except Exception:
         return None
 
 
-def check_map_frame_alignment(arena: dict, t_ox: float, t_oy: float, t_span_x: float, t_span_y: float) -> dict:
-    """Detect coordinate frame mismatch between prior_low.pcd (localization) and terrain.bin (navigation)."""
+_OVERLAY_CACHE: dict[str, tuple[tuple[int, int, str, int, int], dict]] = {}
+_REPLAY_BAGS_CACHE: tuple[float, list[dict]] = (0.0, [])
+_REPLAY_BAGS_LOCK = threading.Lock()
+
+
+def check_map_frame_alignment(
+    arena: dict,
+    t_ox: float,
+    t_oy: float,
+    t_span_x: float,
+    t_span_y: float,
+    label_grid: np.ndarray | None = None,
+    res: float = 0.05,
+) -> dict:
+    """Detect real coordinate frame mismatch between prior_low.pcd (localization) and terrain.bin (navigation).
+
+    Checks both outer-bounds overflow and (when label_grid is provided) obstacle-neighborhood hit rate so
+    in-bounds shifts (1-1.6m) and 90/180-deg rotations are caught without false alarms on indoor scans.
+    """
     mdir = (WORKSPACE / arena['prior_map_dir']).resolve()
     if not _is_under_workspace(mdir):
         return {'frame_mismatch': False, 'frame_mismatch_msg': ''}
     p = mdir / 'prior_low.pcd'
     if not p.is_file():
         p = mdir / 'map.pcd'
-    pb = _get_pcd_bounds_xy(p)
+    pb = _get_pcd_bounds_and_sample_xy(p)
     if pb is None:
         return {'frame_mismatch': False, 'frame_mismatch_msg': ''}
-    px0, px1, py0, py1 = pb
-    pcx, pcy = 0.5 * (px0 + px1), 0.5 * (py0 + py1)
-    psx, psy = px1 - px0, py1 - py0
-    tcx, tcy = t_ox + 0.5 * t_span_x, t_oy + 0.5 * t_span_y
-    dc = math.hypot(pcx - tcx, pcy - tcy)
-    ds = max(abs(psx - t_span_x), abs(psy - t_span_y))
-    if dc > 1.0 or ds > 2.0:
+    px0, px1, py0, py1, sample_xy = pb
+    tx0, tx1 = t_ox, t_ox + t_span_x
+    ty0, ty1 = t_oy, t_oy + t_span_y
+    margin = 0.60
+    outside = (
+        (sample_xy[:, 0] < tx0 - margin) | (sample_xy[:, 0] > tx1 + margin) |
+        (sample_xy[:, 1] < ty0 - margin) | (sample_xy[:, 1] > ty1 + margin)
+    )
+    out_ratio = float(np.mean(outside)) if len(sample_xy) > 0 else 0.0
+    max_over = max(
+        0.0,
+        tx0 - px0, px1 - tx1,
+        ty0 - py0, py1 - ty1,
+    )
+    obs_miss_ratio = 0.0
+    if label_grid is not None and label_grid.ndim == 2 and res > 1e-4 and len(sample_xy) >= 40:
+        h, w = label_grid.shape
+        # Obstacle/wall or valid non-flat boundary cells within +/-0.40m neighborhood
+        wall_mask = (label_grid == 1) | (label_grid == 7)
+        if int(np.count_nonzero(wall_mask)) >= 20:
+            from scipy import ndimage
+            dil_r = max(2, int(round(0.45 / res)))
+            near_wall = ndimage.maximum_filter(wall_mask, size=2 * dil_r + 1)
+            cols = np.floor((sample_xy[:, 0] - t_ox) / res).astype(np.int64)
+            rows = np.floor((sample_xy[:, 1] - t_oy) / res).astype(np.int64)
+            in_grid = (cols >= 0) & (cols < w) & (rows >= 0) & (rows < h)
+            hits = np.zeros(len(sample_xy), dtype=bool)
+            if in_grid.any():
+                hits[in_grid] = near_wall[rows[in_grid], cols[in_grid]]
+            obs_miss_ratio = 1.0 - float(np.mean(hits))
+
+    if out_ratio > 0.08 or max_over > 1.5 or obs_miss_ratio > 0.45:
+        pcx, pcy = 0.5 * (px0 + px1), 0.5 * (py0 + py1)
+        tcx, tcy = 0.5 * (tx0 + tx1), 0.5 * (ty0 + ty1)
+        dc = math.hypot(pcx - tcx, pcy - tcy)
+        reason = (
+            f'有 {obs_miss_ratio * 100:.0f}% 墙体点未落入地形障碍邻域'
+            if obs_miss_ratio > 0.45
+            else f'有 {out_ratio * 100:.0f}% 点超出地形范围（最大越界 {max_over:.2f}m）'
+        )
         msg = (
-            f'坐标系未同步：定位点云 {p.name} 范围 X[{px0:.1f},{px1:.1f}] Y[{py0:.1f},{py1:.1f}] '
-            f'与障碍地形 terrain.bin 范围 X[{t_ox:.1f},{t_ox + t_span_x:.1f}] Y[{t_oy:.1f},{t_oy + t_span_y:.1f}] '
-            f'中心偏差 {dc:.2f} 米！请在「地形标注」页重新导出该地图。'
+            f'坐标系未同步：定位点云 {p.name} {reason}'
+            f'（中心偏差 {dc:.2f}m；点云 X[{px0:.1f},{px1:.1f}] Y[{py0:.1f},{py1:.1f}] '
+            f'vs 地形 X[{tx0:.1f},{tx1:.1f}] Y[{ty0:.1f},{ty1:.1f}]）。请在「地形标注」页点击「一键保存并导出地图」重新同步。'
         )
         return {'frame_mismatch': True, 'frame_mismatch_msg': msg}
     return {'frame_mismatch': False, 'frame_mismatch_msg': ''}
@@ -501,8 +597,9 @@ def select_active_map(map_dir: str, terrain_file: str = '') -> dict:
     span_y = h * res
 
     lower_dir = map_dir.lower()
-    is_rmuc = ('rmuc' in lower_dir) or (max(span_x, span_y) > 20.0)
-    is_rmul = ('rmul' in lower_dir) or ('cad_rmul' in lower_dir)
+    is_custom = ('/custom/' in f'/{lower_dir}/') or lower_dir.startswith('maps/custom')
+    is_rmuc = (not is_custom) and (('rmuc' in lower_dir) or (max(span_x, span_y) > 20.0))
+    is_rmul = (not is_custom) and (('rmul' in lower_dir) or ('cad_rmul' in lower_dir))
     if is_rmuc:
         length_m = round(span_x, 1)
         width_m = round(span_y, 1)
@@ -562,6 +659,18 @@ def load_terrain_overlay() -> dict:
     }
     if not _is_under_workspace(tpath) or not tpath.is_file():
         return out
+    t_st = tpath.stat()
+    mdir = (WORKSPACE / arena['prior_map_dir']).resolve()
+    p_prior = mdir / 'prior_low.pcd'
+    if not p_prior.is_file():
+        p_prior = mdir / 'map.pcd'
+    p_sig = (int(p_prior.stat().st_mtime_ns), int(p_prior.stat().st_size)) if p_prior.is_file() else (0, 0)
+    cache_key = str(tpath)
+    cache_sig = (int(t_st.st_mtime_ns), int(t_st.st_size), str(arena['prior_map_dir']), p_sig[0], p_sig[1])
+    cached = _OVERLAY_CACHE.get(cache_key)
+    if cached is not None and cached[0] == cache_sig:
+        return dict(cached[1])
+
     raw = tpath.read_bytes()
     if len(raw) < 36 or raw[:8] != b'PNAVTRN2':
         return out
@@ -572,12 +681,13 @@ def load_terrain_overlay() -> dict:
     out['origin_y'] = round(float(oy), 4)
     out['span_x'] = round(float(w * res), 4)
     out['span_y'] = round(float(h * res), 4)
-    out.update(check_map_frame_alignment(arena, float(ox), float(oy), float(w * res), float(h * res)))
     n = w * h
     if len(raw) < 36 + 2 * n:
+        out.update(check_map_frame_alignment(arena, float(ox), float(oy), float(w * res), float(h * res)))
         return out
     label = np.frombuffer(raw, dtype='<u1', count=n, offset=36).reshape((h, w))
     trigger = np.frombuffer(raw, dtype='<u1', count=n, offset=36 + n).reshape((h, w))
+    out.update(check_map_frame_alignment(arena, float(ox), float(oy), float(w * res), float(h * res), label, float(res)))
 
     tr, tc = np.where(label == 7)
     if len(tr) > 0:
@@ -593,6 +703,9 @@ def load_terrain_overlay() -> dict:
             [round(float(ox + (c + 0.5) * res), 2), round(float(oy + (r + 0.5) * res), 2)]
             for r, c in zip(gr[::step], gc[::step])
         ]
+    if len(_OVERLAY_CACHE) > 16:
+        _OVERLAY_CACHE.clear()
+    _OVERLAY_CACHE[cache_key] = (cache_sig, dict(out))
     return out
 
 
@@ -886,6 +999,21 @@ def list_reports() -> list[dict]:
 
 
 def list_replayable_bags() -> list[dict]:
+    """Scan logs/ and real_car_bag/ for MCAP bags (cached 4s with singleflight lock)."""
+    global _REPLAY_BAGS_CACHE
+    now = time.time()
+    if now - _REPLAY_BAGS_CACHE[0] < 4.0:
+        return list(_REPLAY_BAGS_CACHE[1])
+    with _REPLAY_BAGS_LOCK:
+        now = time.time()
+        if now - _REPLAY_BAGS_CACHE[0] < 4.0:
+            return list(_REPLAY_BAGS_CACHE[1])
+        out = _scan_replayable_bags()
+        _REPLAY_BAGS_CACHE = (time.time(), out)
+        return list(out)
+
+
+def _scan_replayable_bags() -> list[dict]:
     """Scan logs/ and real_car_bag/ for MCAP bags (including power-cut bags lacking metadata.yaml)."""
     out: list[dict] = []
     seen: set[Path] = set()
@@ -1399,8 +1527,16 @@ class RosV2Bridge:
 
     def save_current_map(self, name: str = '', source_session: str = '') -> dict:
         import re
-        clean_name = re.sub(r'[^A-Za-z0-9_\-.]', '_', str(name or '').strip()).strip('._')
-        if not clean_name:
+        raw_name = str(name or '').strip()
+        if raw_name:
+            if any(ch in raw_name for ch in ('/', '\\', '\x00')) or '..' in raw_name or any(ord(ch) < 32 for ch in raw_name):
+                raise ValueError('地图名称不能包含路径分隔符（/、\\）、.. 或控制字符')
+            clean_name = re.sub(r'[^\w\-.]', '_', raw_name, flags=re.UNICODE).strip('._')
+            if not clean_name:
+                raise ValueError('地图名称无效，请使用中文、英文、数字、下划线或短横线')
+            if len(clean_name) > 80:
+                raise ValueError('地图名称过长（最多 80 个字符）')
+        else:
             clean_name = datetime.now().strftime('scan_%Y%m%d_%H%M%S')
         custom_root = (MAPS_DIR / 'custom').resolve()
         custom_root.mkdir(parents=True, exist_ok=True)
@@ -1501,6 +1637,124 @@ class RosV2Bridge:
             'size_kb': round(dst_prior.stat().st_size / 1024.0, 1),
         }
 
+    def quick_launch(
+        self,
+        env_mode: str = 'real',
+        venue: str = 'custom',
+        intent: str = 'match',
+        map_dir: str = '',
+        start: bool = True,
+        gui: bool = True,
+    ) -> dict:
+        """Unified one-click setup & launch: (real|gazebo) x (rmul|rmuc|custom) x (match|mapping|direct)."""
+        env_norm = 'real' if str(env_mode or '').strip().lower() == 'real' else 'gazebo'
+        venue_norm = str(venue or 'custom').strip().lower()
+        if venue_norm not in ('rmul', 'rmuc', 'custom'):
+            raise ValueError(f'未知场地类型: {venue}（仅支持 rmul / rmuc / custom）')
+        intent_norm = str(intent or 'match').strip().lower()
+        if intent_norm not in ('match', 'mapping', 'direct'):
+            raise ValueError(f'未知运行方式: {intent}（仅支持 match / mapping / direct）')
+
+        sim_arena_map = {'rmul': 'rmul', 'rmuc': 'rmuc', 'custom': 'custom_room'}
+        target_sim_arena = sim_arena_map[venue_norm]
+        set_sim_arena(target_sim_arena)
+
+        # Venue-specific sensible defaults
+        if venue_norm == 'rmul':
+            qp_defaults = {'obs_z_max_m': 0.21, 'match_z_max_m': 0.50, 'max_vel_xy_mps': 2.20}
+        elif venue_norm == 'rmuc':
+            qp_defaults = {'obs_z_max_m': 0.21, 'match_z_max_m': 1.00, 'max_vel_xy_mps': 2.20}
+        else:
+            qp_defaults = {'obs_z_max_m': 0.45, 'match_z_max_m': 0.80, 'max_vel_xy_mps': 2.00}
+
+        reloaded_map = False
+        chosen_map_dir = str(map_dir or '').strip()
+
+        if intent_norm == 'match':
+            # Auto-resolve map if caller didn't pick one explicitly
+            if not chosen_map_dir:
+                cat = list_selectable_maps()['maps']
+                matched = [m for m in cat if m.get('has_terrain') and m.get('venue') == venue_norm]
+                if not matched and venue_norm == 'custom':
+                    matched = [m for m in cat if m.get('has_terrain')]
+                if matched:
+                    chosen_map_dir = matched[0]['map_dir']
+            if not chosen_map_dir:
+                if venue_norm in ('rmul', 'rmuc'):
+                    v_label = '3V3 (RMUL)' if venue_norm == 'rmul' else '7V7 (RMUC)'
+                    raise ValueError(f'本地未找到 {v_label} 官方地图，请在下拉框手动选择一幅已有地图，或改用「自定义空间 / 自己建图 / 不建图直接运行」')
+                raise ValueError('当前没有可匹配的已导出地图，请先选择「自己建图」或「不建图直跑」')
+            # Auto-generate terrain if user picked a scanned map that has PCD but not yet terrain.bin
+            mpath = (WORKSPACE / chosen_map_dir).resolve()
+            if _is_under_workspace(mpath) and mpath.is_dir():
+                has_tbin = any((mpath / rel).is_file() for rel in ('terrain.bin', 'terrain/terrain.bin', 'terrain_web/terrain.bin'))
+                if not has_tbin and any((mpath / f).is_file() for f in ('map_full.pcd', 'prior_low.pcd', 'map.pcd')):
+                    auto_generate_terrain(chosen_map_dir)
+            select_active_map(chosen_map_dir)
+            reloaded_map = True
+            self.apply_switches({
+                'use_prior_terrain_map': True,
+                'match_on_startup': True,
+                'continuous_match_correction': True,
+                'allow_free_prior_ray_clear': (venue_norm == 'custom'),
+            })
+        else:
+            # mapping or direct (no prior map)
+            _patch_navigation_yaml({'spawn_pose_self': '[0.00, 0.00, 0.0000]'})
+            self.apply_switches({
+                'use_prior_terrain_map': False,
+                'match_on_startup': False,
+                'continuous_match_correction': False,
+                'allow_free_prior_ray_clear': False,
+            }, reset_origin=(intent_norm == 'mapping'))
+
+        self.apply_quick_params(qp_defaults)
+
+        start_res = None
+        if start:
+            with self._lock:
+                running = self._stack_proc is not None and self._stack_proc.poll() is None
+                cur_label = self._sim_mode_label
+                cur_sim_arena = self._running_sim_arena
+            cur_is_real = ('真车' in cur_label) if running else False
+            need_restart = running and (
+                (env_norm == 'real') != cur_is_real or
+                (env_norm == 'gazebo' and cur_sim_arena != target_sim_arena)
+            )
+            if need_restart:
+                self.stop_stack()
+                running = False
+            if not running:
+                start_res = self.start_stack(
+                    mode=env_norm,
+                    gui=gui,
+                    arena=(target_sim_arena if env_norm == 'gazebo' else None),
+                )
+            elif reloaded_map:
+                self.reload_running_map()
+        elif reloaded_map:
+            self.reload_running_map()
+
+        env_zh = '真车' if env_norm == 'real' else 'Gazebo 仿真'
+        venue_zh = {'rmul': '3V3 场地', 'rmuc': '7V7 场地', 'custom': '自定义空间'}[venue_norm]
+        intent_zh = {'match': '匹配已有地图', 'mapping': '自己建图', 'direct': '不建图直跑'}[intent_norm]
+        summary = f'{env_zh} · {venue_zh} · {intent_zh}'
+        if intent_norm == 'match' and chosen_map_dir:
+            summary += f'（{Path(chosen_map_dir).name}）'
+        return {
+            'ok': True,
+            'summary': summary,
+            'env': env_norm,
+            'venue': venue_norm,
+            'intent': intent_norm,
+            'arena': get_nav_arena(),
+            'switches': get_nav_switches(),
+            'quick_params': get_quick_params(),
+            'sim_arena': get_sim_arena(),
+            'started': bool(start_res is not None),
+            'start_result': start_res,
+        }
+
     def start_stack(self, mode: str = 'gazebo', gui: bool = True, arena: str | None = None) -> dict:
         ensure_configs()
         logs_root = _get_logs_dir()
@@ -1520,8 +1774,8 @@ class RosV2Bridge:
 
             env = _apply_local_dds_env(os.environ.copy())
             is_gazebo = (mode != 'real')
-            locked = (not is_gazebo)
-            self._control_locked = locked
+            locked = False
+            self._control_locked = False
             auto_rec = get_auto_record()
             if is_gazebo:
                 if arena is not None and str(arena).strip():

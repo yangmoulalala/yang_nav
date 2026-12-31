@@ -261,7 +261,7 @@ def _build_launch(context):
     else:
         auto_record = auto_record_raw in ('1', 'true', 'yes')
     default_locked_arg = LaunchConfiguration('default_control_locked').perform(context).strip().lower()
-    default_locked = (default_locked_arg in ('1', 'true', 'yes')) if default_locked_arg != 'auto' else is_real
+    default_locked = (default_locked_arg in ('1', 'true', 'yes')) if default_locked_arg != 'auto' else False
     use_sim_time = is_gazebo or is_replay
 
     replay_bag_path: Path | None = None

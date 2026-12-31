@@ -71,7 +71,9 @@ def main() -> int:
             assert "terrain-canvas" in html and "patch-type" in html and "patch-list" in html
             assert "landmark-tools" not in html and "放置出发点" not in html and "参考点朝向" not in html
             assert "雷达与外参" not in html and "udev" not in html.lower()
-            print(f"[PASS] GET / -> 200 ({len(html)} chars, click-drag pose, mapping/save UI, 5-tab pure Chinese)")
+            assert "一键保存并导出地图" in html and "保存并去地形标注" in html
+            assert 'data-ql-env="real"' in html and 'data-ql-venue="rmul"' in html and 'data-ql-intent="mapping"' in html
+            print(f"[PASS] GET / -> 200 ({len(html)} chars, quick-launch wizard, click-drag pose, mapping/save UI, 5-tab pure Chinese)")
 
         # Static audit: verify EVERY onclick/onchange function in index.html exists in v2.js!
         import re, shutil
@@ -193,8 +195,11 @@ def main() -> int:
             })
             assert st_code == 200
             trev = tso_res["state"]["revision"]
-            st_code, texp_res = post_json("/api/terrain/export", {
-                "revision": trev, "output": "maps/custom/_smoke_unfamiliar_room",
+            st_code, texp_res = post_json("/api/terrain/save_and_export", {
+                "revision": trev,
+                "output": "maps/custom/_smoke_unfamiliar_room",
+                "save_output": "maps/custom/_smoke_unfamiliar_room/auto_terrain.surf.npz",
+                "auto_select": True,
             })
             assert st_code == 200 and texp_res.get("output") == "maps/custom/_smoke_unfamiliar_room"
             assert not (tmp_room / "auto_terrain_terrain").exists(), "Unexpected nested auto_terrain_terrain folder!"
@@ -204,6 +209,21 @@ def main() -> int:
             prior_after = read_pcd(tmp_room / "prior_low.pcd")
             assert len(prior_after) > 50 and float(prior_after[:, 2].min()) >= 0.075
             assert float(prior_after[:, 0].min()) < -0.5, "prior_low.pcd was not transformed by set_origin!"
+            # Verify quick_launch (start=False) across custom match / mapping / direct
+            st_code, ql_m = post_json("/api/v2/quick_launch", {
+                "env": "real", "venue": "custom", "intent": "mapping", "start": False,
+            })
+            assert st_code == 200 and ql_m["switches"]["use_prior_terrain_map"] is False
+            st_code, ql_match = post_json("/api/v2/quick_launch", {
+                "env": "real", "venue": "custom", "intent": "match",
+                "map_dir": "maps/custom/_smoke_unfamiliar_room", "start": False,
+            })
+            assert st_code == 200 and ql_match["switches"]["use_prior_terrain_map"] is True
+            assert ql_match["arena"]["name"].startswith("custom_")
+            # Verify terrain_overlay reports NO false-positive frame_mismatch!
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/terrain_overlay", timeout=5) as r:
+                ov_after = json.loads(r.read().decode("utf-8"))
+                assert ov_after.get("frame_mismatch") is False, f"False frame_mismatch: {ov_after.get('frame_mismatch_msg')}"
             # Verify select_map auto re-enables use_prior_terrain_map even if previously in pure-mapping mode
             post_json("/api/v2/mapping_mode", {"enabled": True})
             st_code, sel_res = post_json("/api/v2/select_map", {"map_dir": "maps/custom/_smoke_unfamiliar_room"})

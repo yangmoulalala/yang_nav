@@ -260,6 +260,11 @@ private:
   double fold_fault_elapsed_s_ = 0.0;
   double last_fold_fault_tick_s_ = -1.0;
   bool fold_fault_banned_tunnel_ = false;
+  int fold_fault_ticks_ = 0;
+
+  // Unified output slew-rate limiter (prevents 37 m/s^2 step jumps on ESCAPE_STUCK transitions)
+  Eigen::Vector2f last_cmd_vel_world_{0.f, 0.f};
+  double last_cmd_vel_s_ = -1.0;
 
   // Stuck watchdog state
   Eigen::Vector2f stuck_anchor_xy_{0.f, 0.f};

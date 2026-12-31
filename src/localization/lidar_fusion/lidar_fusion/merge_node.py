@@ -39,7 +39,7 @@ DTYPE = np.dtype([('x', np.float32), ('y', np.float32), ('z', np.float32),
 
 # 大点云在 best-effort 下会因 UDP 分片丢帧：ros_gz_bridge 发布端为 RELIABLE，
 # 这里订阅/发布都用 RELIABLE，深度 5 保证只积压最新几帧。
-QOS = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
+QOS = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE)
 
 
 class MissingParameter(RuntimeError):

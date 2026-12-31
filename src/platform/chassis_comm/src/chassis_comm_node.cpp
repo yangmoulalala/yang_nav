@@ -126,6 +126,7 @@ ChassisCommNode::~ChassisCommNode() {
 
 void ChassisCommNode::closeSerial() {
   if (serial_fd_ >= 0) {
+    ::tcflush(serial_fd_, TCIOFLUSH);
     ::close(serial_fd_);
     serial_fd_ = -1;
   }
@@ -142,7 +143,12 @@ void ChassisCommNode::openSerialIfNeeded() {
   has_reconnect_attempt_ = true;
 
   int fd = ::open(serial_port_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
-  if (fd < 0) return;
+  if (fd < 0) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                         "Failed to open chassis serial port %s (errno=%d)",
+                         serial_port_.c_str(), errno);
+    return;
+  }
 
   struct termios tty{};
   if (::tcgetattr(fd, &tty) == 0) {
@@ -151,9 +157,13 @@ void ChassisCommNode::openSerialIfNeeded() {
     ::cfsetispeed(&tty, spd);
     ::cfsetospeed(&tty, spd);
     tty.c_cflag |= (CLOCAL | CREAD);
+    tty.c_cflag &= ~CRTSCTS;
     tty.c_cc[VMIN] = 0;
     tty.c_cc[VTIME] = 0;
-    ::tcsetattr(fd, TCSANOW, &tty);
+    if (::tcsetattr(fd, TCSANOW, &tty) != 0) {
+      RCLCPP_WARN(get_logger(), "tcsetattr failed on %s (errno=%d)", serial_port_.c_str(), errno);
+    }
+    ::tcflush(fd, TCIOFLUSH);
   }
   serial_fd_ = fd;
   parser_.reset();

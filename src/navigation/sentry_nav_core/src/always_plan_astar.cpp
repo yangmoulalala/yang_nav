@@ -1,6 +1,7 @@
 #include "sentry_nav_core/always_plan_astar.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <queue>
@@ -691,9 +692,15 @@ bool AlwaysPlanAStar::runAStar(const Eigen::Vector2f& start_xy,
   int32_t best_reached = start_idx;
   float best_h = heur(sc, sr);
   int expanded = 0;
-  const int max_expansions = static_cast<int>(n);
+  const int max_expansions = std::min(static_cast<int>(n), 45000);
+  const auto astar_t0 = std::chrono::steady_clock::now();
 
   while (!open.empty() && expanded < max_expansions) {
+    if ((expanded & 2047) == 2047) {
+      const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - astar_t0).count();
+      if (elapsed_us > 8000) break;
+    }
     const Node cur = open.top();
     open.pop();
     if (isClosed(cur.idx)) continue;

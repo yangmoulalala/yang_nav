@@ -24,7 +24,7 @@ C++20 ROS 2 零拷贝组件（`chassis_comm::ChassisCommNode`），负责上位�
 - `vx, vy`（来自 `/cmd_vel.linear.x/y`）：`gimbal_nav` 雷达正前系平移速度（m/s）。
 - `wr`（来自 `/cmd_vel.angular.z`）：**底盘（`base_link`）旋转角速度**（rad/s，CCW 为正）。
 - `x, y`（来自 `/localization/odometry`）：己方视角场地系自定位当前坐标（m）。
-- 纯透传机制：收到新鲜 `/cmd_vel`（当前 `sentry_nav_core` 默认 50 Hz 发布）时立即发送一帧，不额外补发旧帧；仅当急停操控锁激活（`/chassis/pause_tx == true`，真车启动默认锁定）或节点退出/断线时暂停下行，由下位机 500 ms 离线保护处理。定位超时或 `fold_state == FAULT` 时导航层仍持续发显式零速，不暂停下行。
+- 纯透传机制：收到新鲜 `/cmd_vel`（当前 `sentry_nav_core` 默认 50 Hz 发布）时立即发送一帧，不额外补发旧帧；仅当显式开启急停操控锁（`/chassis/pause_tx == true`，真车启动默认不锁定，解锁由下位机控制）或节点退出/断线时暂停下行，由下位机 500 ms 离线保护处理。定位超时或 `fold_state == FAULT` 时导航层仍持续发显式零速，不暂停下行。
 
 ## 导航上行 `0xA4`（17 字节，小端 + CRC16/MODBUS，200 Hz 非阻塞轮询）
 

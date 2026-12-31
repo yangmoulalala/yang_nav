@@ -9,7 +9,7 @@
 ## 核心架构特性
 
 1. **单进程零拷贝 ROS 2 Jazzy 容器（`nav_bringup`）**：
-   - 将 `pnav_localizer`、`sentry_nav_core`、`chassis_comm` 与 `zlio` 全部装载进同一个 `component_container_mt`（启用 `use_intra_process_comms:=true`），真车模式（`mode:=real`）自动联动 `livox_ros_driver2`（从 `config/hardware.yaml` 同步 `host_ip / lidar_ip`），离线回放模式（`mode:=replay`）自动过滤旧 `/tf` 只回放原始传感器与底盘反馈；全链路通过 `config/fastdds_shm.xml` 强制纯共享内存（SHM）传输，零网络套接字隔离，根治赛场双网卡 DDS 断联并原生兼容 WSL2 `networkingMode=mirrored`。
+   - 将 `pnav_localizer`、`sentry_nav_core`、`chassis_comm` 与 `zlio` 全部装载进同一个 `component_container_mt`（启用 `use_intra_process_comms:=true`），真车模式（`mode:=real`）自动联动 `livox_ros_driver2`（从 `config/hardware.yaml` 同步 `host_ip / lidar_ip`），离线回放模式（`mode:=replay`）自动过滤旧 `/tf` 只回放原始传感器与底盘反馈；全链路通过 `config/fastdds_shm.xml` 强制 8 MiB 共享内存（SHM）+ 严格 `127.0.0.1` 回环 UDPv4 传输，既消除赛场双网卡/开机网卡就绪时序引起的 FastDDS `Host::id` 错配，又完全隔离外部网卡并兼容 WSL2 `networkingMode=mirrored`。真车默认不启用上位机操控锁（由下位机统一控制解锁）。
 2. **LIO 前端与匹配后端点云严格解耦**：
    - **ZLIO 前端绝不做高度过滤**（完整保留赛场高空屋顶与围墙结构，防止车群遮挡退化），内置物理速度/跳变熔断（`>5.0 m/s` 或按帧间隔缩放的瞬时跳变 `>0.40 m`，参数由 `config/navigation.yaml` 的 `zlio_guard` 下发）触发安全冷重启恢复，单包畸形点云仅丢弃告警不瘫痪前端。
    - **`pnav_localization`（零 GTSAM/PCL 依赖，纯 Eigen3+nanoflann+OpenMP）**：仅在先验匹配与后台 `auto_map` 阶段做场内低空对称带通（RMUL 默认 `0.08~0.50 m`，RMUC 可设 `1.00 m`），采用杠杆臂归一化 Partial-Rank Huber 点到面 ICP；实车 RMUL 包验证内点率 **99%，RMSE 3.6 cm**。后台同时以 10s 原子落盘双份点云：`prior_low.pcd`（低空匹配图）与 `map_full.pcd`（含地面与 250mm 洞顶的完整 3D 图，供非官方自定义场地地形标注与一键平地地形生成）；关闭先验（纯建图/无先验直跑）时自动解除官方地图 ROI 与高程锚定限制。
@@ -22,7 +22,7 @@
    - 下行 `0xA3`（24B @ 50Hz 事件驱动随 `/cmd_vel` 透传）：`gimbal_nav` 云台系平移速度 `(vx, vy)` + **底盘旋转角速度 `wr`（不控制云台）** + 显式 `yaw_mode`（`0=FREE_SPIN, 1=NAV_WR, 2=TUNNEL_DUCK`）+ `(self_x, self_y)`；由 STM32H723 本地 1kHz 投影解算四轮，消除 120 RPM 小陀螺串口延迟螺旋漂移。
    - 上行 `0xA4`（17B @ 200Hz）：`goal_valid` + `fold_state`（5 态折叠反馈）+ `yaw_enc` + `(goal_x, goal_y)`。
 5. **5 标签页响应式 WebUI（PC + 手机）与非官方场地测试闭环**：
-   - 概览与状态机拓扑（实时 SVG 状态机图 + 阻断定位 + 运行中地图热重载 `reload_map` 无需重启节点/Gazebo + 场景预设一键切换 `RMUL 竞赛 / RMUC 竞赛 / 自建场地实测 (2.0 m/s) / 无先验直跑纯建图 (2.0 m/s)` + 障碍高度/匹配高度/最高速度实时热调 + **分级实体先验障碍穿透清除开关 `allow_free_prior_ray_clear`**，自建场地自动开启以听实时扫描放行已搬走的纸箱/残影，同时绝不擦除悬崖、外边界与平地虚拟禁区）、定位与三色匹配叠加（灰/绿/红，无先验模式自动隐藏旧官方地图并居中自适应）、地图保存到 `maps/custom/<名称>/` 与一键自动生成平地地形/半场 180° 自动对称拼接、**WebUI 地形标注编辑器**（支持导入含地面 `map_full.pcd` 标注原点与虚拟洞/坡/禁行区并原地导出同步 `prior_low.pcd`，自动去地面点并热重载）、Gazebo 仿真场地切换（`rmul / rmuc / custom_room` 10×8m 陌生房间）、配置编辑、日志/诊断 ZIP 打包、**MCAP 录包一键离线回放**（自动识别断电缺 `metadata.yaml` 的分段包并自动补索引）与可视化评测报告直览。
+   - 总览「三步快速启动向导」（`真车实机 / Gazebo 仿真` × `3V3 / 7V7 / 自定义空间` × `匹配已有地图 / 自己建图 / 不建图直接运行`，对应原子接口 `/api/v2/quick_launch`）、建图后一键「保存并去地形标注」及地形标注页「一键保存并导出地图」（`/api/terrain/save_and_export`）闭环；同时保留折叠高级面板（SVG 状态机拓扑 + 运行中同图无跳变热重载 `reload_map` + 场景预设 + 障碍高度/匹配高度/最高速度实时热调 + **分级实体先验障碍穿透清除开关 `allow_free_prior_ray_clear`**，自建场地自动开启以听实时扫描放行已搬走的纸箱/残影，同时绝不擦除悬崖、外边界与平地虚拟禁区）、定位与三色匹配叠加（灰/绿/红，无先验模式自动隐藏旧官方地图并居中自适应）、地图保存到 `maps/custom/<名称>/` 与一键自动生成平地地形/半场 180° 自动对称拼接、**WebUI 地形标注编辑器**（支持导入含地面 `map_full.pcd` 标注原点与虚拟洞/坡/禁行区并原地导出同步 `prior_low.pcd`，自动去地面点并热重载）、Gazebo 仿真场地切换（`rmul / rmuc / custom_room` 10×8m 陌生房间）、配置编辑、日志/诊断 ZIP 打包、**MCAP 录包一键离线回放**（自动识别断电缺 `metadata.yaml` 的分段包并自动补索引）与可视化评测报告直览。
 
 ---
 

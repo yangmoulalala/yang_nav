@@ -84,7 +84,7 @@ private:
   bool continuous_match_correction_ = true;
   double spawn_x_ = 1.25, spawn_y_ = 1.25, spawn_yaw_ = 1.5708;
   double body_height_m_ = 0.05;  // True URDF gimbal_nav height above floor (m)
-  TerrainElevation terrain_elev_;
+  std::shared_ptr<const TerrainElevation> terrain_elev_ = std::make_shared<TerrainElevation>();
   double min_terrain_z_ = 0.0;
   double max_terrain_z_ = 0.0;
   double accum_window_s_ = 0.35;

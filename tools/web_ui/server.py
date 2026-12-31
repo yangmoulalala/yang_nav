@@ -50,6 +50,10 @@ _MAX_JSON_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
 class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
+
+
+_PRIOR_PREVIEW_CACHE: dict[str, tuple[tuple[int, int], list[list[float]]]] = {}
 
 
 def _finite_json(value):
@@ -104,8 +108,14 @@ class V2RequestHandler(BaseHTTPRequestHandler):
             return
 
     def read_json_body(self) -> dict:
-        n = int(self.headers.get('Content-Length', '0') or '0')
-        if n <= 0:
+        raw_len = (self.headers.get('Content-Length') or '0').strip()
+        try:
+            n = int(raw_len)
+        except ValueError as exc:
+            raise ValueError('Content-Length 请求头无效') from exc
+        if n < 0:
+            raise ValueError('Content-Length 不能为负数')
+        if n == 0:
             return {}
         if n > _MAX_JSON_BODY_BYTES:
             raise ValueError(f'请求体过大（超过 {_MAX_JSON_BODY_BYTES // (1024 * 1024)} MiB 限制）')
@@ -144,7 +154,11 @@ class V2RequestHandler(BaseHTTPRequestHandler):
             if route == '/api/v2/replay_bags':
                 return self.send_json(200, {'bags': list_replayable_bags()})
             if route == '/api/v2/diag_export':
-                sec = int((qs.get('seconds') or ['60'])[0])
+                raw_sec = (qs.get('seconds') or ['60'])[0]
+                try:
+                    sec = max(5, min(3600, int(raw_sec)))
+                except ValueError as exc:
+                    raise ValueError('seconds 参数必须是有效整数') from exc
                 return self.send_bytes(200, 'application/zip', export_diag_zip(sec), 'yang_nav_diag.zip')
             if route == '/api/v2/prior_preview':
                 arena = get_nav_arena()
@@ -155,13 +169,23 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                     if not p.is_file():
                         p = mdir / 'map.pcd'
                     if p.is_file() and _is_under_workspace(p):
-                        nav_terrain_src = str(WORKSPACE / 'src' / 'navigation' / 'nav_terrain')
-                        if nav_terrain_src not in sys.path:
-                            sys.path.insert(0, nav_terrain_src)
-                        from nav_terrain.point_cloud import read_pcd
-                        arr = read_pcd(p)
-                        step = max(1, len(arr) // 1800)
-                        pts = [[round(float(x), 3), round(float(y), 3)] for x, y in arr[::step, :2]]
+                        st = p.stat()
+                        pkey = str(p.resolve())
+                        psig = (int(st.st_mtime_ns), int(st.st_size))
+                        hit = _PRIOR_PREVIEW_CACHE.get(pkey)
+                        if hit is not None and hit[0] == psig:
+                            pts = hit[1]
+                        else:
+                            nav_terrain_src = str(WORKSPACE / 'src' / 'navigation' / 'nav_terrain')
+                            if nav_terrain_src not in sys.path:
+                                sys.path.insert(0, nav_terrain_src)
+                            from nav_terrain.point_cloud import read_pcd
+                            arr = read_pcd(p)
+                            step = max(1, len(arr) // 1800)
+                            pts = [[round(float(x), 3), round(float(y), 3)] for x, y in arr[::step, :2]]
+                            if len(_PRIOR_PREVIEW_CACHE) > 16:
+                                _PRIOR_PREVIEW_CACHE.clear()
+                            _PRIOR_PREVIEW_CACHE[pkey] = (psig, pts)
                 return self.send_json(200, {
                     'points': pts,
                     'length_m': arena['length_m'],
@@ -229,20 +253,35 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 res = self.ctx.terrain.action(op, body)
                 if isinstance(res, dict):
                     res['state'] = self.ctx.terrain.snapshot()
-                    if op == 'export' and res.get('output'):
+                    if op in ('export', 'save_and_export') and res.get('output'):
                         exported_dir = str(res['output']).strip()
                         cur_arena = get_nav_arena()
-                        # If the exported folder matches (or is inside) the active map, refresh config + hot-reload live nodes!
-                        if exported_dir == cur_arena.get('prior_map_dir') or (
+                        auto_select = strict_bool(body.get('auto_select', False), False, 'auto_select')
+                        if auto_select or exported_dir == cur_arena.get('prior_map_dir') or (
                             cur_arena.get('prior_map_dir') and exported_dir.startswith(cur_arena['prior_map_dir'] + '/')
                         ):
                             try:
                                 select_active_map(exported_dir)
+                                if auto_select and not get_nav_switches().get('use_prior_terrain_map', True):
+                                    self.ctx.bridge.apply_switches({
+                                        'use_prior_terrain_map': True,
+                                        'match_on_startup': True,
+                                        'continuous_match_correction': True,
+                                    })
                                 self.ctx.bridge.reload_running_map()
                                 res['reloaded_active_map'] = True
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                res['auto_select_warning'] = str(exc)
                 return self.send_json(200, res)
+            if route == '/api/v2/quick_launch':
+                return self.send_json(200, self.ctx.bridge.quick_launch(
+                    env_mode=str(body.get('env', 'real')),
+                    venue=str(body.get('venue', 'custom')),
+                    intent=str(body.get('intent', 'match')),
+                    map_dir=str(body.get('map_dir', '')),
+                    start=strict_bool(body.get('start', True), True, 'start'),
+                    gui=strict_bool(body.get('gui', True), True, 'gui'),
+                ))
             if route == '/api/v2/select_map':
                 sel_res = select_active_map(
                     str(body.get('map_dir', '')),

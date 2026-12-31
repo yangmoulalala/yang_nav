@@ -198,16 +198,190 @@ async function loadMapVisuals() {
   } catch (e) {}
 }
 
-async function loadSelectableMaps() {
+// ---- 极简三步快速启动向导状态 ----
+let qlState = {
+  env: 'real',       // 'real' | 'gazebo'
+  venue: 'custom',   // 'rmul' | 'rmuc' | 'custom'
+  intent: 'match',   // 'match' | 'mapping' | 'direct'
+  userTouched: false,
+};
+
+function renderQuickLaunch() {
+  document.querySelectorAll('[data-ql-env]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.qlEnv === qlState.env);
+  });
+  document.querySelectorAll('[data-ql-venue]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.qlVenue === qlState.venue);
+  });
+  document.querySelectorAll('[data-ql-intent]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.qlIntent === qlState.intent);
+  });
+  const pMatch = element('ql-panel-match');
+  const pMap = element('ql-panel-mapping');
+  const pDirect = element('ql-panel-direct');
+  if (pMatch) pMatch.hidden = qlState.intent !== 'match';
+  if (pMap) pMap.hidden = qlState.intent !== 'mapping';
+  if (pDirect) pDirect.hidden = qlState.intent !== 'direct';
+
+  const launchBtn = element('btn-ql-launch');
+  if (launchBtn) {
+    const running = !!(lastState && lastState.stack_running);
+    const envLabel = qlState.env === 'real' ? '真车' : 'Gazebo 仿真';
+    const intentVerb = qlState.intent === 'mapping' ? '开始建图' : (qlState.intent === 'direct' ? '直跑' : '启动');
+    launchBtn.textContent = running ? `应用并切换（${envLabel}）` : `${intentVerb}${envLabel}`;
+    launchBtn.className = qlState.intent === 'mapping' ? 'ok' : 'primary';
+  }
+  updateQuickMapHint();
+}
+
+function updateQuickMapHint() {
+  const hint = element('ql-map-hint');
+  const sel = element('active-map-select');
+  if (!hint || !sel) return;
+  if (!selectableMaps.length) {
+    hint.className = 'ql-hint warn';
+    hint.textContent = '暂无已保存地图，请先切换到「自己建图」或「不建图直接运行」。';
+    return;
+  }
+  const hasVenueMap = selectableMaps.some((m) => m.venue === qlState.venue);
+  if (!hasVenueMap && qlState.venue !== 'custom') {
+    const vName = qlState.venue === 'rmul' ? '3V3' : '7V7';
+    hint.className = 'ql-hint warn';
+    hint.textContent = `本地未检测到官方 ${vName} 地图，可从下拉框任选一幅已有地图，或改用「自己建图 / 不建图直接运行」。`;
+  } else {
+    const cur = selectableMaps.find((m) => m.map_dir === sel.value);
+    hint.className = 'ql-hint';
+    hint.textContent = cur && !cur.has_terrain ? '提示：此图尚未生成地形，启动时会自动生成或点「去地形标注」。' : '';
+  }
+}
+
+function setQlEnv(env) {
+  qlState.env = env === 'gazebo' ? 'gazebo' : 'real';
+  qlState.userTouched = true;
+  renderQuickLaunch();
+}
+
+function setQlVenue(venue) {
+  if (!['rmul', 'rmuc', 'custom'].includes(venue)) return;
+  qlState.venue = venue;
+  qlState.userTouched = true;
+  const sel = element('active-map-select');
+  if (sel && selectableMaps.length) {
+    const preferred = selectableMaps.find((m) => m.venue === venue && m.has_terrain)
+      || selectableMaps.find((m) => m.venue === venue);
+    if (preferred) sel.value = preferred.map_dir;
+  }
+  const simSel = element('sim-arena-select');
+  if (simSel) simSel.value = venue === 'custom' ? 'custom_room' : venue;
+  renderQuickLaunch();
+}
+
+function setQlIntent(intent) {
+  if (!['match', 'mapping', 'direct'].includes(intent)) return;
+  qlState.intent = intent;
+  qlState.userTouched = true;
+  renderQuickLaunch();
+}
+
+function onQuickMapSelectChange() {
+  const sel = element('active-map-select');
+  if (!sel) return;
+  const entry = selectableMaps.find((m) => m.map_dir === sel.value);
+  if (entry && entry.venue && ['rmul', 'rmuc', 'custom'].includes(entry.venue)) {
+    qlState.venue = entry.venue;
+    renderQuickLaunch();
+  } else {
+    updateQuickMapHint();
+  }
+}
+
+async function launchQuickProfile(startNow = true) {
+  const sel = element('active-map-select');
+  const mapDir = (qlState.intent === 'match' && sel) ? sel.value : '';
+  try {
+    const r = await apiPost('/api/v2/quick_launch', {
+      env: qlState.env,
+      venue: qlState.venue,
+      intent: qlState.intent,
+      map_dir: mapDir,
+      start: !!startNow,
+      gui: true,
+    });
+    await Promise.all([loadMapVisuals(), loadSelectableMaps(true)]);
+    const actionText = startNow ? (r.started ? '已启动' : '已实时切换') : '已应用配置';
+    message(`${actionText}：${r.summary}`);
+    pollState();
+  } catch (e) {
+    message(e.message, true);
+  }
+}
+
+function openActiveMapInTerrain() {
+  const sel = element('active-map-select');
+  const entry = sel ? selectableMaps.find((m) => m.map_dir === sel.value) : null;
+  const src = (entry && entry.edit_source) || (entry && entry.map_dir) || '';
+  if (!src) return message('当前没有可标注的地图，请先建图并保存', true);
+  document.dispatchEvent(new CustomEvent('terrain-map-source', { detail: { source: src, autoOpen: true } }));
+  switchTab('terrain');
+}
+
+async function saveAndAnnotateMap() {
+  const mappingPanel = element('ql-panel-mapping');
+  const nameInp = (mappingPanel && !mappingPanel.hidden) ? element('ql-map-name') : null;
+  const name = nameInp ? nameInp.value.trim() : '';
+  const saved = await saveCurrentMap(name, '');
+  if (!saved || !saved.map_dir) return;
+  message(`建图已保存到 ${saved.map_dir}，正在自动生成初始地形并打开「地形标注」…`, false, true);
+  const autoRes = await _runAutoTerrain(saved.map_dir);
+  const openSrc = (autoRes && autoRes.surf_npz) || saved.full_pcd_path || saved.pcd_path;
+  if (openSrc) {
+    document.dispatchEvent(new CustomEvent('terrain-map-source', { detail: { source: openSrc, autoOpen: true } }));
+    switchTab('terrain');
+  }
+}
+
+window.returnToOverviewWithMap = async function returnToOverviewWithMap(mapDir) {
+  await Promise.all([loadSelectableMaps(true), loadMapVisuals()]);
+  qlState.intent = 'match';
+  qlState.userTouched = true;
+  const sel = element('active-map-select');
+  const entry = selectableMaps.find((m) => m.map_dir === mapDir);
+  if (entry && entry.venue) qlState.venue = entry.venue;
+  if (sel && selectableMaps.some((m) => m.map_dir === mapDir)) {
+    sel.value = mapDir;
+  }
+  renderQuickLaunch();
+  switchTab('overview');
+  message(`已将 ${mapDir} 设为当前匹配地图，点击「启动」即可匹配运行！`);
+};
+
+async function loadSelectableMaps(syncToCurrent = false) {
   try {
     const res = await apiGet('/api/v2/maps_catalog');
     selectableMaps = res.maps || [];
     const cur = (res.current || {}).prior_map_dir || '';
     const sel = element('active-map-select');
     if (sel) {
+      const prev = sel.value;
       sel.replaceChildren(...selectableMaps.map((m) => new Option(m.label, m.map_dir)));
-      if (cur && selectableMaps.some((m) => m.map_dir === cur)) {
+      if (syncToCurrent && cur && selectableMaps.some((m) => m.map_dir === cur)) {
         sel.value = cur;
+      } else if (prev && selectableMaps.some((m) => m.map_dir === prev)) {
+        sel.value = prev;
+      } else if (cur && selectableMaps.some((m) => m.map_dir === cur)) {
+        sel.value = cur;
+      }
+    }
+    const tqSel = element('terrain-quick-map-select');
+    if (tqSel) {
+      const prev = tqSel.value;
+      const editable = selectableMaps.filter((m) => m.edit_source);
+      tqSel.replaceChildren(...editable.map((m) => new Option(m.label, m.edit_source)));
+      if (prev && editable.some((m) => m.edit_source === prev)) {
+        tqSel.value = prev;
+      } else if (cur) {
+        const curItem = editable.find((m) => m.map_dir === cur);
+        if (curItem) tqSel.value = curItem.edit_source;
       }
     }
     const autoSel = element('auto-terrain-map-select');
@@ -221,6 +395,7 @@ async function loadSelectableMaps() {
         autoSel.value = lastSavedMapDir;
       }
     }
+    updateQuickMapHint();
   } catch (e) {}
 }
 
@@ -676,16 +851,16 @@ function updateBlocker(state) {
 
   if (state.map_sync_mismatch) {
     bar.className = 'blocker-bar bad';
-    bar.textContent = '当前阻断诊断：运行中导航节点加载的地图与当前所选地图不一致（可能是旧版本节点未热重载），请点击「应用地图」或重启系统！';
+    bar.textContent = '当前阻断诊断：运行中导航节点加载的地图与当前所选地图不一致，请点击「切换此图」或重启系统！';
   } else if (terrainOverlay && terrainOverlay.frame_mismatch) {
     bar.className = 'blocker-bar bad';
     bar.textContent = `当前阻断诊断：${terrainOverlay.frame_mismatch_msg}`;
   } else if (!state.stack_running) {
     bar.className = 'blocker-bar warn';
-    bar.textContent = '当前阻断诊断：导航系统未运行。请点击右上角「启动 Gazebo 仿真」或「启动真车系统」。';
+    bar.textContent = '当前阻断诊断：导航系统未运行。请在上方「快速配置与启动」选好环境、场地与方式后点击启动。';
   } else if (state.control_locked || nav.emergency_locked) {
     bar.className = 'blocker-bar warn';
-    bar.textContent = '当前阻断诊断：紧急操控锁已开启，底盘下发已暂停（点击右上角按钮解锁即可行驶）。';
+    bar.textContent = '当前阻断诊断：紧急操控锁已开启，底盘下发已暂停（点击下方黄色「已锁定（点击解锁）」按钮即可恢复）。';
   } else if (lamps.sensor === 'red') {
     bar.className = 'blocker-bar bad';
     bar.textContent = '当前阻断诊断：雷达或惯导超过 1 秒无有效数据，请检查仿真环境或雷达供电与网线连接。';
@@ -743,12 +918,19 @@ async function pollState() {
     const navPos = nav.pos || {};
 
     const lockBtn = element('btn-lock');
-    if (st.control_locked) {
-      lockBtn.className = 'warn';
-      lockBtn.textContent = '已锁定（点击解锁）';
-    } else {
-      lockBtn.className = 'ok';
-      lockBtn.textContent = '已解锁（可行驶）';
+    if (lockBtn) {
+      const isLocked = !!(st.control_locked || nav.emergency_locked);
+      lockBtn.hidden = !isLocked;
+      if (isLocked) {
+        lockBtn.className = 'warn';
+        lockBtn.textContent = '已锁定（点击解锁）';
+      }
+    }
+    const arNow = st.arena || {};
+    if (arNow.prior_map_dir && terrainOverlay &&
+        (arNow.prior_map_dir !== terrainOverlay.prior_map_dir || arNow.terrain_file !== terrainOverlay.terrain_file)) {
+      loadMapVisuals();
+      loadSelectableMaps(true);
     }
 
     const sensorOk = lamps.sensor === 'green';
@@ -792,11 +974,29 @@ async function pollState() {
     element('loc-age').textContent = sensorOk ? `${Number(loc.sensor_age_s || 0).toFixed(2)} 秒` : '超时无数据';
     const amText = `低空 ${loc.auto_map_voxels || 0} / 全3D ${loc.auto_map_full_voxels || 0} 体素（已安全落盘 ${loc.auto_map_flushes || 0} 次）`;
     element('loc-automap').textContent = amText;
+    if (element('ql-mapping-voxels')) {
+      element('ql-mapping-voxels').textContent = `已扫 ${loc.auto_map_full_voxels || 0} 体素（低空 ${loc.auto_map_voxels || 0}）`;
+    }
     if (element('map-live-voxels')) element('map-live-voxels').textContent = amText;
     if (element('map-live-path') && loc.auto_map_path) element('map-live-path').textContent = loc.auto_map_path;
     element('match-summary').textContent = conf
       ? `内点率 ${(Number(lm.inlier_ratio || 0) * 100).toFixed(0)}% · 误差 ${Number(lm.rmse_m || 0).toFixed(3)} 米`
       : '等待低空匹配…';
+
+    if (!qlState.userTouched) {
+      const lbl = String(st.sim_mode_label || '');
+      if (lbl.includes('Gazebo')) qlState.env = 'gazebo';
+      else if (lbl.includes('真车')) qlState.env = 'real';
+      const ar = st.arena || {};
+      const pd = String(ar.prior_map_dir || '').toLowerCase();
+      if (pd.includes('/custom/') || pd.startsWith('maps/custom')) qlState.venue = 'custom';
+      else if (pd.includes('rmuc') || st.sim_arena === 'rmuc') qlState.venue = 'rmuc';
+      else if (pd.includes('rmul') || st.sim_arena === 'rmul') qlState.venue = 'rmul';
+      if (st.mapping_mode) qlState.intent = 'mapping';
+      else if (st.switches && st.switches.use_prior_terrain_map === false) qlState.intent = 'direct';
+      else qlState.intent = 'match';
+    }
+    renderQuickLaunch();
 
     const effSw = st.switches || loc.switches;
     if (effSw) {
@@ -1030,7 +1230,8 @@ async function applyPreset(preset) {
     const sel = element('active-map-select');
     const mapDir = (preset === 'custom_map_test' && sel) ? sel.value : '';
     const r = await apiPost('/api/v2/preset', { preset, map_dir: mapDir });
-    await Promise.all([loadMapVisuals(), loadSelectableMaps()]);
+    await Promise.all([loadMapVisuals(), loadSelectableMaps(true)]);
+    qlState.userTouched = false;
     const running = lastState && lastState.stack_running;
     const reloadHint = (running && r.reloaded_live) ? '，已实时热重载地图到运行中的定位与导航节点' : '';
     message(`已应用预设：${r.title}${reloadHint}`);
@@ -1137,6 +1338,8 @@ async function pushSwitches() {
 async function setMappingMode(enabled) {
   try {
     await apiPost('/api/v2/mapping_mode', { enabled: !!enabled });
+    qlState.intent = enabled ? 'mapping' : 'match';
+    renderQuickLaunch();
     message(enabled
       ? '已进入纯建图模式（关闭先验匹配，后台 5 cm 体素持续建图；完成后可一键保存到 maps/）'
       : '已恢复先验定位导航模式（仍保持后台同步建图）');
@@ -1228,7 +1431,10 @@ async function applySavedCustomMapPreset() {
   if (!lastSavedMapDir) return;
   try {
     const r = await apiPost('/api/v2/preset', { preset: 'custom_map_test', map_dir: lastSavedMapDir });
-    await Promise.all([loadMapVisuals(), loadSelectableMaps()]);
+    await Promise.all([loadMapVisuals(), loadSelectableMaps(true)]);
+    qlState.venue = 'custom';
+    qlState.intent = 'match';
+    renderQuickLaunch();
     const running = lastState && lastState.stack_running;
     message(`已切换到自定义地图 ${lastSavedMapDir} 并应用「${r.title}」` + (running ? '（已热重载到运行中节点）' : ''));
     switchTab('overview');
@@ -1239,7 +1445,8 @@ async function applySavedCustomMapPreset() {
 }
 
 async function quickSaveCurrentMap() {
-  await saveCurrentMap('', '');
+  const nameInp = element('ql-map-name');
+  await saveCurrentMap(nameInp ? nameInp.value.trim() : '', '');
 }
 
 onSubmit('save-map-form', async () => {
@@ -1249,7 +1456,7 @@ onSubmit('save-map-form', async () => {
 function openSavedMapInTerrain() {
   const src = lastSavedSurfNpz || lastSavedMapFullPcd || lastSavedMapPcd;
   if (!src) return;
-  document.dispatchEvent(new CustomEvent('terrain-map-source', { detail: src }));
+  document.dispatchEvent(new CustomEvent('terrain-map-source', { detail: { source: src, autoOpen: true } }));
   switchTab('terrain');
 }
 
@@ -1290,9 +1497,9 @@ async function commitPickedPose(x, y, yaw) {
   const rematch = element('sw-pick-rematch') ? element('sw-pick-rematch').checked : true;
   const isMapping = !!(lastState && lastState.mapping_mode);
   if (rematch && !isMapping) {
-    await locAction({ action: 'apply_pose', x, y, yaw });
+    // Only trigger_match (auto_apply=true) so a slightly off click never pollutes pose or cancels retry!
     await locAction({ action: 'trigger_match', x, y, yaw, auto_apply: true });
-    message(`已点选初值 (${x.toFixed(2)}, ${y.toFixed(2)}, ${deg}°) 并触发低空精匹配`);
+    message(`已以 (${x.toFixed(2)}, ${y.toFixed(2)}, ${deg}°) 为初值触发低空精匹配（绿灯将自动锁定）`);
   } else {
     await locAction({ action: 'apply_pose', x, y, yaw });
     message(`已直接应用点选位姿：(${x.toFixed(2)}, ${y.toFixed(2)}, ${deg}°)`);
@@ -1540,7 +1747,7 @@ bindPoseDragCanvas(element('match-canvas'), true);
 
 document.addEventListener('terrain-exported', () => {
   loadMapVisuals();
-  loadSelectableMaps();
+  loadSelectableMaps(true);
 });
 
 (async function init() {

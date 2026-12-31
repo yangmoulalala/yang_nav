@@ -645,6 +645,9 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     out.detail = "WebUI control lock active";
     last_tunnel_tick_s_ = -1.0;
     last_fold_fault_tick_s_ = -1.0;
+    fold_fault_ticks_ = 0;
+    last_cmd_vel_world_.setZero();
+    last_cmd_vel_s_ = now_s;
     slope_clear_since_s_ = -1.0;
     resetStuckState();
     syncTunnelTelemetry();
@@ -673,6 +676,9 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     last_replan_s_ = -1e9;
     last_tunnel_tick_s_ = -1.0;
     last_fold_fault_tick_s_ = -1.0;
+    fold_fault_ticks_ = 0;
+    last_cmd_vel_world_.setZero();
+    last_cmd_vel_s_ = now_s;
     slope_clear_since_s_ = -1.0;
     resetStuckState();
     syncTunnelTelemetry();
@@ -696,7 +702,16 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   // (never pause TX), hold current passage_mode under a lintel, and wait for recovery to UNFOLDED/FOLDED.
   // If FAULT persists past fold_fault_reroute_s while outside a tunnel we were trying to enter, ban that
   // tunnel and release TUNNEL_DUCK so recovery immediately takes an alternate route.
-  if (in.has_fold_state && in.fold_state == FOLD_FAULT) {
+  const bool raw_fold_fault = (in.has_fold_state && in.fold_state == FOLD_FAULT);
+  if (raw_fold_fault) {
+    ++fold_fault_ticks_;
+  } else {
+    fold_fault_ticks_ = 0;
+  }
+  // Debounce single-frame (<=40ms) slip-ring glitches in FREE_CRUISE; stay immediate when near/in tunnel!
+  const bool fold_fault_debounced =
+      raw_fold_fault && (passage_mode_ == PassageMode::TUNNEL_DUCK || fold_fault_ticks_ >= 3);
+  if (fold_fault_debounced) {
     const bool duck_fault = (passage_mode_ == PassageMode::TUNNEL_DUCK);
     const bool allow_corridor_override =
         (passage_mode_ == PassageMode::TUNNEL_DUCK || passage_mode_ == PassageMode::SLOPE_ALIGN);
@@ -750,6 +765,8 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
     }
     mppi_.resetWarmStart();
     resetStuckState();
+    last_cmd_vel_world_.setZero();
+    last_cmd_vel_s_ = now_s;
     last_tunnel_tick_s_ = -1.0;
     slope_clear_since_s_ = -1.0;
     syncTunnelTelemetry();
@@ -810,6 +827,8 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
       passage_mode_ = updatePassageMode(pos_xy, 0.0f, now_s);
       syncPassageOutputs(passage_mode_);
     }
+    last_cmd_vel_world_.setZero();
+    last_cmd_vel_s_ = now_s;
     out.nav_state = "IDLE";
     out.detail = !in.has_goal ? "waiting for goal_xy" : "ignoring non-finite goal_xy";
     syncTunnelTelemetry();
@@ -1010,12 +1029,17 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
       (passage_mode_ == PassageMode::TUNNEL_DUCK) && !tunnel_retreating_ && !fold_ready &&
       has_prior_terrain && terrain_.hasTunnelCells();
   float d_tunnel_gate = std::numeric_limits<float>::infinity();
+  float raw_lintel_dist = std::numeric_limits<float>::infinity();
   if (gate_tunnel_entry) {
     const float r_circ_gate = 0.5f * std::sqrt(2.0f) * cfg_.costmap.chassis_width_m;
     const float gate_standoff_m = r_circ_gate + std::max(0.0f, cfg_.tunnel_fold_gate_margin_m);
-    d_tunnel_gate = terrain_.distToTunnelLintel(pos_xy.x(), pos_xy.y()) - gate_standoff_m;
+    raw_lintel_dist = terrain_.distToTunnelLintel(pos_xy.x(), pos_xy.y());
+    d_tunnel_gate = raw_lintel_dist - gate_standoff_m;
   }
-  const bool hold_for_fold = gate_tunnel_entry && (d_tunnel_gate <= 0.05f);
+  // If already physically under the 250mm lintel and fold feedback drops briefly (e.g. serial reconnect),
+  // never lock brakes inside the tunnel; continue clearing out instead.
+  const bool already_under_lintel_offline = (raw_lintel_dist <= 0.10f) && !in.has_fold_state;
+  const bool hold_for_fold = gate_tunnel_entry && !already_under_lintel_offline && (d_tunnel_gate <= 0.05f);
 
   Eigen::Vector2f vel_world = Eigen::Vector2f::Zero();
   float wr_cmd = 0.0f;
@@ -1150,7 +1174,13 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
         escape_start_xy_ = pos_xy;
         escape_start_cl_ = cur_cl;
         escape_start_hard_cl_ = cur_hard_cl;
-        escape_speed_mps_ = std::min(1.0f, cfg_.stuck_escape_speed_mps * boost);
+        const float mode_vel_cap =
+            (passage_mode_ == PassageMode::TUNNEL_DUCK)
+                ? std::min(cfg_.mppi.max_vel_xy_mps, cfg_.mppi.tunnel_max_vel_mps)
+                : (passage_mode_ == PassageMode::SLOPE_ALIGN
+                       ? std::min(cfg_.mppi.max_vel_xy_mps, cfg_.mppi.slope_max_vel_mps)
+                       : cfg_.mppi.max_vel_xy_mps);
+        escape_speed_mps_ = std::min({1.0f, mode_vel_cap, cfg_.stuck_escape_speed_mps * boost});
         escape_until_s_ = now_s + cfg_.stuck_escape_duration_s;
         mppi_.resetWarmStart();
       }
@@ -1200,7 +1230,13 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   }
 
   if (now_s <= escape_until_s_) {
-    vel_world = escape_dir_ * escape_speed_mps_;
+    const float live_vel_cap =
+        (passage_mode_ == PassageMode::TUNNEL_DUCK)
+            ? std::min(cfg_.mppi.max_vel_xy_mps, cfg_.mppi.tunnel_max_vel_mps)
+            : (passage_mode_ == PassageMode::SLOPE_ALIGN
+                   ? std::min(cfg_.mppi.max_vel_xy_mps, cfg_.mppi.slope_max_vel_mps)
+                   : cfg_.mppi.max_vel_xy_mps);
+    vel_world = escape_dir_ * std::min(escape_speed_mps_, live_vel_cap);
     out.nav_state = "ESCAPE_STUCK";
     out.detail = tunnel_retreating_ ? "tunnel retreat ESDF footprint escape pulse"
                                     : "ESDF footprint escape pulse";
@@ -1274,6 +1310,22 @@ NavStepOutput NavEngine::step(const NavStepInput& in) {
   }  // end if (!hold_for_fold)
 
   syncTunnelTelemetry();
+
+  // 6b. Unified output speed cap (guarantees ESCAPE_STUCK and all modes strictly obey max_vel_xy_mps)
+  {
+    const float out_vel_cap =
+        (passage_mode_ == PassageMode::TUNNEL_DUCK)
+            ? std::min(cfg_.mppi.max_vel_xy_mps, cfg_.mppi.tunnel_max_vel_mps)
+            : (passage_mode_ == PassageMode::SLOPE_ALIGN
+                   ? std::min(cfg_.mppi.max_vel_xy_mps, cfg_.mppi.slope_max_vel_mps)
+                   : cfg_.mppi.max_vel_xy_mps);
+    const float vn = vel_world.norm();
+    if (vn > out_vel_cap && vn > 1e-6f) {
+      vel_world *= (out_vel_cap / vn);
+    }
+    last_cmd_vel_world_ = vel_world;
+    last_cmd_vel_s_ = now_s;
+  }
 
   // 7. Convert world-frame velocity -> gimbal_nav frame (STM32 locally rotates to 4 wheels at 1kHz!)
   const float cg = std::cos(-yaw_gimbal);

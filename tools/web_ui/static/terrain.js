@@ -73,6 +73,9 @@
   function controls() {
     element('terrain').setAttribute('aria-busy', String(busy));
     element('terrain-reload').disabled = busy;
+    for (const id of ['btn-terrain-save-export', 'btn-terrain-save-use', 'btn-terrain-quick-open']) {
+      if (element(id)) element(id).disabled = busy;
+    }
     for (const button of element('terrain').querySelectorAll('form button')) button.disabled = busy;
     for (const button of documentButtons) button.disabled = busy;
     const selected = selection.size;
@@ -117,7 +120,7 @@
     if (canvas.clientWidth === 0) { needsFit = true; return; }
     needsFit = false;
     const {width, height} = sizeCanvas();
-    const scale = Math.min((width - 24) / image.width, (height - 24) / image.height);
+    const scale = Math.max(0.05, Math.min((width - 24) / image.width, (height - 24) / image.height));
     view = {scale, x: (width - image.width * scale) / 2, y: (height - image.height * scale) / 2};
     draw();
   }
@@ -435,22 +438,34 @@
     }
     if (recenter || fresh) {
       originDraft = null;
-      const rawSrc = map.archive || map.source || '';
-      const parentDir = rawSrc.includes('/') ? rawSrc.slice(0, rawSrc.lastIndexOf('/')) : '';
-      const fileName = rawSrc.split('/').at(-1) || '';
-      const isCustomBundleFile =
-        map.frame === 'map' &&
-        parentDir.startsWith('maps/') &&
-        !['maps', 'maps/rmul', 'maps/rmuc', 'maps/field_models'].includes(parentDir) &&
-        /^(auto_terrain|annotation)\.surf\.npz$|^map_full\.pcd$/i.test(fileName);
-      if (isCustomBundleFile) {
-        element('terrain-save').elements.output.value = map.archive || `${parentDir}/auto_terrain.surf.npz`;
-        element('terrain-export').elements.output.value = parentDir;
-      } else {
-        const source = map.source.replace(/\.surf\.npz$|\.(pcd|stl|step|stp|npz)$/i, '');
-        const base = source.startsWith('maps/') ? source : `maps/${source.split('/').at(-1) || 'terrain'}`;
-        element('terrain-save').elements.output.value = map.archive || (map.directory ? `${base}/annotation.surf.npz` : `${base}.surf.npz`);
-        element('terrain-export').elements.output.value = map.directory ? base : `${base}_terrain`;
+      const originFormEl = element('terrain-origin-form');
+      if (originFormEl) {
+        originFormEl.elements.x.value = '0';
+        originFormEl.elements.y.value = '0';
+        originFormEl.elements.yaw_deg.value = '0';
+      }
+      if (fresh) {
+        const rawSrc = map.archive || map.source || '';
+        const parentDir = rawSrc.includes('/') ? rawSrc.slice(0, rawSrc.lastIndexOf('/')) : '';
+        const fileName = rawSrc.split('/').at(-1) || '';
+        const isCustomBundleFile =
+          map.frame === 'map' &&
+          parentDir.startsWith('maps/') &&
+          !['maps', 'maps/rmul', 'maps/rmuc', 'maps/field_models'].includes(parentDir) &&
+          /^(auto_terrain|annotation)\.surf\.npz$|^map_full\.pcd$|^prior_low\.pcd$/i.test(fileName);
+        if (isCustomBundleFile) {
+          element('terrain-save').elements.output.value = map.archive || `${parentDir}/annotation.surf.npz`;
+          element('terrain-export').elements.output.value = parentDir;
+        } else {
+          const source = map.source.replace(/\.surf\.npz$|\.(pcd|stl|step|stp|npz)$/i, '');
+          const base = source.startsWith('maps/') ? source : `maps/${source.split('/').at(-1) || 'terrain'}`;
+          element('terrain-save').elements.output.value = map.archive || (map.directory ? `${base}/annotation.surf.npz` : `${base}.surf.npz`);
+          element('terrain-export').elements.output.value = map.directory ? base : `${base}_terrain`;
+        }
+      }
+      const wfTitle = element('terrain-wf-target');
+      if (wfTitle) {
+        wfTitle.textContent = `当前编辑：${element('terrain-export').elements.output.value}`;
       }
       fit();
     }
@@ -482,7 +497,7 @@
   }
 
   async function run(operation, payload = {}, recenter = false) {
-    if (busy) return;
+    if (busy) return false;
     busy = true;
     controls();
     if (['open', 'reference'].includes(operation) && /\.st(?:ep|p)$/i.test(payload.source.trim())) {
@@ -500,8 +515,10 @@
       if (result.message) message(result.message);
       if (result.output || operation === 'save') await loadConfig();
       if (result.output) document.dispatchEvent(new CustomEvent('terrain-exported', {detail: result.output}));
+      return true;
     } catch (error) {
       message(error.message, true);
+      return false;
     } finally {
       busy = false;
       controls();
@@ -913,10 +930,21 @@
       previewStatus.textContent = error.message;
     }
   });
+  async function confirmDiscardIfDirty(frame = 'map') {
+    if (!state) {
+      try { state = await api('terrain'); } catch { return { proceed: true, discard: false }; }
+    }
+    if (state?.documents?.[frame]?.dirty === true) {
+      const ok = window.confirm('当前地形工程有未保存修改，确定放弃并打开新地图吗？');
+      return { proceed: ok, discard: ok };
+    }
+    return { proceed: true, discard: false };
+  }
+
   for (const button of documentButtons) {
     const frame = button.dataset.frame;
     button.addEventListener('click', () => { if (state?.active !== frame) run('switch', {frame}, true); });
-    onSubmit(`terrain-open-${frame}`, (form) => {
+    onSubmit(`terrain-open-${frame}`, async (form) => {
       const {source, offset_x, offset_y, offset_z, ...params} = Object.fromEntries(new FormData(form));
       let offset;
       if (frame === 'field' && /\.st(?:ep|p)$/i.test(source.trim())) {
@@ -926,7 +954,8 @@
           offset = coordinates.map(Number);
         }
       }
-      const discard = state?.documents[frame]?.dirty === true;
+      const { proceed, discard } = await confirmDiscardIfDirty(frame);
+      if (!proceed) return;
       run('open', {source, target: frame, discard, offset,
         params: Object.fromEntries(Object.entries(params).filter(([, value]) => value !== '').map(([key, value]) => [key, Number(value)]))}, true);
     });
@@ -953,15 +982,72 @@
   onSubmit('terrain-register', (form) => run('register', {guess: guessFields.map((name) => form.elements[name].valueAsNumber)}));
   onSubmit('patch-direction', (form) => run('annotate', {dir: form.elements.angle.valueAsNumber}));
   element('terrain-reload').addEventListener('click', () => run());
-  document.addEventListener('terrain-map-source', (event) => {
-    element('terrain-open-map').elements.source.value = event.detail;
-    pendingMapSource = true;
+  let pendingAutoOpen = false;
+  let lastExportedMapDir = '';
+
+  async function saveAndExportCurrent(autoReturnOverview = false) {
+    if (busy) return;
+    const expForm = element('terrain-export');
+    const saveForm = element('terrain-save');
+    if (!expForm || !saveForm) return;
+    const output = expForm.elements.output.value.trim();
+    const save_output = saveForm.elements.output.value.trim();
+    if (!output) return message('导出目录为空，请先打开一张地图', true);
+    const opts = Object.fromEntries(
+      [...new FormData(expForm)]
+        .filter(([k, v]) => k !== 'output' && v !== '')
+        .map(([k, v]) => [k, Number(v)])
+    );
+    const ok = await run('save_and_export', { output, save_output, auto_select: true, ...opts });
+    if (!ok) return;
+    lastExportedMapDir = output;
+    if (autoReturnOverview && typeof window.returnToOverviewWithMap === 'function') {
+      await window.returnToOverviewWithMap(output);
+    }
+  }
+
+  element('btn-terrain-save-export')?.addEventListener('click', () => saveAndExportCurrent(false));
+  element('btn-terrain-save-use')?.addEventListener('click', () => saveAndExportCurrent(true));
+
+  element('btn-terrain-quick-open')?.addEventListener('click', async () => {
+    if (busy) return;
+    const sel = element('terrain-quick-map-select');
+    const src = sel ? sel.value.trim() : '';
+    if (!src) return message('请先在下拉框中选择一幅地图', true);
+    const { proceed, discard } = await confirmDiscardIfDirty('map');
+    if (!proceed) return;
+    const mapForm = element('terrain-open-map');
+    if (mapForm) mapForm.elements.source.value = src;
+    run('open', { source: src, target: 'map', discard, params: {} }, true);
   });
-  document.addEventListener('nav-page', (event) => {
+
+  document.addEventListener('terrain-map-source', (event) => {
+    const detail = event.detail;
+    const src = typeof detail === 'string' ? detail : (detail && detail.source) || '';
+    const autoOpen = typeof detail === 'object' && detail !== null ? !!detail.autoOpen : true;
+    if (src && element('terrain-open-map')) {
+      element('terrain-open-map').elements.source.value = src;
+      pendingMapSource = true;
+      pendingAutoOpen = autoOpen;
+    }
+  });
+  document.addEventListener('nav-page', async (event) => {
     if (event.detail !== 'terrain') return;
-    if (pendingMapSource) run('switch', {frame: 'map'}, true);
-    else run();
-    pendingMapSource = false;
+    if (pendingMapSource) {
+      const src = element('terrain-open-map')?.elements.source.value.trim() || '';
+      const doOpen = pendingAutoOpen && !!src;
+      pendingMapSource = false;
+      pendingAutoOpen = false;
+      if (doOpen) {
+        const { proceed, discard } = await confirmDiscardIfDirty('map');
+        if (!proceed) { await run(); return; }
+        await run('open', { source: src, target: 'map', discard, params: {} }, true);
+      } else {
+        await run('switch', {frame: 'map'}, true);
+      }
+    } else {
+      await run();
+    }
   });
   if (location.hash === '#terrain') run();
 })();

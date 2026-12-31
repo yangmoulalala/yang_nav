@@ -396,6 +396,52 @@ class TerrainEditor:
         if document is None:
             raise ValueError('请先打开地形工程')
         project = document.project
+        if operation == 'save_and_export':
+            save_out = str(body.get('save_output', '') or '').strip()
+            exp_out = str(body.get('output', '') or '').strip()
+            if not exp_out:
+                raise ValueError('导出目录不能为空')
+            destination = map_output(exp_out)
+            if not save_out:
+                save_out = str((destination / 'annotation.surf.npz').relative_to(WORKSPACE))
+            archive_dst = workspace_path(save_out, '标注工程路径')
+            if not archive_dst.name.lower().endswith('.surf.npz'):
+                raise ValueError('工程文件名需要以 .surf.npz 结尾')
+            cfg = ExportConfig(direction_split_deg=number(body.get('direction_split_deg', 20), 1, 180, '方向拆分角'),
+                               speed_limits={key: int(number(body.get(key, default), 1, 100, '限速百分比'))
+                                             for key, default in (('tunnel', 35), ('slope', 60), ('undulation', 50))})
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix='.terrain_', dir=destination.parent) as temporary:
+                staging = Path(temporary) / 'terrain'
+                meta, zones = project.export(staging, cfg)
+                if map_output(exp_out) != destination:
+                    raise ValueError('导出路径已变更，请重新提交')
+                sources = [*self.documents.values()]
+                if self.map_reference:
+                    sources.append(self.map_reference)
+                exported_targets = {(destination / p.relative_to(staging)).resolve()
+                                    for p in staging.rglob('*') if p.is_file()}
+                prior_target = (destination / 'prior_low.pcd').resolve()
+                replaced_own_prior = False
+                for item in sources:
+                    src_res = item.source.resolve()
+                    if src_res in exported_targets:
+                        if item is document and src_res == prior_target:
+                            replaced_own_prior = True
+                        else:
+                            raise ValueError('导出文件不能覆盖已打开的地形来源或工程文件')
+                    if item.archive and item.archive.resolve() in exported_targets:
+                        raise ValueError('导出文件不能覆盖已打开的地形来源或工程文件')
+                publish_export(staging, destination)
+            if replaced_own_prior and isinstance(project.source_transform, dict):
+                project.source_transform = {'tx': 0.0, 'ty': 0.0, 'yaw_deg': 0.0}
+            project.save(archive_dst)
+            document.archive, document.dirty = archive_dst, False
+            return dict(
+                message=f'已保存标注并导出地图至 {destination.relative_to(WORKSPACE)}（{len(zones)} 个方向区域，{meta["blocked_cells"]} 格禁行）',
+                output=str(destination.relative_to(WORKSPACE)),
+                archive=str(archive_dst.relative_to(WORKSPACE)),
+            )
         if operation == 'save':
             destination = workspace_path(body.get('output'), '标注工程路径')
             if not destination.name.lower().endswith('.surf.npz'):
@@ -419,11 +465,20 @@ class TerrainEditor:
                     sources.append(self.map_reference)
                 exported_targets = {(destination / p.relative_to(staging)).resolve()
                                     for p in staging.rglob('*') if p.is_file()}
+                prior_target = (destination / 'prior_low.pcd').resolve()
+                replaced_own_prior = False
                 for item in sources:
-                    if item.source.resolve() in exported_targets or (
-                            item.archive and item.archive.resolve() in exported_targets):
+                    src_res = item.source.resolve()
+                    if src_res in exported_targets:
+                        if item is document and src_res == prior_target:
+                            replaced_own_prior = True
+                        else:
+                            raise ValueError('导出文件不能覆盖已打开的地形来源或工程文件')
+                    if item.archive and item.archive.resolve() in exported_targets:
                         raise ValueError('导出文件不能覆盖已打开的地形来源或工程文件')
                 publish_export(staging, destination)
+            if replaced_own_prior and isinstance(project.source_transform, dict):
+                project.source_transform = {'tx': 0.0, 'ty': 0.0, 'yaw_deg': 0.0}
             # Keep existing .surf.npz archive synchronized with exported edits (e.g. set_origin) so re-opening preserves them
             if document.archive is not None and document.dirty:
                 try:
