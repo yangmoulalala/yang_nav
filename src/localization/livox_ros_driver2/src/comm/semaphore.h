@@ -32,18 +32,19 @@ namespace livox_ros {
 
 class Semaphore {
  public:
-  explicit Semaphore(int count = 0) : count_(count) {
+  explicit Semaphore(int count = 0) : count_(count), stopped_(false) {
   }
   void Signal();
-  void Wait();
-  int GetCount() {
-    return count_;
-  }
+  bool Wait();
+  void Stop();
+  void Reset();
+  int GetCount();
 
  private:
   std::mutex mutex_;
   std::condition_variable cv_;
-  volatile int count_;
+  int count_;
+  bool stopped_;
 };
 
 } // namespace livox_ros

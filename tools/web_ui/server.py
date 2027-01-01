@@ -27,7 +27,6 @@ from .v2_bridge import (
     get_nav_arena,
     get_nav_switches,
     get_quick_params,
-    get_sim_arena,
     list_logs,
     list_replayable_bags,
     list_reports,
@@ -38,7 +37,6 @@ from .v2_bridge import (
     select_active_map,
     set_auto_record,
     set_nav_switches,
-    set_sim_arena,
     strict_bool,
 )
 
@@ -135,8 +133,6 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(200, self.ctx.bridge.state_snapshot())
             if route == '/api/v2/auto_record':
                 return self.send_json(200, {'auto_record': get_auto_record()})
-            if route == '/api/v2/sim_arena':
-                return self.send_json(200, {'sim_arena': get_sim_arena()})
             if route == '/api/v2/quick_params':
                 return self.send_json(200, get_quick_params())
             if route == '/api/v2/maps_catalog':
@@ -144,7 +140,7 @@ class V2RequestHandler(BaseHTTPRequestHandler):
             if route == '/api/v2/terrain_overlay':
                 return self.send_json(200, load_terrain_overlay())
             if route == '/api/v2/configs':
-                return self.send_json(200, {k: load_config_text(k) for k in ('hardware', 'navigation', 'sim', 'system')})
+                return self.send_json(200, {k: load_config_text(k) for k in ('hardware', 'navigation', 'system')})
             if route == '/api/v2/terrain_catalog':
                 return self.send_json(200, collect_terrain_catalog())
             if route == '/api/v2/reports':
@@ -275,12 +271,9 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(200, res)
             if route == '/api/v2/quick_launch':
                 return self.send_json(200, self.ctx.bridge.quick_launch(
-                    env_mode=str(body.get('env', 'real')),
-                    venue=str(body.get('venue', 'custom')),
                     intent=str(body.get('intent', 'match')),
                     map_dir=str(body.get('map_dir', '')),
                     start=strict_bool(body.get('start', True), True, 'start'),
-                    gui=strict_bool(body.get('gui', True), True, 'gui'),
                 ))
             if route == '/api/v2/select_map':
                 sel_res = select_active_map(
@@ -299,8 +292,6 @@ class V2RequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(200, sel_res)
             if route == '/api/v2/auto_record':
                 return self.send_json(200, set_auto_record(strict_bool(body.get('enabled', True), True, 'enabled')))
-            if route == '/api/v2/sim_arena':
-                return self.send_json(200, set_sim_arena(str(body.get('arena', ''))))
             if route == '/api/v2/switches':
                 return self.send_json(200, self.ctx.bridge.apply_switches(body))
             if route == '/api/v2/quick_params':
@@ -325,15 +316,7 @@ class V2RequestHandler(BaseHTTPRequestHandler):
             if route == '/api/v2/map/auto_terrain':
                 return self.send_json(200, auto_generate_terrain(str(body.get('map_dir', ''))))
             if route == '/api/v2/stack/start':
-                mode = str(body.get('mode', 'gazebo'))
-                if 'transport' in body and 'mode' not in body:
-                    mode = 'real' if str(body.get('transport')) == 'serial' else 'gazebo'
-                arena = body.get('arena')
-                return self.send_json(200, self.ctx.bridge.start_stack(
-                    mode=mode,
-                    gui=strict_bool(body.get('gui', True), True, 'gui'),
-                    arena=str(arena) if arena is not None else None,
-                ))
+                return self.send_json(200, self.ctx.bridge.start_stack())
             if route == '/api/v2/stack/replay':
                 return self.send_json(200, self.ctx.bridge.start_replay(
                     str(body.get('bag_path', '')),

@@ -32,6 +32,7 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
   const std::string hw_cfg = declare_parameter<std::string>("hardware_config", "config/hardware.yaml");
   transport_ = declare_parameter<std::string>("transport", "");
   serial_port_ = declare_parameter<std::string>("serial_port", "");
+  std::string proto_str = declare_parameter<std::string>("protocol", "");
 
   if (std::filesystem::exists(hw_cfg)) {
     try {
@@ -39,6 +40,7 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
       if (const auto ch = root["chassis"]) {
         if (transport_.empty()) transport_ = ch["transport"].as<std::string>("sim");
         if (serial_port_.empty()) serial_port_ = ch["serial_port"].as<std::string>("/dev/pnav_mcu");
+        if (proto_str.empty() && ch["protocol"]) proto_str = ch["protocol"].as<std::string>("v2");
         serial_baud_ = ch["serial_baud"].as<int>(921600);
         const double rx_to = ch["rx_timeout_s"].as<double>(rx_timeout_s_);
         if (std::isfinite(rx_to) && rx_to > 0.02) rx_timeout_s_ = rx_to;
@@ -52,6 +54,12 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
   }
   if (transport_.empty()) transport_ = "sim";
   if (serial_port_.empty()) serial_port_ = "/dev/pnav_mcu";
+  if (proto_str == "rmpp_v1" || proto_str == "v1") {
+    protocol_ = WireProtocol::RmppV1;
+  } else {
+    protocol_ = WireProtocol::V2;
+  }
+  parser_.setProtocol(protocol_);
 
   cmd_vel_sub_ = create_subscription<geometry_msgs::msg::Twist>(
       "/cmd_vel", 20, [this](const geometry_msgs::msg::Twist::ConstSharedPtr m) {
@@ -115,8 +123,8 @@ ChassisCommNode::ChassisCommNode(const rclcpp::NodeOptions& options) : Node("cha
   rx_timer_ = create_wall_timer(std::chrono::milliseconds(5), [this] { onRxTimer(); });       // 200 Hz
   status_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this] { publishStatusJson(); });
 
-  RCLCPP_INFO(get_logger(), "chassis_comm v2 pure-relay started (transport=%s, port=%s)",
-              transport_.c_str(), serial_port_.c_str());
+  RCLCPP_INFO(get_logger(), "chassis_comm pure-relay started (transport=%s, protocol=%s, port=%s)",
+              transport_.c_str(), wireProtocolName(protocol_), serial_port_.c_str());
 }
 
 ChassisCommNode::~ChassisCommNode() {
@@ -177,7 +185,7 @@ void ChassisCommNode::transmitDownlink(const DownlinkCmd& cmd) {
     return;
   }
 
-  const auto bytes = encodeDownlink(cmd);
+  const auto bytes = encodeDownlink(cmd, protocol_);
   if (bytes.empty()) return;
 
   std::lock_guard<std::mutex> slk(serial_mtx_);
@@ -255,7 +263,6 @@ void ChassisCommNode::onRxTimer() {
   }
 
   uint8_t buf[256];
-  ssize_t n = 0;
   std::vector<UplinkFeedback> frames;
   {
     std::lock_guard<std::mutex> slk(serial_mtx_);
@@ -276,18 +283,28 @@ void ChassisCommNode::onRxTimer() {
       return;
     }
     if (!(pfd.revents & POLLIN)) return;
-    n = ::read(serial_fd_, buf, sizeof(buf));
-    if (n < 0) {
-      if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) closeSerial();
-      return;
+    // Drain queued USB-CDC URBs in a bounded non-blocking loop so bursts never lag behind the newest frame.
+    constexpr int kMaxReadsPerTick = 8;
+    for (int iter = 0; iter < kMaxReadsPerTick; ++iter) {
+      const ssize_t n = ::read(serial_fd_, buf, sizeof(buf));
+      if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+        RCLCPP_WARN(get_logger(), "Serial RX error (errno=%d); closing port for reconnect", errno);
+        closeSerial();
+        return;
+      }
+      if (n == 0) {
+        if (iter == 0) {
+          // Non-blocking poll(POLLIN) + read()==0 indicates EOF/disconnect on USB-CDC or PTY peer.
+          RCLCPP_WARN(get_logger(), "Serial RX EOF; closing port for reconnect");
+          closeSerial();
+          return;
+        }
+        break;
+      }
+      auto parsed = parser_.feed(buf, static_cast<size_t>(n));
+      frames.insert(frames.end(), parsed.begin(), parsed.end());
     }
-    if (n == 0) {
-      // Non-blocking poll(POLLIN) + read()==0 indicates EOF/disconnect on USB-CDC or PTY peer.
-      RCLCPP_WARN(get_logger(), "Serial RX EOF; closing port for reconnect");
-      closeSerial();
-      return;
-    }
-    frames = parser_.feed(buf, static_cast<size_t>(n));
   }
   for (auto fb : frames) {
     // MCU feeds back zero-calibrated gimbal yaw encoder; apply sign convention and normalize to [-pi, pi].
@@ -296,6 +313,20 @@ void ChassisCommNode::onRxTimer() {
                    std::cos(encoder_sign_ * fb.yaw_enc_rad)));
     {
       std::lock_guard<std::mutex> lk(mtx_);
+      if (protocol_ == WireProtocol::RmppV1) {
+        // Upstream rmpp_v1 15B 0xA4 omits fold_state; track transition locally from yaw_mode.
+        const double dt = (last_sim_t_ > 0.0 && t >= last_sim_t_) ? std::min(0.05, t - last_sim_t_) : 0.005;
+        last_sim_t_ = t;
+        constexpr float kV1FoldDurationS = 0.40f;
+        const float step = static_cast<float>(dt) / kV1FoldDurationS;
+        if (latest_cmd_.yaw_mode == WIRE_TUNNEL_DUCK) {
+          sim_fold_progress_ = std::min(1.0f, sim_fold_progress_ + step);
+          fb.fold_state = (sim_fold_progress_ >= 1.0f) ? WIRE_FOLD_FOLDED : WIRE_FOLD_FOLDING;
+        } else {
+          sim_fold_progress_ = std::max(0.0f, sim_fold_progress_ - step);
+          fb.fold_state = (sim_fold_progress_ <= 0.0f) ? WIRE_FOLD_UNFOLDED : WIRE_FOLD_UNFOLDING;
+        }
+      }
       latest_fb_ = fb;
       ++rx_frames_;
       has_rx_ = true;
@@ -342,6 +373,7 @@ void ChassisCommNode::publishStatusJson() {
   auto safeF = [](float v) { return std::isfinite(v) ? v : 0.0f; };
   os << "{"
      << "\"transport\":\"" << transport_ << "\","
+     << "\"protocol\":\"" << wireProtocolName(protocol_) << "\","
      << "\"port\":\"" << serial_port_ << "\","
      << "\"online\":" << (online ? "true" : "false") << ","
      << "\"pause_tx\":" << (pause_tx_for_lock_ ? "true" : "false") << ","

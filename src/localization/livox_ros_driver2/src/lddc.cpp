@@ -77,7 +77,9 @@ void Lddc::DistributePointCloudData(void) {
     return;
   }
   
-  lds_->pcd_semaphore_.Wait();
+  if (!lds_->pcd_semaphore_.Wait() || lds_->IsRequestExit()) {
+    return;
+  }
   for (uint32_t i = 0; i < lds_->lidar_count_; i++) {
     uint32_t lidar_id = i;
     LidarDevice *lidar = &lds_->lidars_[lidar_id];
@@ -99,7 +101,9 @@ void Lddc::DistributeImuData(void) {
     return;
   }
   
-  lds_->imu_semaphore_.Wait();
+  if (!lds_->imu_semaphore_.Wait() || lds_->IsRequestExit()) {
+    return;
+  }
   for (uint32_t i = 0; i < lds_->lidar_count_; i++) {
     uint32_t lidar_id = i;
     LidarDevice *lidar = &lds_->lidars_[lidar_id];
@@ -143,7 +147,7 @@ void Lddc::PrepareExit(void) {
 }
 
 void Lddc::PublishPointcloud2(LidarDataQueue *queue, uint8_t index) {
-  while(!QueueIsEmpty(queue)) {
+  while (!lds_->IsRequestExit() && !QueueIsEmpty(queue)) {
     StoragePacket pkg;
     QueuePop(queue, &pkg);
     if (pkg.points.empty()) {
@@ -159,7 +163,7 @@ void Lddc::PublishPointcloud2(LidarDataQueue *queue, uint8_t index) {
 }
 
 void Lddc::PublishCustomPointcloud(LidarDataQueue *queue, uint8_t index) {
-  while(!QueueIsEmpty(queue)) {
+  while (!lds_->IsRequestExit() && !QueueIsEmpty(queue)) {
     StoragePacket pkg;
     QueuePop(queue, &pkg);
     if (pkg.points.empty()) {

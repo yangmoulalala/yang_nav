@@ -41,6 +41,7 @@ C++20 ROS 2 零拷贝组件（`chassis_comm::ChassisCommNode`），负责上位�
   - `3 = UNFOLDING`（展开中，不可进洞）
   - `4 = FAULT`（故障，下位机强制停底盘，不可进洞）
 - `yaw`（`float32`，rad）：下位机已校准零位的大 yaw 相对底盘编码器实测角（底盘 `+X` 到雷达 `+X`，CCW 为正；经 `encoder_yaw_sign` 方向校验并归一化至 `[-π, π]` 后发布至 `/chassis/big_yaw`）。
+- 协议参数 `protocol`（默认 `v2`）：真车 `rmpp` 与 SimMaster `tunnel_sentry` 均使用 `v2`（24 字节 `0xA3` + 17 字节 `0xA4`）；仅需兼容历史 15 字节 `0xA4` 旧固件时才设为 `rmpp_v1`。
 
 ## ROS 话题汇总
 

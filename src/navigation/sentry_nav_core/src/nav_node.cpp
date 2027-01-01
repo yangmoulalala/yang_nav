@@ -363,6 +363,8 @@ void NavNode::onFoldState(const std_msgs::msg::UInt8::ConstSharedPtr msg) {
 void NavNode::onGoalValid(const std_msgs::msg::Bool::ConstSharedPtr msg) {
   if (msg->data) return;
   std::lock_guard<std::mutex> lk(mtx_);
+  has_last_mcu_goal_ = false;
+  mcu_goal_suppressed_ = false;
   if (goal_source_ == GoalSource::MCU) {
     has_goal_ = false;
     goal_source_ = GoalSource::NONE;
@@ -371,10 +373,22 @@ void NavNode::onGoalValid(const std_msgs::msg::Bool::ConstSharedPtr msg) {
 
 void NavNode::onGoalPoint(const geometry_msgs::msg::PointStamped::ConstSharedPtr msg) {
   if (!std::isfinite(msg->point.x) || !std::isfinite(msg->point.y)) return;
+  const Eigen::Vector2f incoming(static_cast<float>(msg->point.x), static_cast<float>(msg->point.y));
   std::lock_guard<std::mutex> lk(mtx_);
-  goal_xy_ = Eigen::Vector2f(static_cast<float>(msg->point.x), static_cast<float>(msg->point.y));
-  has_goal_ = true;
-  goal_source_ = GoalSource::MCU;
+  const bool changed = !has_last_mcu_goal_ || (incoming - last_mcu_goal_xy_).norm() > 1e-3f;
+  last_mcu_goal_xy_ = incoming;
+  has_last_mcu_goal_ = true;
+  if (changed) {
+    // Any fresh MCU goal (startup, 0->1 goal_valid edge, or new coordinates) immediately takes control.
+    mcu_goal_suppressed_ = false;
+    goal_xy_ = incoming;
+    has_goal_ = true;
+    goal_source_ = GoalSource::MCU;
+  } else if (!mcu_goal_suppressed_ && goal_source_ != GoalSource::WEBUI) {
+    goal_xy_ = incoming;
+    has_goal_ = true;
+    goal_source_ = GoalSource::MCU;
+  }
 }
 
 void NavNode::onCommandJson(const std_msgs::msg::String::ConstSharedPtr msg) {
@@ -389,11 +403,13 @@ void NavNode::onCommandJson(const std_msgs::msg::String::ConstSharedPtr msg) {
       goal_xy_ = Eigen::Vector2f(static_cast<float>(gx), static_cast<float>(gy));
       has_goal_ = true;
       goal_source_ = GoalSource::WEBUI;
+      mcu_goal_suppressed_ = has_last_mcu_goal_;
     }
   } else if (action == "clear_goal") {
     std::lock_guard<std::mutex> lk(mtx_);
     has_goal_ = false;
     goal_source_ = GoalSource::NONE;
+    mcu_goal_suppressed_ = has_last_mcu_goal_;
   } else if (action == "set_lock") {
     bool locked = true;
     if (extractJsonBool(js, "locked", locked)) {
@@ -486,6 +502,7 @@ void NavNode::reloadMapFromConfig() {
     std::lock_guard<std::mutex> lk(mtx_);
     has_goal_ = false;
     goal_source_ = GoalSource::NONE;
+    mcu_goal_suppressed_ = has_last_mcu_goal_;
     if (new_odom_timeout > 0.0) odom_timeout_s_ = new_odom_timeout;
     if (new_fold_timeout > 0.0) fold_state_timeout_s_ = new_fold_timeout;
   }

@@ -30,6 +30,7 @@ add_library(pnav_localization_core STATIC
   src/pcd_io.cpp
   src/lowband_matcher.cpp
   src/auto_mapper.cpp
+  src/mid_match_relocalizer.cpp
 )
 set_target_properties(pnav_localization_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(pnav_localization_core PUBLIC

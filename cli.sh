@@ -38,9 +38,14 @@ case "$cmd" in
   build)
     ensure_configs
     source_ros
+    build_filter=()
+    if [ "$#" -eq 0 ]; then
+      build_filter=(--packages-ignore backend offline_mapping_optimizer sentry_gazebo)
+    fi
     MAKEFLAGS="${MAKEFLAGS:--j4}" CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-4}" \
       colcon build --base-paths src \
       --symlink-install --parallel-workers 2 \
+      "${build_filter[@]}" \
       --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "$@"
     ;;
   test)
@@ -63,11 +68,6 @@ case "$cmd" in
     ensure_configs
     source_ros
     exec ros2 launch nav_bringup navigation.launch.py "$@"
-    ;;
-  run-gazebo)
-    ensure_configs
-    source_ros
-    exec ros2 launch nav_bringup navigation.launch.py mode:=gazebo launch_gazebo:=true gui:=true "$@"
     ;;
   run-replay)
     ensure_configs
@@ -96,7 +96,6 @@ Usage: bash cli.sh <command> [args...]
   test [--fast|--full]  Run regression suite & unit tests
   run-web               Start 5-tab responsive WebUI workbench
   run-nav               Start unified single-process ROS 2 navigation stack
-  run-gazebo            Start Gazebo 3D physics simulation (arena:=rmul|rmuc|custom_room)
   run-replay <bag_dir>  Replay recorded MCAP bag through live ZLIO + localizer + nav core
   status                Show branch, configs, and running processes
 USAGE

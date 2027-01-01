@@ -11,9 +11,15 @@ import math
 import xml.etree.ElementTree as ET
 
 
-def gimbal_description(source, yaw_offset=0.0):
+def gimbal_description(source, yaw_offset=0.0, mid360_extrinsic=None, mid360_imu_xyz=None):
     if not math.isfinite(yaw_offset):
         raise ValueError('gimbal yaw offset must be finite')
+    if mid360_extrinsic is not None:
+        if len(mid360_extrinsic) != 6 or not all(math.isfinite(v) for v in mid360_extrinsic):
+            raise ValueError('mid360_extrinsic must be 6 finite floats [x, y, z, roll_deg, pitch_deg, yaw_deg]')
+    if mid360_imu_xyz is not None:
+        if len(mid360_imu_xyz) != 3 or not all(math.isfinite(v) for v in mid360_imu_xyz):
+            raise ValueError('mid360_imu_xyz must be 3 finite floats [x, y, z]')
     robot = ET.fromstring(source)
     yaw = robot.find("joint[@name='yaw_joint']")
     if yaw is None or yaw.find('parent').get('link') != 'base_link':
@@ -50,7 +56,20 @@ def gimbal_description(source, yaw_offset=0.0):
         if link.get('name') in reachable:
             result.append(copy.deepcopy(link))
     for joint in selected:
-        result.append(copy.deepcopy(joint))
+        jc = copy.deepcopy(joint)
+        jname = jc.get('name')
+        if jname == 'mid360_joint' and mid360_extrinsic is not None:
+            ex_x, ex_y, ex_z, ex_r, ex_p, ex_yaw = mid360_extrinsic
+            jc.find('parent').set('link', 'gimbal_nav')
+            origin = jc.find('origin')
+            origin.set('xyz', ' '.join(format(v, '.15g') for v in (ex_x, ex_y, ex_z)))
+            origin.set('rpy', ' '.join(
+                format(math.radians(v), '.15g') for v in (ex_r, ex_p, ex_yaw)
+            ))
+        elif jname == 'mid360_imu_joint' and mid360_imu_xyz is not None:
+            origin = jc.find('origin')
+            origin.set('xyz', ' '.join(format(v, '.15g') for v in mid360_imu_xyz))
+        result.append(jc)
     return ET.tostring(result, encoding='unicode')
 
 
@@ -58,9 +77,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('urdf')
     parser.add_argument('--yaw-offset', type=float, default=0.0)
+    parser.add_argument('--mid360-extrinsic', type=float, nargs=6, default=None,
+                        metavar=('X', 'Y', 'Z', 'ROLL_DEG', 'PITCH_DEG', 'YAW_DEG'))
+    parser.add_argument('--mid360-imu-xyz', type=float, nargs=3, default=None,
+                        metavar=('X', 'Y', 'Z'))
     args = parser.parse_args()
     with open(args.urdf) as stream:
-        print(gimbal_description(stream.read(), args.yaw_offset))
+        print(gimbal_description(
+            stream.read(),
+            args.yaw_offset,
+            mid360_extrinsic=args.mid360_extrinsic,
+            mid360_imu_xyz=args.mid360_imu_xyz,
+        ))
 
 
 if __name__ == '__main__':

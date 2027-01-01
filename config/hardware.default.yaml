@@ -15,8 +15,10 @@ lidar:
       lidar_ip: "192.168.10.145"
       frame_id: mid360_link
       imu_frame_id: mid360_imu_link
-      # 相对云台水平正前中心系 gimbal_nav 的 6-DOF 外参 [x, y, z, roll_deg, pitch_deg, yaw_deg]（URDF 为单一几何真源）
+      # 相对云台水平正前中心系 gimbal_nav 的 6-DOF 外参 [x, y, z, roll_deg, pitch_deg, yaw_deg]
       extrinsic_gimbal_from_lidar: [0.0558, -0.1636, 0.1366, -15.0, 0.0, 180.0]
+      # MID-360 内置 IMU 相对 mid360_link 的出厂平移偏置 [x, y, z] (m)
+      imu_in_lidar_xyz: [0.011, 0.02329, -0.04412]
     - name: unitree_l2
       enabled: false
       host_ip: "192.168.10.50"
@@ -25,8 +27,9 @@ lidar:
       extrinsic_gimbal_from_lidar: [-0.0426, 0.1761, 0.1625, -90.0, 22.5, 0.0]
 
 chassis:
-  transport: sim                  # sim | pty | serial_cdc（真车 STM32H723 USB-CDC）
-  serial_port: /dev/pnav_mcu      # 推荐绑定 udev 别名，防止 USB-CDC 串口号随机变化
+  transport: serial_cdc           # serial_cdc（STM32H723 USB-CDC 串口，真车与 SimMaster 完全一致）
+  protocol: v2                    # v2 (24B 0xA3 / 17B 0xA4 含 fold_state，与 rmpp/lib/minipc 一致) | rmpp_v1 (旧版 15B 兼容)
+  serial_port: /dev/pnav_mcu      # 推荐绑定 udev / SimMaster 固定软链（指向 CDC2 导航口）
   serial_baud: 921600             # USB-CDC 忽略物理波特率，PTY/UART 时使用
   tx_rate_hz: 50.0                # 串口下行参考频率 (Hz)（与 50Hz /cmd_vel 事件驱动下行一致）
   rx_timeout_s: 0.2               # 上行编码器/目标失联判定阈值 (s)

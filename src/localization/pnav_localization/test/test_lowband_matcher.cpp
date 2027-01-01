@@ -7,6 +7,7 @@
 
 #include "pnav_localization/auto_mapper.hpp"
 #include "pnav_localization/lowband_matcher.hpp"
+#include "pnav_localization/mid_match_relocalizer.hpp"
 #include "pnav_localization/pcd_io.hpp"
 #include "pnav_localization/terrain_elevation.hpp"
 
@@ -460,4 +461,256 @@ TEST(LowBandMatcherTest, TerrainElevationAndHighlandZOverrideMatchOnElevatedDeck
     EXPECT_NEAR(elev.groundZAt(4.44, 7.37, 0.0), 0.30, 0.04);
     EXPECT_GT(elev.maxPassableZ(), 0.50);
   }
+}
+
+TEST(TerrainElevationTest, GroundZNeverReturnsObstacleTopHeightAndScalesSearchRadius) {
+  // Synthetic 0.025m resolution grid with a 0.60m-wide solid OBSTACLE block storing roof height 2.70m,
+  // surrounded by passable FLAT ground at z=0.115m. At 0.025m res, block center is 0.30m (12 cells)
+  // from passable ground — old hardcoded kSearchRad=6 (0.15m) fell through and returned 2.70m!
+  const auto tmp_bin = std::filesystem::temp_directory_path() / "pnav_test_obs_ground_z.bin";
+  {
+    const uint32_t w = 200, h = 200;
+    const float res_m = 0.025f;
+    std::vector<uint8_t> labels(static_cast<size_t>(w) * h, 0);
+    std::vector<uint8_t> triggers(static_cast<size_t>(w) * h, 0);
+    std::vector<float> z_ground(static_cast<size_t>(w) * h, 0.115f);
+    // 24x24 obstacle pillar (0.60m x 0.60m) with roof height 2.70m
+    for (uint32_t r = 40; r < 64; ++r) {
+      for (uint32_t c = 40; c < 64; ++c) {
+        const size_t idx = static_cast<size_t>(r) * w + c;
+        labels[idx] = 1;  // OBSTACLE
+        z_ground[idx] = 2.70f;
+      }
+    }
+    // Huge 100x100 obstacle region (2.5m x 2.5m): center is >1.0m from any passable cell -> must return fallback_z!
+    for (uint32_t r = 90; r < 190; ++r) {
+      for (uint32_t c = 90; c < 190; ++c) {
+        const size_t idx = static_cast<size_t>(r) * w + c;
+        labels[idx] = 1;
+        z_ground[idx] = 2.70f;
+      }
+    }
+    std::ofstream ofs(tmp_bin, std::ios::binary);
+    ofs.write("PNAVTRN2", 8);
+    const uint32_t ver = 2;
+    ofs.write(reinterpret_cast<const char*>(&ver), 4);
+    ofs.write(reinterpret_cast<const char*>(&w), 4);
+    ofs.write(reinterpret_cast<const char*>(&h), 4);
+    ofs.write(reinterpret_cast<const char*>(&res_m), 4);
+    const float ox = 0.0f, oy = 0.0f, tm = 1.0f;
+    ofs.write(reinterpret_cast<const char*>(&ox), 4);
+    ofs.write(reinterpret_cast<const char*>(&oy), 4);
+    ofs.write(reinterpret_cast<const char*>(&tm), 4);
+    ofs.write(reinterpret_cast<const char*>(labels.data()), static_cast<std::streamsize>(labels.size()));
+    ofs.write(reinterpret_cast<const char*>(triggers.data()), static_cast<std::streamsize>(triggers.size()));
+    ofs.write(reinterpret_cast<const char*>(z_ground.data()),
+              static_cast<std::streamsize>(z_ground.size() * sizeof(float)));
+  }
+
+  TerrainElevation elev;
+  std::string err;
+  ASSERT_TRUE(elev.loadBin(tmp_bin.string(), &err)) << err;
+  // Center of 0.60m pillar (cell 52,52 -> 1.31m, 1.31m): 0.30m from passable -> must find 0.115m, NOT 2.70m!
+  EXPECT_NEAR(elev.groundZAt(1.31, 1.31, 0.25), 0.115, 1e-4);
+  // Deep center of 2.5m obstacle (cell 140,140 -> 3.51m, 3.51m): >1.0m from passable -> must return fallback_z (0.25), NEVER 2.70m!
+  EXPECT_NEAR(elev.groundZAt(3.51, 3.51, 0.25), 0.25, 1e-4);
+  std::filesystem::remove(tmp_bin);
+
+  // Also verify on real RMUC terrain.bin across a dense grid: groundZAt must NEVER exceed maxPassableZ!
+  const std::string rmuc_bin = "maps/rmuc/RMUC2027_V1.0.0_terrain/terrain.bin";
+  if (std::filesystem::exists(rmuc_bin)) {
+    TerrainElevation rmuc;
+    ASSERT_TRUE(rmuc.loadBin(rmuc_bin, &err)) << err;
+    for (double x = 0.0; x <= 28.0; x += 0.35) {
+      for (double y = 0.0; y <= 15.0; y += 0.35) {
+        const double gz = rmuc.groundZAt(x, y, rmuc.minPassableZ());
+        EXPECT_LE(gz, rmuc.maxPassableZ() + 1e-4)
+            << "groundZAt returned obstacle roof height at (" << x << ", " << y << ")";
+        EXPECT_GE(gz, rmuc.minPassableZ() - 1e-4);
+      }
+    }
+  }
+}
+
+TEST(LowBandMatcherTest, PerPointMultiElevationBandMatchesSimultaneousLowAndStepWalls) {
+  // Multi-elevation RMUC-like terrain:
+  //   Left half  (x < 6.0):  FLAT z_ground = 0.115m, with tall outer wall up to z=1.90m (prior only keeps [0.195..0.615])
+  //   Right half (x >= 6.0): STEP_L1 z_ground = 0.45m, with step walls [0.53..0.95]
+  // Robot stands on STEP_L1 at (7.5, 4.0, z=0.50m) with match_z_max_m=0.50m.
+  // Old global-slab refineLocal used [0.45+0.08, 0.45+0.50] = [0.53, 0.95], which:
+  //   - stripped low-ground walls in [0.195, 0.53]
+  //   - kept unmatched tall outer wall slices in [0.615, 0.95] as false outliers!
+  // Symmetric per-point localBandAt keeps BOTH tiers cleanly and rejects the tall outer wall!
+  const auto tmp_bin = std::filesystem::temp_directory_path() / "pnav_test_per_point_band.bin";
+  {
+    const uint32_t w = 140, h = 90;
+    const float res_m = 0.10f;
+    std::vector<uint8_t> labels(static_cast<size_t>(w) * h, 0);
+    std::vector<uint8_t> triggers(static_cast<size_t>(w) * h, 0);
+    std::vector<float> z_ground(static_cast<size_t>(w) * h, 0.115f);
+    for (uint32_t r = 0; r < h; ++r) {
+      for (uint32_t c = 60; c < w; ++c) {
+        labels[static_cast<size_t>(r) * w + c] = 3;  // STEP_L1
+        z_ground[static_cast<size_t>(r) * w + c] = 0.45f;
+      }
+    }
+    std::ofstream ofs(tmp_bin, std::ios::binary);
+    ofs.write("PNAVTRN2", 8);
+    const uint32_t ver = 2;
+    ofs.write(reinterpret_cast<const char*>(&ver), 4);
+    ofs.write(reinterpret_cast<const char*>(&w), 4);
+    ofs.write(reinterpret_cast<const char*>(&h), 4);
+    ofs.write(reinterpret_cast<const char*>(&res_m), 4);
+    const float ox = 0.0f, oy = 0.0f, tm = 1.0f;
+    ofs.write(reinterpret_cast<const char*>(&ox), 4);
+    ofs.write(reinterpret_cast<const char*>(&oy), 4);
+    ofs.write(reinterpret_cast<const char*>(&tm), 4);
+    ofs.write(reinterpret_cast<const char*>(labels.data()), static_cast<std::streamsize>(labels.size()));
+    ofs.write(reinterpret_cast<const char*>(triggers.data()), static_cast<std::streamsize>(triggers.size()));
+    ofs.write(reinterpret_cast<const char*>(z_ground.data()),
+              static_cast<std::streamsize>(z_ground.size() * sizeof(float)));
+  }
+
+  TerrainElevation elev;
+  std::string err;
+  ASSERT_TRUE(elev.loadBin(tmp_bin.string(), &err)) << err;
+
+  PointList full_world_walls;
+  auto addWall = [&](float x0, float y0, float x1, float y1, float z0, float z1) {
+    const float len = std::hypot(x1 - x0, y1 - y0);
+    const int steps = std::max(2, static_cast<int>(len / 0.06f));
+    for (int i = 0; i <= steps; ++i) {
+      const float t = static_cast<float>(i) / steps;
+      const float x = x0 + t * (x1 - x0);
+      const float y = y0 + t * (y1 - y0);
+      for (float z = z0; z <= z1; z += 0.05f) {
+        full_world_walls.emplace_back(x, y, z);
+      }
+    }
+  };
+  // Tall low-ground outer walls (x < 6.0): z up to 1.80m (above gz_low+0.50=0.615m -> prior strips >0.615m!)
+  addWall(2.0f, 1.0f, 5.5f, 1.0f, 0.22f, 1.80f);
+  addWall(2.0f, 7.0f, 5.5f, 7.0f, 0.22f, 1.80f);
+  addWall(2.0f, 1.0f, 2.0f, 7.0f, 0.22f, 1.80f);
+  // Elevated step_l1 walls (x >= 6.0): z in [0.55, 0.92]
+  addWall(6.5f, 1.0f, 11.5f, 1.0f, 0.55f, 0.92f);
+  addWall(6.5f, 7.0f, 11.5f, 7.0f, 0.55f, 0.92f);
+  addWall(11.5f, 1.0f, 11.5f, 7.0f, 0.55f, 0.92f);
+  addWall(8.5f, 3.0f, 8.5f, 5.0f, 0.55f, 0.92f);
+
+  LowBandMatcher matcher;
+  MatcherConfig cfg;
+  cfg.match_z_min_m = 0.08f;
+  cfg.match_z_max_m = 0.50f;
+  cfg.search_radius_m = 3.0f;
+  matcher.setConfig(cfg);
+  matcher.setTerrainElevation(&elev);
+  ASSERT_TRUE(matcher.loadPriorCloud(full_world_walls, 0.195f, 0.95f));
+
+  // Robot stands on elevated STEP_L1 at (7.5, 4.0, 0.50, yaw=0.15)
+  const Eigen::Isometry3d T_true = [&]() {
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.linear() = Eigen::AngleAxisd(0.15, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    T.translation() = Eigen::Vector3d(7.5, 4.0, 0.50);
+    return T;
+  }();
+  const Eigen::Isometry3d T_inv = T_true.inverse();
+  PointList scan;
+  for (const auto& pw : full_world_walls) {
+    scan.push_back((T_inv * pw.cast<double>()).cast<float>());
+  }
+  // Inject floor sheets on BOTH tiers
+  for (float x = 2.5f; x <= 11.0f; x += 0.30f) {
+    for (float y = 1.5f; y <= 6.5f; y += 0.30f) {
+      const float fz = (x < 6.0f) ? 0.115f : 0.45f;
+      scan.push_back((T_inv * Eigen::Vector3d(x, y, fz)).cast<float>());
+    }
+  }
+
+  Eigen::Isometry3d init = T_true;
+  init.translation().x() += 0.12;
+  init.translation().y() -= 0.10;
+  const MatchResult res = matcher.refineLocal(scan, init, -1.0, 0.53f, 0.95f);
+  EXPECT_EQ(res.confidence, MatchConfidence::GREEN) << res.summary;
+  EXPECT_GT(res.inlier_ratio, 0.92) << res.summary;
+  EXPECT_LT((res.pose_map.translation().head<2>() - T_true.translation().head<2>()).norm(), 0.05);
+
+  // Cross-tier global matchAroundHint: hint is placed on the LOWER tier (x=5.4, z=0.165) with +95 deg yaw error,
+  // while the robot is actually on STEP_L1 (x=7.5, z=0.50)!
+  Eigen::Isometry3d cross_hint = Eigen::Isometry3d::Identity();
+  cross_hint.linear() = Eigen::AngleAxisd(0.15 + 95.0 * M_PI / 180.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  cross_hint.translation() = Eigen::Vector3d(5.4, 4.3, 0.115 + 0.05);
+  const MatchResult gres = matcher.matchAroundHint(scan, cross_hint, /*full_yaw_sweep=*/true);
+  EXPECT_EQ(gres.confidence, MatchConfidence::GREEN) << gres.summary;
+  EXPECT_LT((gres.pose_map.translation().head<2>() - T_true.translation().head<2>()).norm(), 0.08);
+  EXPECT_NEAR(gres.pose_map.translation().z(), 0.50, 0.08);
+
+  std::filesystem::remove(tmp_bin);
+}
+
+TEST(MidMatchRelocalizerTest, DisabledNeverTriggersAndEnabledHandlesEpochSustainedCooldownAndPause) {
+  MidMatchRelocConfig cfg;
+  cfg.enabled = false;
+  cfg.degraded_trigger_s = 3.0;
+  cfg.min_consecutive_red = 4;
+  cfg.cooldown_s = 6.0;
+  cfg.search_radius_m = 4.0;
+
+  MidMatchRelocalizer reloc(cfg);
+  std::string reason;
+
+  // 1. OFF: epoch reset + sustained RED must NEVER trigger
+  reloc.onEpochReset(1.0);
+  for (int i = 0; i < 12; ++i) {
+    reloc.onSoftMatchObservation(1.0 + 0.5 * i, /*is_red=*/true, /*has_prior=*/true, /*paused=*/false);
+    EXPECT_FALSE(reloc.consumeTrigger(1.0 + 0.5 * i, &reason));
+  }
+  EXPECT_EQ(reloc.triggerCount(), 0u);
+  EXPECT_EQ(reloc.consecutiveRedCount(), 0);
+
+  // 2. Enable -> epoch reset triggers once, then cooldown blocks re-trigger for 6s
+  reloc.setEnabled(true);
+  EXPECT_FALSE(reloc.consumeTrigger(10.0, &reason));
+  reloc.onEpochReset(10.0);
+  EXPECT_TRUE(reloc.consumeTrigger(10.2, &reason));
+  EXPECT_EQ(reason, "epoch_reset");
+  EXPECT_EQ(reloc.triggerCount(), 1u);
+  // Immediately requesting again inside cooldown must not trigger
+  reloc.onEpochReset(11.0);
+  EXPECT_FALSE(reloc.consumeTrigger(12.0, &reason));
+  // After cooldown expires, pending epoch reset fires
+  EXPECT_TRUE(reloc.consumeTrigger(16.5, &reason));
+  EXPECT_EQ(reason, "epoch_reset");
+
+  // 3. Sustained RED triggers only once both min_consecutive_red AND degraded_trigger_s are met
+  for (int i = 0; i < 6; ++i) {
+    const double t = 25.0 + 0.5 * i;  // elapsed 0.0..2.5s (< 3.0s)
+    reloc.onSoftMatchObservation(t, true, true, false);
+    EXPECT_FALSE(reloc.consumeTrigger(t, &reason));
+  }
+  reloc.onSoftMatchObservation(28.0, true, true, false);  // elapsed 3.0s, count 7 >= 4
+  EXPECT_TRUE(reloc.consumeTrigger(28.0, &reason));
+  EXPECT_EQ(reason, "sustained_divergence");
+
+  // 4. Healthy GREEN/YELLOW observation resets divergence buildup
+  reloc.onSoftMatchObservation(36.0, true, true, false);
+  reloc.onSoftMatchObservation(38.0, true, true, false);
+  reloc.onSoftMatchObservation(39.0, /*is_red=*/false, true, false);
+  EXPECT_EQ(reloc.consecutiveRedCount(), 0);
+  reloc.onSoftMatchObservation(40.0, true, true, false);
+  EXPECT_FALSE(reloc.consumeTrigger(40.0, &reason));
+
+  // 5. Pause (TUNNEL_DUCK) clears divergence & blocks epoch reset triggers
+  reloc.setPaused(true);
+  reloc.onEpochReset(50.0);
+  reloc.onSoftMatchObservation(55.0, true, true, true);
+  EXPECT_FALSE(reloc.consumeTrigger(55.0, &reason));
+  reloc.setPaused(false);
+  EXPECT_FALSE(reloc.consumeTrigger(56.0, &reason));
+
+  // 6. Toggling OFF immediately wipes pending divergence so re-enabling starts clean
+  reloc.onEpochReset(70.0);
+  reloc.setEnabled(false);
+  reloc.setEnabled(true);
+  EXPECT_FALSE(reloc.consumeTrigger(71.0, &reason));
 }

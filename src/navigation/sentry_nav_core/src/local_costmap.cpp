@@ -1449,55 +1449,47 @@ void LocalCostmap::clearAllTacticalZones() {
   tactical_mask_.clearAll();
 }
 
+LocalCostmap::CostView LocalCostmap::makeCostView(bool ignore_dynamic) const {
+  CostView cv;
+  cv.width = width_;
+  cv.height = height_;
+  cv.ignore_dynamic = ignore_dynamic;
+  cv.uses_prior = last_use_prior_;
+  cv.has_confirmed_prior_clear = has_confirmed_prior_clear_;
+  cv.has_tactical = (tactical_mask_.activeLayerCount() > 0);
+  cv.unknown_cell_cost = cfg_.unknown_cell_cost;
+  cv.no_go_soft_cost = cfg_.no_go_soft_cost;
+  cv.dyn_pen = last_use_prior_
+                   ? std::max(cfg_.dynamic_block_cost, 320.0f)
+                   : std::max(cfg_.dynamic_block_cost, 650.0f);
+  const float half_w = 0.5f * cfg_.chassis_width_m;
+  const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.chassis_width_m;
+  cv.half_w_plus_004 = half_w + 0.04f;
+  cv.inv_half_w = 1.0f / std::max(0.05f, half_w);
+  cv.r_circ_plus_006 = r_circ + 0.06f;
+  cv.inv_spin_span = 1.0f / std::max(0.05f, cv.r_circ_plus_006 - half_w);
+  cv.inflation_radius_m = cfg_.inflation_radius_m;
+  cv.inv_infl_span = 1.0f / std::max(0.05f, cfg_.inflation_radius_m - half_w);
+  cv.unknown_mask = unknown_mask_.data();
+  cv.soft_nogo = soft_nogo_.data();
+  cv.tunnel_mask = tunnel_mask_.data();
+  cv.tunnel_body_mask = tunnel_body_mask_.data();
+  cv.static_base_occ = static_base_occ_.data();
+  cv.confirmed_prior_cleared = confirmed_prior_cleared_.data();
+  cv.hard_safety_occ = hard_safety_occ_.data();
+  cv.dyn_occ = dyn_occ_.data();
+  cv.fused_occ = fused_occ_.data();
+  cv.eff_static_esdf = has_confirmed_prior_clear_ ? planning_static_esdf_.data() : static_signed_esdf_.data();
+  cv.signed_esdf = signed_esdf_.data();
+  cv.hard_safety_esdf = hard_safety_esdf_.data();
+  cv.tactical = &tactical_mask_;
+  return cv;
+}
+
 float LocalCostmap::cellTraversalCost(int col, int row, bool ignore_dynamic) const {
   if (col < 0 || col >= width_ || row < 0 || row >= height_) return cfg_.unknown_cell_cost;
   const size_t idx = static_cast<size_t>(row) * width_ + col;
-  float cost = 1.0f;
-  if (unknown_mask_[idx]) cost += cfg_.unknown_cell_cost;
-  if (soft_nogo_[idx]) cost += cfg_.no_go_soft_cost;
-  cost += tactical_mask_.cellSoftCost(col, row);
-
-  // Global planning respects static_base_occ_ & static_signed_esdf_ (or planning_static_esdf_ when
-  // tiered physical prior ray-clearing has confirmed a moved physical obstacle in custom venues):
-  // single-frame near-field tunnel drift ray-clearing NEVER punches holes in prior walls/forbidden zones!
-  // Inside actual TERRAIN_TUNNEL cells, skip dynamic obstacle avoidance so narrow tunnels never reroute/stall on jitter.
-  const bool in_tunnel_body = (tunnel_body_mask_[idx] != 0);
-  const bool eff_static_occ = (static_base_occ_[idx] != 0) &&
-                              (!has_confirmed_prior_clear_ || confirmed_prior_cleared_[idx] == 0);
-  const float eff_static_esdf = has_confirmed_prior_clear_ ? planning_static_esdf_[idx] : static_signed_esdf_[idx];
-  const float d = (ignore_dynamic || in_tunnel_body)
-                      ? eff_static_esdf
-                      : std::min(eff_static_esdf, signed_esdf_[idx]);
-  const float half_w = 0.5f * cfg_.chassis_width_m;
-  const float r_circ = 0.5f * std::sqrt(2.0f) * cfg_.chassis_width_m;  // 0.420m spinning circle in FREE_CRUISE
-  if (!ignore_dynamic && !in_tunnel_body && dyn_occ_[idx]) {
-    // In no-prior emergency mode, LiDAR front-surface cells ARE solid walls (1-2 cells thin):
-    // give wall-grade soft penalty (>= 650) so A* always routes around long walls instead of punching through!
-    const float dyn_pen = last_use_prior_
-                              ? std::max(cfg_.dynamic_block_cost, 320.0f)
-                              : std::max(cfg_.dynamic_block_cost, 650.0f);
-    cost += dyn_pen + std::max(0.0f, -d) * 300.0f;
-  }
-  if (eff_static_occ) {
-    // High soft cost (not infinity!) so A* never punches through static walls/cliffs/forbidden zones,
-    // yet NEVER aborts if start itself is inside!
-    cost += 5000.0f + std::max(0.0f, -eff_static_esdf) * 4000.0f;
-    if (hard_safety_occ_[idx]) {
-      cost += 2000.0f + std::max(0.0f, -hard_safety_esdf_[idx]) * 4000.0f;
-    }
-  } else if (d < half_w + 0.04f) {
-    // Tighter than aligned chassis half-width (e.g. near wall or narrow slot): heavy penalty unless needed
-    cost += (tunnel_mask_[idx] ? 35.0f : 120.0f) * (half_w + 0.04f - d) / std::max(0.05f, half_w);
-  } else if (!tunnel_mask_[idx] && d < r_circ + 0.06f) {
-    // Non-tunnel FREE_CRUISE spin-envelope alignment: steer A* away from <0.96m gaps that spinning MPPI rejects!
-    const float t = (r_circ + 0.06f - d) / std::max(0.05f, r_circ + 0.06f - half_w);
-    cost += 45.0f * t * t;
-  } else if (d < cfg_.inflation_radius_m) {
-    const float t = (cfg_.inflation_radius_m - d) / std::max(0.05f, cfg_.inflation_radius_m - half_w);
-    // Keep gentle centering inside narrow 0.80m tunnels without adding ~7m fake detour length!
-    cost += (tunnel_mask_[idx] ? 1.5f : 6.0f) * t * t;
-  }
-  return cost;
+  return makeCostView(ignore_dynamic).cellCost(col, row, idx);
 }
 
 }  // namespace sentry_nav_core

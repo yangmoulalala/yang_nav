@@ -59,7 +59,11 @@ void PubHandler::Uninit() {
 }
 
 void PubHandler::RequestExit() {
-  is_quit_.store(true);
+  {
+    std::lock_guard<std::mutex> lock(packet_mutex_);
+    is_quit_.store(true);
+  }
+  packet_condition_.notify_all();
 }
 
 void PubHandler::SetPointCloudConfig(const double publish_freq) {
@@ -67,6 +71,7 @@ void PubHandler::SetPointCloudConfig(const double publish_freq) {
   publish_interval_tolerance_ = publish_interval_ - kNsTolerantFrameTimeDeviation;
   publish_interval_ms_ = publish_interval_ / kRatioOfMsToNs;
   if (!point_process_thread_) {
+    is_quit_.store(false);
     point_process_thread_ = std::make_shared<std::thread>(&PubHandler::RawDataProcess, this);
   }
   return;
@@ -232,8 +237,10 @@ void PubHandler::RawDataProcess() {
     {
       std::unique_lock<std::mutex> lock(packet_mutex_);
       if (raw_packet_queue_.empty()) {
-        packet_condition_.wait_for(lock, std::chrono::milliseconds(500));
-        if (raw_packet_queue_.empty()) {
+        packet_condition_.wait_for(
+            lock, std::chrono::milliseconds(500),
+            [this] { return !raw_packet_queue_.empty() || is_quit_.load(); });
+        if (is_quit_.load() || raw_packet_queue_.empty()) {
           continue;
         }
       }

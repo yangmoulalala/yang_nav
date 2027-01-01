@@ -3,11 +3,12 @@
 #   - 3v3 (rmul_2027, 8x12m)：己方视角左下角（补给区转角）为 (0,0,0)，+X 沿 8m 短边指向己方右翼，+Y 沿 12m 长边指向敌方。
 #   - 7v7 (rmuc_2027, 28x16m)：己方视角右下角为 (0,0,0)，+X 沿 28m 长边指向敌方，+Y 沿 16m 短边指向己方左翼。
 
-# ---- 三个正交布尔功能开关 ----
+# ---- 四个正交布尔功能开关 ----
 switches:
   use_prior_terrain_map: true     # 是否加载离线 2.5D 先验地形与静态拓扑
   match_on_startup: true          # 是否开局执行场内低空点云匹配
   continuous_match_correction: true  # 是否在局中后台 1-2Hz 执行温和软拉回
+  mid_match_relocalization: false  # 是否在局中定位发散/ZLIO重置后自动触发全局重定位（完全解耦，可随时开关）
 
 # ---- 场地与出生偏移 ----
 arena:

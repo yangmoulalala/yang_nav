@@ -330,15 +330,19 @@ def write_prior_low_pcd_from_pcd(
         cc = np.floor((pts[:, 0] - ox) / res).astype(np.int64)
         rr = np.floor((pts[:, 1] - oy) / res).astype(np.int64)
         inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
-        # Base ground reference per point: local passable ground elevation if known, else modal z_floor.
+        # Base ground reference per cell: exact passable ground elevation on passable cells,
+        # and nearest-passable elevation on OBSTACLE/UNKNOWN cells so multi-elevation walls
+        # keep lower wall slices down to local_ground + rel_min instead of global modal z_floor.
+        passable_2d = np.isin(
+            lab, [FLAT, SLOPE, TUNNEL, STEP_L1, STEP_L2, FLY_SLOPE, UNDULATION]
+        ) & np.isfinite(elev)
+        z_ground_2d = np.full((h, w), z_floor, dtype=np.float64)
+        if passable_2d.any():
+            _, (ir, ic) = ndimage.distance_transform_edt(~passable_2d, return_indices=True)
+            z_ground_2d = elev[ir, ic]
         z_ref = np.full(len(pts), z_floor, dtype=np.float64)
         if inb.any():
-            ri, ci = rr[inb], cc[inb]
-            passable_set = np.isin(lab[ri, ci], [FLAT, SLOPE, TUNNEL, STEP_L1, STEP_L2, FLY_SLOPE, UNDULATION])
-            loc_z = elev[ri, ci]
-            use_loc = passable_set & np.isfinite(loc_z)
-            inb_idx = np.flatnonzero(inb)
-            z_ref[inb_idx[use_loc]] = loc_z[use_loc]
+            z_ref[inb] = z_ground_2d[rr[inb], cc[inb]]
         z_rel = pts[:, 2] - z_ref
         pts = pts[(z_rel >= rel_min) & (z_rel <= rel_max)]
     else:

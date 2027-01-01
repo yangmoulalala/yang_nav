@@ -5,7 +5,7 @@
 | 入口 | 用途 |
 | --- | --- |
 | `bash cli.sh run-web` / `bash tools/start_web_ui.sh --port 8080` | 启动 5 标签页响应式 WebUI 工作台（总览与定位匹配、地图与离线优化、地形标注、参数配置、日志与报告） |
-| `bash tools/start_navigation.sh [--dry-run] [args...]` | 启动 v2 统一单进程导航栈（`nav_bringup/navigation.launch.py`，支持 `mode:=gazebo\|real\|replay`） |
+| `bash tools/start_navigation.sh [--dry-run] [args...]` | 启动 v2 统一单进程导航栈（`nav_bringup/navigation.launch.py`，支持 `mode:=live\|replay`） |
 | `bash tools/record_bag.sh [--dry-run] [--summary]` | 通用断电安全 MCAP 录包工具（默认录制 v2 传感器、定位、导航、底盘与 TF 话题，保存配置快照与 Git 版本） |
 | `bash tools/install_foxglove_service.sh [port]` | 安装/更新带 SHM FastDDS 配置的 Foxglove Bridge 用户级 systemd 服务 |
 | `bash tools/optimize_map.sh --help` | 调用离线关键帧地图优化器（`offline_mapping_optimizer`）[参数和安装](../src/mapping/offline_mapping_optimizer/README.md) |

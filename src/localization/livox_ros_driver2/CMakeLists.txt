@@ -70,12 +70,13 @@ endif()
   ## make sure the livox_lidar_sdk_shared library is installed
   find_library(LIVOX_LIDAR_SDK_LIBRARY
     NAMES livox_lidar_sdk_shared liblivox_lidar_sdk_shared.so
-    HINTS /usr/local/lib /usr/lib
+    HINTS "$ENV{HOME}/.local/lib" /usr/local/lib /usr/lib
     REQUIRED)
 
   ##
   find_path(LIVOX_LIDAR_SDK_INCLUDE_DIR
     NAMES "livox_lidar_api.h" "livox_lidar_def.h"
+    HINTS "$ENV{HOME}/.local/include" /usr/local/include /usr/include
     REQUIRED)
 
   ## PCL library
@@ -141,9 +142,19 @@ endif()
     target_link_libraries(${PROJECT_NAME} ${LIVOX_INTERFACE_TARGET})
   endif()
 
+  get_filename_component(LIVOX_LIDAR_SDK_LIB_DIR "${LIVOX_LIDAR_SDK_LIBRARY}" DIRECTORY)
+  set_target_properties(${PROJECT_NAME} PROPERTIES
+    BUILD_RPATH "${LIVOX_LIDAR_SDK_LIB_DIR}"
+    INSTALL_RPATH "${LIVOX_LIDAR_SDK_LIB_DIR}"
+  )
+
   rclcpp_components_register_node(${PROJECT_NAME}
     PLUGIN "livox_ros::DriverNode"
     EXECUTABLE ${PROJECT_NAME}_node
+  )
+  set_target_properties(${PROJECT_NAME}_node PROPERTIES
+    BUILD_RPATH "${LIVOX_LIDAR_SDK_LIB_DIR}"
+    INSTALL_RPATH "${LIVOX_LIDAR_SDK_LIB_DIR}"
   )
 
   install(DIRECTORY config/

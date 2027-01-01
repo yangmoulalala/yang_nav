@@ -95,11 +95,16 @@ public:
                               const Eigen::Isometry3d& hint_pose,
                               bool full_yaw_sweep = true,
                               float z_min_override_m = -100.0f,
-                              float z_max_override_m = -100.0f) const;
+                              float z_max_override_m = -100.0f,
+                              float search_radius_override_m = -1.0f) const;
 
 private:
   void resolveZBand(float z_min_override_m, float z_max_override_m,
                     float& z_min_out, float& z_max_out) const;
+  PointList filterSourceForPose(const PointList& source_leveled,
+                                const Eigen::Isometry3d& pose_map,
+                                float z_min_override_m,
+                                float z_max_override_m) const;
   PointList rejectTerrainFloors(const PointList& src_leveled, const Eigen::Isometry3d& pose_map) const;
   MatchResult refineLocalFiltered(const PointList& src,
                                   const Eigen::Isometry3d& initial_pose,

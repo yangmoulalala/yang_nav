@@ -45,6 +45,8 @@ struct LowBandMatcher::Impl {
   float roi_xmax = 0.f;
   float roi_ymin = 0.f;
   float roi_ymax = 0.f;
+  float prior_zmin = -100.f;
+  float prior_zmax = 100.f;
 };
 
 LowBandMatcher::LowBandMatcher() : impl_(std::make_unique<Impl>()) {}
@@ -130,16 +132,22 @@ bool LowBandMatcher::loadPriorCloud(const PointList& raw_prior, float z_min_over
   float px_max = px_min;
   float py_min = impl_->prior_pts.front().y();
   float py_max = py_min;
+  float pz_min = impl_->prior_pts.front().z();
+  float pz_max = pz_min;
   for (const auto& p : impl_->prior_pts) {
     px_min = std::min(px_min, p.x());
     px_max = std::max(px_max, p.x());
     py_min = std::min(py_min, p.y());
     py_max = std::max(py_max, p.y());
+    pz_min = std::min(pz_min, p.z());
+    pz_max = std::max(pz_max, p.z());
   }
   impl_->roi_xmin = px_min - cfg_.roi_margin_m;
   impl_->roi_xmax = px_max + cfg_.roi_margin_m;
   impl_->roi_ymin = py_min - cfg_.roi_margin_m;
   impl_->roi_ymax = py_max + cfg_.roi_margin_m;
+  impl_->prior_zmin = pz_min;
+  impl_->prior_zmax = pz_max;
 
   impl_->adaptor = std::make_unique<CloudAdaptor>(CloudAdaptor{impl_->prior_pts});
   impl_->tree = std::make_unique<KDTree>(
@@ -206,6 +214,49 @@ PointList LowBandMatcher::filterSourceLowBand(const PointList& source_leveled,
   return voxelDownsample(kept, cfg_.voxel_size_m);
 }
 
+PointList LowBandMatcher::filterSourceForPose(const PointList& source_leveled,
+                                              const Eigen::Isometry3d& pose_map,
+                                              float z_min_override_m,
+                                              float z_max_override_m) const {
+  if (!impl_->terrain.valid()) {
+    const float sensor_z = static_cast<float>(pose_map.translation().z());
+    return filterSourceLowBand(source_leveled, sensor_z, z_min_override_m, z_max_override_m);
+  }
+  float z_min = 0.f, z_max = 0.f;
+  resolveZBand(z_min_override_m, z_max_override_m, z_min, z_max);
+  const double tx = pose_map.translation().x();
+  const double ty = pose_map.translation().y();
+  const double tz = pose_map.translation().z();
+  const double yaw = extractYaw(pose_map.linear());
+  const double c = std::cos(yaw), s = std::sin(yaw);
+
+  PointList kept;
+  kept.reserve(source_leveled.size() / 4 + 16);
+  for (const auto& p : source_leveled) {
+    if (!p.allFinite()) continue;
+    const float r2 = p.x() * p.x() + p.y() * p.y();
+    if (r2 < 0.12f * 0.12f || r2 > 18.0f * 18.0f) continue;
+    const double qx = c * p.x() - s * p.y() + tx;
+    const double qy = s * p.x() + c * p.y() + ty;
+    const float qz = static_cast<float>(p.z() + tz);
+    if (impl_->terrain.isConfirmedFloorPoint(qx, qy, qz, cfg_.match_z_min_m)) continue;
+    float pt_z_min = z_min;
+    float pt_z_max = z_max;
+    float lz_min = 0.f, lz_max = 0.f;
+    if (impl_->terrain.localBandAt(qx, qy, cfg_.match_z_min_m, cfg_.match_z_max_m, lz_min, lz_max)) {
+      pt_z_min = lz_min;
+      pt_z_max = lz_max;
+    }
+    if (hasPrior()) {
+      pt_z_min = std::max(pt_z_min, impl_->prior_zmin - 0.05f);
+      pt_z_max = std::min(pt_z_max, impl_->prior_zmax + 0.05f);
+    }
+    if (pt_z_min > pt_z_max || qz < pt_z_min || qz > pt_z_max) continue;
+    kept.push_back(p);
+  }
+  return voxelDownsample(kept, cfg_.voxel_size_m);
+}
+
 PointList LowBandMatcher::rejectTerrainFloors(const PointList& src_leveled,
                                               const Eigen::Isometry3d& pose_map) const {
   if (!impl_->terrain.valid() || src_leveled.empty()) return src_leveled;
@@ -243,11 +294,8 @@ MatchResult LowBandMatcher::refineLocal(const PointList& source_leveled,
     res.summary = "non-finite initial pose";
     return res;
   }
-  const float sensor_z = static_cast<float>(initial_pose.translation().z());
-  PointList src = filterSourceLowBand(source_leveled, sensor_z, z_min_override_m, z_max_override_m);
-  if (impl_->terrain.valid()) {
-    src = rejectTerrainFloors(src, initial_pose);
-  }
+  const PointList src =
+      filterSourceForPose(source_leveled, initial_pose, z_min_override_m, z_max_override_m);
   return refineLocalFiltered(src, initial_pose, max_corr_override_m);
 }
 
@@ -275,6 +323,7 @@ MatchResult LowBandMatcher::refineLocalFiltered(const PointList& src,
   double tx = initial_pose.translation().x();
   double ty = initial_pose.translation().y();
   double tz = initial_pose.translation().z();
+  const double init_z = tz;
   double yaw = extractYaw(initial_pose.linear());
 
   const double max_corr = (max_corr_override_m > 0.0) ? max_corr_override_m
@@ -341,8 +390,11 @@ MatchResult LowBandMatcher::refineLocalFiltered(const PointList& src,
 
     if (used < 12) break;
 
-    // Strong z-prior damping (flat arena floor prevents z drifting wildly)
-    H(2, 2) += 25.0;
+    // True Gaussian z-prior around initial_pose.z: 0.5 * w_z * (tz - init_z)^2
+    // prevents cumulative vertical drift across ICP iterations when live walls rise above prior_zmax.
+    constexpr double kZPriorWeight = 50.0;
+    H(2, 2) += kZPriorWeight;
+    b(2) += kZPriorWeight * (tz - init_z);
 
     // Characteristic lever arm scaling so translation (m) and rotation (rad * L_arm) share the same scale
     // before Partial-Rank eigenvalue truncation (prevents large r^2 yaw Hessian from starving XY!).
@@ -448,47 +500,108 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
                                             const Eigen::Isometry3d& hint_pose,
                                             bool full_yaw_sweep,
                                             float z_min_override_m,
-                                            float z_max_override_m) const {
+                                            float z_max_override_m,
+                                            float search_radius_override_m) const {
   if (!hasPrior()) {
     MatchResult res;
     res.pose_map = hint_pose;
     res.summary = "no prior map loaded";
     return res;
   }
-
-  const float sensor_z = static_cast<float>(hint_pose.translation().z());
-  const PointList src = filterSourceLowBand(source_leveled, sensor_z, z_min_override_m, z_max_override_m);
-  if (src.size() < 15) {
-    MatchResult res;
-    res.pose_map = hint_pose;
-    res.filtered_source_points = static_cast<int>(src.size());
-    res.summary = "too few low-band source points";
-    return res;
-  }
-
-  // Subsample source for blazing-fast coarse scoring
-  PointList coarse_src;
-  const size_t cstep = std::max<size_t>(1, src.size() / 200);
-  coarse_src.reserve(220);
-  for (size_t i = 0; i < src.size(); i += cstep) coarse_src.push_back(src[i]);
-
-  struct Hyp {
-    double x, y, z, yaw;
-    double score;
-  };
-  std::vector<Hyp> hyps;
   if (!hint_pose.translation().allFinite() || !hint_pose.linear().allFinite()) {
     MatchResult res;
     res.pose_map = Eigen::Isometry3d::Identity();
     res.summary = "non-finite hint pose";
     return res;
   }
+
   const double hx = hint_pose.translation().x();
   const double hy = hint_pose.translation().y();
   const double hz = hint_pose.translation().z();
   const double hyaw = extractYaw(hint_pose.linear());
+  const bool use_terrain = impl_->terrain.valid();
 
-  const double r = std::clamp(static_cast<double>(cfg_.search_radius_m), 0.1, 20.0);
+  double hint_gz = 0.0;
+  double est_body_h = 0.05;
+  PointList src_flat;
+  PointList coarse_src;
+
+  if (!use_terrain) {
+    const float sensor_z = static_cast<float>(hz);
+    src_flat = filterSourceLowBand(source_leveled, sensor_z, z_min_override_m, z_max_override_m);
+    if (src_flat.size() < 15) {
+      MatchResult res;
+      res.pose_map = hint_pose;
+      res.filtered_source_points = static_cast<int>(src_flat.size());
+      res.summary = "too few low-band source points";
+      return res;
+    }
+    const size_t cstep = std::max<size_t>(1, src_flat.size() / 200);
+    coarse_src.reserve(220);
+    for (size_t i = 0; i < src_flat.size(); i += cstep) coarse_src.push_back(src_flat[i]);
+  } else {
+    // Multi-elevation terrain-aware coarse extraction:
+    // keep walls above the robot's own floor AND lower-tier walls (while rejecting stadium ceilings),
+    // preventing local deck floor points from starving wall samples in coarse_src.
+    hint_gz = impl_->terrain.groundZAt(hx, hy, impl_->terrain.minPassableZ());
+    est_body_h = std::clamp(hz - hint_gz, 0.0, 0.50);
+    const float min_hz = static_cast<float>(impl_->terrain.minPassableZ() + est_body_h);
+    const float max_hz = static_cast<float>(impl_->terrain.maxPassableZ() + est_body_h);
+    const float wide_z_min =
+        std::max(static_cast<float>(impl_->terrain.minPassableZ()) + cfg_.match_z_min_m,
+                 impl_->prior_zmin - 0.05f);
+    const float wide_z_max =
+        std::min(static_cast<float>(impl_->terrain.maxPassableZ()) + cfg_.match_z_max_m,
+                 impl_->prior_zmax + 0.05f);
+    const float local_above_thresh = cfg_.match_z_min_m - static_cast<float>(est_body_h);
+
+    PointList raw_above;
+    PointList raw_below;
+    raw_above.reserve(source_leveled.size() / 4 + 16);
+    raw_below.reserve(source_leveled.size() / 8 + 16);
+    for (const auto& p : source_leveled) {
+      if (!p.allFinite()) continue;
+      const float r2 = p.x() * p.x() + p.y() * p.y();
+      if (r2 < 0.12f * 0.12f || r2 > 18.0f * 18.0f) continue;
+      if (p.z() + min_hz > wide_z_max) continue;
+      if (p.z() + max_hz < wide_z_min) continue;
+      if (p.z() >= local_above_thresh) {
+        raw_above.push_back(p);
+      } else {
+        raw_below.push_back(p);
+      }
+    }
+    const PointList ds_above = voxelDownsample(raw_above, cfg_.voxel_size_m);
+    const PointList ds_below = voxelDownsample(raw_below, cfg_.voxel_size_m);
+    if (ds_above.size() + ds_below.size() < 15) {
+      MatchResult res;
+      res.pose_map = hint_pose;
+      res.filtered_source_points = static_cast<int>(ds_above.size() + ds_below.size());
+      res.summary = "too few low-band source points";
+      return res;
+    }
+    coarse_src.reserve(260);
+    if (!ds_above.empty()) {
+      const size_t step_a = std::max<size_t>(1, ds_above.size() / 180);
+      for (size_t i = 0; i < ds_above.size(); i += step_a) coarse_src.push_back(ds_above[i]);
+    }
+    if (!ds_below.empty()) {
+      const size_t step_b = std::max<size_t>(1, ds_below.size() / 60);
+      for (size_t i = 0; i < ds_below.size(); i += step_b) coarse_src.push_back(ds_below[i]);
+    }
+  }
+
+  struct Hyp {
+    double x, y, z, yaw;
+    double score;
+  };
+  std::vector<Hyp> hyps;
+
+  const float eff_radius =
+      (std::isfinite(search_radius_override_m) && search_radius_override_m > 0.0f)
+          ? search_radius_override_m
+          : cfg_.search_radius_m;
+  const double r = std::clamp(static_cast<double>(eff_radius), 0.1, 20.0);
   const double xy_step = std::clamp(r / 4.0, 0.35, 0.65);
   const double safe_yaw_deg =
       std::isfinite(cfg_.yaw_search_step_deg) ? std::clamp(static_cast<double>(cfg_.yaw_search_step_deg), 1.0, 90.0) : 10.0;
@@ -501,9 +614,11 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
       if (dx * dx + dy * dy > (r + 0.1) * (r + 0.1)) continue;
       const double cx = hx + dx, cy = hy + dy;
       if (cx < impl_->roi_xmin || cx > impl_->roi_xmax || cy < impl_->roi_ymin || cy > impl_->roi_ymax) continue;
+      const double cz =
+          use_terrain ? (impl_->terrain.groundZAt(cx, cy, hint_gz) + est_body_h) : hz;
       for (int yi = 0; yi < n_yaw; ++yi) {
         const double yw = yaw_start + yi * yaw_step_rad;
-        hyps.push_back({cx, cy, hz, yw, 0.0});
+        hyps.push_back({cx, cy, cz, yw, 0.0});
       }
     }
   }
@@ -515,10 +630,19 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
     const double c = std::cos(h.yaw), s = std::sin(h.yaw);
     double score = 0.0;
     for (const auto& ps : coarse_src) {
-      const float q[3] = {
-          static_cast<float>(c * ps.x() - s * ps.y() + h.x),
-          static_cast<float>(s * ps.x() + c * ps.y() + h.y),
-          static_cast<float>(ps.z() + h.z)};
+      const double qx = c * ps.x() - s * ps.y() + h.x;
+      const double qy = s * ps.x() + c * ps.y() + h.y;
+      const float qz = static_cast<float>(ps.z() + h.z);
+      if (use_terrain) {
+        if (impl_->terrain.isConfirmedFloorPoint(qx, qy, qz, cfg_.match_z_min_m)) continue;
+        float lz_min = 0.f, lz_max = 0.f;
+        if (impl_->terrain.localBandAt(qx, qy, cfg_.match_z_min_m, cfg_.match_z_max_m, lz_min, lz_max)) {
+          lz_min = std::max(lz_min, impl_->prior_zmin - 0.05f);
+          lz_max = std::min(lz_max, impl_->prior_zmax + 0.05f);
+          if (lz_min > lz_max || qz < lz_min || qz > lz_max) continue;
+        }
+      }
+      const float q[3] = {static_cast<float>(qx), static_cast<float>(qy), qz};
       uint32_t nn = 0;
       float d2 = 0.f;
       if (impl_->tree->knnSearch(q, 1, &nn, &d2) > 0 && d2 < coarse_inl_sq) {
@@ -541,9 +665,18 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
 
   for (size_t i = 0; i < top_k; ++i) {
     const Eigen::Isometry3d seed = makePose4D(hyps[i].x, hyps[i].y, hyps[i].z, hyps[i].yaw);
-    const PointList seed_src = impl_->terrain.valid() ? rejectTerrainFloors(src, seed) : src;
-    const MatchResult coarse_ref = refineLocalFiltered(seed_src, seed, 0.80);
-    const MatchResult fine_ref = refineLocalFiltered(seed_src, coarse_ref.pose_map, cfg_.max_correspondence_m);
+    MatchResult fine_ref;
+    if (use_terrain) {
+      const PointList coarse_seed_src =
+          filterSourceForPose(source_leveled, seed, z_min_override_m, z_max_override_m);
+      const MatchResult coarse_ref = refineLocalFiltered(coarse_seed_src, seed, 0.80);
+      const PointList fine_seed_src =
+          filterSourceForPose(source_leveled, coarse_ref.pose_map, z_min_override_m, z_max_override_m);
+      fine_ref = refineLocalFiltered(fine_seed_src, coarse_ref.pose_map, cfg_.max_correspondence_m);
+    } else {
+      const MatchResult coarse_ref = refineLocalFiltered(src_flat, seed, 0.80);
+      fine_ref = refineLocalFiltered(src_flat, coarse_ref.pose_map, cfg_.max_correspondence_m);
+    }
     const double metric = fine_ref.inlier_ratio - 2.0 * std::min(fine_ref.rmse_m, 0.5);
     refined.push_back(fine_ref);
     if (metric > best_metric) {

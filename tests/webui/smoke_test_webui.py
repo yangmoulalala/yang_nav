@@ -25,9 +25,7 @@ def main() -> int:
         env.setdefault("FASTRTPS_DEFAULT_PROFILES_FILE", str(shm_xml))
     env["PYTHONPATH"] = str(ROOT) + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     nav_cfg_path = ROOT / "config" / "navigation.yaml"
-    sim_cfg_path = ROOT / "config" / "sim.yaml"
     orig_nav_cfg = nav_cfg_path.read_text(encoding="utf-8") if nav_cfg_path.is_file() else None
-    orig_sim_cfg = sim_cfg_path.read_text(encoding="utf-8") if sim_cfg_path.is_file() else None
     proc = subprocess.Popen(
         [sys.executable, "-m", "tools.web_ui.server", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(ROOT),
@@ -61,9 +59,19 @@ def main() -> int:
             assert r.status == 200
             assert "总览与定位匹配" in html and "三色低空匹配叠加图" in html
             assert "离线地图优化" in html and "自动日志与录包" in html
-            assert "启动 Gazebo 仿真" in html and "启动轻量仿真" not in html
-            assert 'id="sim-arena-select"' in html and 'value="rmul"' in html and 'value="rmuc"' in html and 'value="custom_room"' in html
-            assert "自建场地实测" in html and "无先验直跑 / 纯建图" in html and "一键启动录包回放" in html
+            assert "启动导航系统" in html
+            assert "启动 SimMaster 仿真" not in html and "启动 Gazebo 仿真" not in html and "启动轻量仿真" not in html
+            assert 'id="sim-arena-select"' not in html and 'data-ql-env=' not in html and 'data-ql-venue=' not in html
+            assert "一键启动录包回放" in html
+            assert 'class="telem-grid"' in html and 'id="ov-pose-x"' in html and 'id="ov-cmd-vx"' in html and 'id="ov-goal-x"' in html
+            assert 'id="cfg-qp-obs-z"' in html and 'id="cfg-qp-match-z"' in html and 'id="cfg-qp-max-vel"' in html
+            for removed in (
+                'id="fsm-svg"', 'id="btn-goal-1"', 'id="btn-goal-2"', 'id="btn-start-nav"',
+                'id="qp-status-pill"', 'id="qp-obs-z"', 'id="qp-match-z"', 'id="qp-max-vel"',
+                "测试目标：敌方对角", "测试目标：场中 / 洞口", "重置回出生点",
+                "RMUL 竞赛", "RMUC 竞赛", "自建场地实测 (2m/s)", "无先验直跑 / 纯建图",
+            ):
+                assert removed not in html, f"Removed redundant element still in index.html: {removed}"
             assert "地图点选/拖拽设初值" in html
             assert 'id="pose-x"' not in html and 'id="pose-y"' not in html and 'id="pose-yaw"' not in html
             assert "实时建图模式与保存建图" in html and "立即保存建图到 maps/" in html
@@ -72,8 +80,8 @@ def main() -> int:
             assert "landmark-tools" not in html and "放置出发点" not in html and "参考点朝向" not in html
             assert "雷达与外参" not in html and "udev" not in html.lower()
             assert "一键保存并导出地图" in html and "保存并去地形标注" in html
-            assert 'data-ql-env="real"' in html and 'data-ql-venue="rmul"' in html and 'data-ql-intent="mapping"' in html
-            print(f"[PASS] GET / -> 200 ({len(html)} chars, quick-launch wizard, click-drag pose, mapping/save UI, 5-tab pure Chinese)")
+            assert 'data-ql-intent="match"' in html and 'data-ql-intent="mapping"' in html and 'data-ql-intent="direct"' in html
+            print(f"[PASS] GET / -> 200 ({len(html)} chars, map-driven unified quick-launch, click-drag pose, mapping/save UI, 5-tab pure Chinese)")
 
         # Static audit: verify EVERY onclick/onchange function in index.html exists in v2.js!
         import re, shutil
@@ -112,38 +120,19 @@ def main() -> int:
             assert st_code == 200 and res.get("auto_record") is enabled
         print("[PASS] POST /api/v2/auto_record toggle False->True persisted")
 
-        # Verify persistent sim_arena selector API (rmuc -> custom_room -> rmul) and invalid rejection
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/sim_arena", timeout=5) as r:
-            orig_arena = json.loads(r.read().decode("utf-8")).get("sim_arena", "rmul")
-        try:
-            for arena in ("rmuc", "custom_room", "rmul"):
-                st_code, res = post_json("/api/v2/sim_arena", {"arena": arena})
-                assert st_code == 200 and res.get("sim_arena") == arena
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/state", timeout=5) as r:
-                    st_snap = json.loads(r.read().decode("utf-8"))
-                    assert st_snap.get("sim_arena") == arena
-            try:
-                post_json("/api/v2/sim_arena", {"arena": "invalid_arena"})
-                raise AssertionError("Expected HTTP 400 for invalid sim_arena")
-            except urllib.error.HTTPError as err:
-                assert err.code == 400
-            print("[PASS] GET/POST /api/v2/sim_arena rmuc<->custom_room<->rmul persisted & invalid rejected")
-        finally:
-            post_json("/api/v2/sim_arena", {"arena": orig_arena})
-
-        # Verify scene presets (no_prior_test -> custom_map_test -> rmul_race)
-        st_code, pr_np = post_json("/api/v2/preset", {"preset": "no_prior_test"})
+        # Verify parameter presets (no_prior -> open_debug -> tunnel_strict)
+        st_code, pr_np = post_json("/api/v2/preset", {"preset": "no_prior"})
         assert st_code == 200 and pr_np["switches"]["use_prior_terrain_map"] is False
         assert abs(pr_np["quick_params"]["max_vel_xy_mps"] - 2.0) < 1e-3
         assert abs(pr_np["quick_params"]["obs_z_max_m"] - 0.45) < 1e-3
-        assert pr_np["sim_arena"] == "custom_room"
-        st_code, pr_cust = post_json("/api/v2/preset", {"preset": "custom_map_test"})
+        st_code, pr_cust = post_json("/api/v2/preset", {"preset": "open_debug"})
         assert st_code == 200 and pr_cust["switches"]["allow_free_prior_ray_clear"] is True
-        st_code, pr_rmul = post_json("/api/v2/preset", {"preset": "rmul_race"})
-        assert st_code == 200 and pr_rmul["switches"]["use_prior_terrain_map"] is True
-        assert pr_rmul["switches"]["allow_free_prior_ray_clear"] is False
-        assert abs(pr_rmul["quick_params"]["max_vel_xy_mps"] - 2.2) < 1e-3
-        print("[PASS] POST /api/v2/preset no_prior_test, custom_map_test (free_prior_clear=True) & rmul_race (False) verified")
+        st_code, pr_tun = post_json("/api/v2/preset", {"preset": "tunnel_strict"})
+        assert st_code == 200 and pr_tun["switches"]["use_prior_terrain_map"] is True
+        assert pr_tun["switches"]["allow_free_prior_ray_clear"] is False
+        assert abs(pr_tun["quick_params"]["max_vel_xy_mps"] - 2.2) < 1e-3
+        assert abs(pr_tun["quick_params"]["obs_z_max_m"] - 0.21) < 1e-3
+        print("[PASS] POST /api/v2/preset no_prior, open_debug (free_prior_clear=True) & tunnel_strict (False) verified")
 
         # Verify save_current_map + one-click auto_terrain on a Z-shifted (+0.31m) synthetic scanned room
         # (reproduces RMUC elevated-deck Z pollution!) + in-place set_origin & export without nested folder
@@ -209,17 +198,21 @@ def main() -> int:
             prior_after = read_pcd(tmp_room / "prior_low.pcd")
             assert len(prior_after) > 50 and float(prior_after[:, 2].min()) >= 0.075
             assert float(prior_after[:, 0].min()) < -0.5, "prior_low.pcd was not transformed by set_origin!"
-            # Verify quick_launch (start=False) across custom match / mapping / direct
+            # Verify map-driven quick_launch (start=False) across direct / mapping / match
+            st_code, ql_d = post_json("/api/v2/quick_launch", {
+                "intent": "direct", "start": False,
+            })
+            assert st_code == 200 and ql_d["intent"] == "direct"
             st_code, ql_m = post_json("/api/v2/quick_launch", {
-                "env": "real", "venue": "custom", "intent": "mapping", "start": False,
+                "intent": "mapping", "start": False,
             })
             assert st_code == 200 and ql_m["switches"]["use_prior_terrain_map"] is False
             st_code, ql_match = post_json("/api/v2/quick_launch", {
-                "env": "real", "venue": "custom", "intent": "match",
+                "intent": "match",
                 "map_dir": "maps/custom/_smoke_unfamiliar_room", "start": False,
             })
             assert st_code == 200 and ql_match["switches"]["use_prior_terrain_map"] is True
-            assert ql_match["arena"]["name"].startswith("custom_")
+            assert ql_match["arena"]["name"] == "smoke_unfamiliar_room"
             # Verify terrain_overlay reports NO false-positive frame_mismatch!
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/terrain_overlay", timeout=5) as r:
                 ov_after = json.loads(r.read().decode("utf-8"))
@@ -227,7 +220,7 @@ def main() -> int:
             # Verify select_map auto re-enables use_prior_terrain_map even if previously in pure-mapping mode
             post_json("/api/v2/mapping_mode", {"enabled": True})
             st_code, sel_res = post_json("/api/v2/select_map", {"map_dir": "maps/custom/_smoke_unfamiliar_room"})
-            assert st_code == 200 and sel_res["current"]["name"].startswith("custom_")
+            assert st_code == 200 and sel_res["current"]["name"] == "smoke_unfamiliar_room"
             assert sel_res["switches"]["use_prior_terrain_map"] is True
             print(f"[PASS] POST /api/v2/map/auto_terrain + Z-norm + floor-strip + in-place set_origin/export -> "
                   f"(flat={at_res['flat_cells']}, obs={at_res['obstacle_cells']}, tunnel={at_res['tunnel_cells']}, "
@@ -246,7 +239,15 @@ def main() -> int:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/state", timeout=5) as r:
             s2 = json.loads(r.read().decode("utf-8"))
             assert s2.get("mapping_mode") is False and s2["switches"]["use_prior_terrain_map"] is True
-        print("[PASS] POST /api/v2/mapping_mode & /api/v2/switches persisted True->False")
+        # Verify decoupled mid_match_relocalization switch persists & stays independent of mapping_mode
+        st_code, r_mdr_on = post_json("/api/v2/switches", {"mid_match_relocalization": True})
+        assert st_code == 200 and r_mdr_on["switches"]["mid_match_relocalization"] is True
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/state", timeout=5) as r:
+            s_mdr = json.loads(r.read().decode("utf-8"))
+            assert s_mdr["switches"]["mid_match_relocalization"] is True
+        st_code, r_mdr_off = post_json("/api/v2/switches", {"mid_match_relocalization": False})
+        assert st_code == 200 and r_mdr_off["switches"]["mid_match_relocalization"] is False
+        print("[PASS] POST /api/v2/mapping_mode & /api/v2/switches (incl. mid_match_relocalization) persisted")
 
         # Verify save_current_map API (saves cleanly into maps/custom/<name>/ without duplicate map.pcd)
         tmp_sess = ROOT / "logs/_smoke_map_session"
@@ -316,6 +317,8 @@ def main() -> int:
                 if "json" in expect_ct:
                     data = json.loads(body.decode("utf-8"))
                     assert isinstance(data, dict), f"{ep} non-dict json"
+                    if ep == "/api/v2/configs":
+                        assert set(data.keys()) == {"hardware", "navigation", "system"}, f"unexpected configs keys: {data.keys()}"
                     print(f"[PASS] GET {ep} -> 200 ({len(body)}B, keys={list(data.keys())[:6]})")
                 else:
                     assert len(body) > 50, f"{ep} body too small"
@@ -442,8 +445,6 @@ def main() -> int:
             proc.kill()
         if orig_nav_cfg is not None:
             nav_cfg_path.write_text(orig_nav_cfg, encoding="utf-8")
-        if orig_sim_cfg is not None:
-            sim_cfg_path.write_text(orig_sim_cfg, encoding="utf-8")
 
 
 if __name__ == "__main__":

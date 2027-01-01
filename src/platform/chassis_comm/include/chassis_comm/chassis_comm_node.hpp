@@ -31,6 +31,7 @@ private:
 
   std::string transport_ = "sim";  // sim | pty | serial_cdc
   std::string serial_port_ = "/dev/pnav_mcu";
+  WireProtocol protocol_ = WireProtocol::V2;
   int serial_baud_ = 921600;
   double rx_timeout_s_ = 0.2;
   double reconnect_interval_s_ = 1.0;

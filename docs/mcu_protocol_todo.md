@@ -48,6 +48,8 @@
     - **出洞裕量**：车身完全离开隧道缩头框 + 迟滞（`bodyCompletelyOutsideTunnel`）后再切回 `FREE_SPIN / NAV_WR`，避免过早抬头顶洞顶触发下位机 5 s 超时回退与 1 s 冷却；
     - **急停与定位超时区分**：急停操控锁激活（`/chassis/pause_tx == true`）时停发 `0xA3`（触发下位机 500 ms 断联保护；过洞/非展开态下位机锁存折叠并停转）；定位超时（`controller.odom_timeout_s = 0.50 s`）时持续发送显式零速 `(vx=0, vy=0, wr=0)` 保持心跳在线。
 
+  - **旧固件兼容（`protocol: rmpp_v1`）**：当前 `rmpp`（`jelly_sentry`）及 SimMaster 内置 `tunnel_sentry` 固件均已采用 **v2** 协议（24 字节 `0xA3` / 17 字节 `0xA4`，含 `goal_valid` 与五态 `fold_state`），`config/hardware.yaml` 保持默认 `chassis.protocol: v2` 即可；仅在回退调试历史 15 字节 `0xA4`（`0xA4 | yaw:f32 | x:f32 | y:f32 | crc:u16`）旧固件时才需临时设为 `rmpp_v1`。
+
 - [ ] **`[TODO-MCU-2]` 真车设备固定别名与通信联调**
   - 手动配置 `/etc/udev/rules.d/99-pnav-mcu.rules` 绑定 `/dev/pnav_mcu`（`config/hardware.yaml` 中 `chassis.serial_port` 默认值），防止 USB-CDC 串口号随机变化（`/dev/ttyACM0` vs `/dev/ttyACM1`）；
   - 云台 yaw 编码器零位已在电控端完成校准（上位机无零点偏置配置）；实车核验 `yaw` 逆时针正方向（对应 `config/hardware.yaml` 的 `chassis.encoder_yaw_sign`），并实测 200 Hz 上行 + 50 Hz 下行的丢包率、CRC 错误数与抖动。

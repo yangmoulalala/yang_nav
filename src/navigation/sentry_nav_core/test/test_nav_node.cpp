@@ -383,6 +383,52 @@ TEST(NavNodeTest, FoldStateFaultAndGoalValidWorkOverRosTopics) {
   pump(160, sentry_nav_core::FOLD_UNFOLDED);
   ASSERT_FALSE(cmds.empty());
   EXPECT_GT(twistSpeed(cmds.back()), 0.1);
+
+  // 6. Repeated unchanged MCU /nav/goal_xy stream must NOT clobber explicit WebUI set_goal or clear_goal,
+  //    while a genuinely changed MCU goal MUST immediately take over.
+  geometry_msgs::msg::PointStamped mcu_const;
+  mcu_const.header.frame_id = "map";
+  mcu_const.point.x = 1.0;
+  mcu_const.point.y = 1.0;
+  gv.data = true;
+  goal_valid_pub->publish(gv);
+  goal_pub->publish(mcu_const);
+  pump(120, sentry_nav_core::FOLD_UNFOLDED);
+
+  // Operator sets a manual WebUI goal (6.0, 2.0) while MCU keeps repeating (1.0, 1.0).
+  web_goal.data = "{\"action\":\"set_goal\",\"x\":6.0,\"y\":2.0}";
+  cmd_json_pub->publish(web_goal);
+  statuses.clear();
+  for (int i = 0; i < 6; ++i) {
+    goal_pub->publish(mcu_const);
+    pump(25, sentry_nav_core::FOLD_UNFOLDED);
+  }
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"x\":6.000"), std::string::npos);
+
+  // Operator clears goal while MCU keeps repeating (1.0, 1.0) -> stays IDLE.
+  std_msgs::msg::String clear_goal;
+  clear_goal.data = "{\"action\":\"clear_goal\"}";
+  cmd_json_pub->publish(clear_goal);
+  statuses.clear();
+  for (int i = 0; i < 6; ++i) {
+    goal_pub->publish(mcu_const);
+    pump(25, sentry_nav_core::FOLD_UNFOLDED);
+  }
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"nav_state\":\"IDLE\""), std::string::npos);
+
+  // MCU sends a genuinely NEW goal (0.5, 3.5) -> immediately overrides and navigates!
+  geometry_msgs::msg::PointStamped mcu_new;
+  mcu_new.header.frame_id = "map";
+  mcu_new.point.x = 0.5;
+  mcu_new.point.y = 3.5;
+  goal_pub->publish(mcu_new);
+  statuses.clear();
+  pump(160, sentry_nav_core::FOLD_UNFOLDED);
+  ASSERT_FALSE(statuses.empty());
+  EXPECT_NE(statuses.back().find("\"nav_state\":\"NAVIGATING\""), std::string::npos);
+  EXPECT_NE(statuses.back().find("\"x\":0.500"), std::string::npos);
 }
 
 TEST(NavNodeTest, HotReloadMapReplacesTerrainBinAndStaticObstacles) {

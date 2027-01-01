@@ -1,47 +1,129 @@
 #!/usr/bin/env python3
-"""Closed-loop integration test in REAL Gazebo Harmonic 3D physics:
-boots Gazebo + lidar_fusion + ZLIO + pnav_localizer + sentry_nav_core + chassis_sim + auto MCAP bag,
-sends goals (1.20, 5.50) -> (1.20, 10.50) through RMUL tunnel #1 in 8x12m self_field coordinates,
-and verifies GREEN localization, low false obs_dyn, wall-goal projection, and emergency lock brake.
+"""Unified live single-process ROS 2 container end-to-end integration test.
+
+Launches the exact production stack (`ros2 launch nav_bringup navigation.launch.py`)
+against whatever live MID-360 UDP + STM32 USB-CDC hardware is configured in
+`config/hardware.yaml` (real robot or externally started SimMaster).
+
+Verifies every link in the unified pipeline:
+  1. MID-360 UDP (`host_ip` <-> `lidar_ip`) -> `livox_ros_driver2` (`/livox/lidar`, `/livox/imu`, wall-clock synced)
+  2. `livox_ros_driver2` -> `lidar_fusion` (`/lidar/points`)
+  3. `lidar_fusion` + `/livox/imu` + TF (`hardware.yaml` extrinsics & IMU offset) -> `zlio` (`/odometry`)
+  4. `zlio` -> `pnav_localizer` (`/localization/odometry`, gravity tilt < 3 deg)
+  5. STM32 USB-CDC -> `chassis_comm` (`online=true`, `bad_crc=0`, `rx_frames` incrementing)
+  6. `sentry_nav_core` (`/nav/status_json` active, emergency lock `set_lock=true` pauses `0xA3` TX)
+
+When no MID-360 responds at `config/hardware.yaml`'s `lidar_ip:56000`, skips cleanly
+unless `--require-live` is passed.
 """
 from __future__ import annotations
 
+import argparse
+from collections import deque
 import json
 import math
 import os
 from pathlib import Path
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _quat_tilt_deg(qx: float, qy: float, qz: float, qw: float) -> float:
+    cz = max(-1.0, min(1.0, 1.0 - 2.0 * (qx * qx + qy * qy)))
+    return math.degrees(math.acos(cz))
+
+
+def _read_mid360_ips(hw_path: Path) -> tuple[str, str]:
+    host_ip, lidar_ip = '192.168.10.50', '192.168.10.145'
+    if hw_path.is_file():
+        hw = yaml.safe_load(hw_path.read_text(encoding='utf-8')) or {}
+        for dev in (hw.get('lidar') or {}).get('devices') or []:
+            if isinstance(dev, dict) and str(dev.get('name', '')).strip().lower() == 'mid360':
+                host_ip = str(dev.get('host_ip', host_ip)).strip() or host_ip
+                lidar_ip = str(dev.get('lidar_ip', lidar_ip)).strip() or lidar_ip
+                break
+    return host_ip, lidar_ip
+
+
+def _probe_mid360(host_ip: str, lidar_ip: str, port: int = 56000, timeout: float = 0.4) -> bool:
+    crc = 0xFFFF
+    hdr = struct.pack('<BBHIHBB6s', 0xAA, 0, 24, 1, 0x0000, 0, 0, bytes(6))
+    for b in hdr:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ (0x1021 if (crc & 0x8000) else 0)) & 0xFFFF
+    pkt = hdr + struct.pack('<HI', crc, 0)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout)
+            s.bind((host_ip, 0))
+            s.sendto(pkt, (lidar_ip, port))
+            data, _ = s.recvfrom(256)
+            return len(data) >= 24 and data[0] == 0xAA
+    except OSError:
+        return False
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description='Unified live stack E2E verification')
+    parser.add_argument('--require-live', action='store_true', help='Fail instead of skipping if no MID-360 responds')
+    parser.add_argument('--hardware-config', default=str(ROOT / 'config' / 'hardware.yaml'))
+    args = parser.parse_args()
+
+    hw_path = Path(args.hardware_config)
+    if not hw_path.is_file():
+        hw_path = ROOT / 'config' / 'hardware.default.yaml'
+    host_ip, lidar_ip = _read_mid360_ips(hw_path)
+    if not _probe_mid360(host_ip, lidar_ip):
+        msg = f'[SKIP] No live MID-360 detected at {lidar_ip}:56000 from {host_ip} (start SimMaster or power on robot to run live E2E)'
+        if args.require_live:
+            print(msg.replace('[SKIP]', '[FAIL]'), file=sys.stderr)
+            return 1
+        print(msg)
+        return 0
+
     env = os.environ.copy()
-    env.pop("ROS_LOCALHOST_ONLY", None)
-    env.setdefault("ROS_AUTOMATIC_DISCOVERY_RANGE", "SUBNET")
-    shm_xml = ROOT / "config" / "fastdds_shm.xml"
+    env.pop('ROS_LOCALHOST_ONLY', None)
+    env.setdefault('ROS_AUTOMATIC_DISCOVERY_RANGE', 'SUBNET')
+    env['ROS_DOMAIN_ID'] = env.get('ROS_DOMAIN_ID', '158')
+    shm_xml = ROOT / 'config' / 'fastdds_shm.xml'
     if shm_xml.is_file():
-        env.setdefault("FASTRTPS_DEFAULT_PROFILES_FILE", str(shm_xml))
-    os.environ.pop("ROS_LOCALHOST_ONLY", None)
-    os.environ.setdefault("ROS_AUTOMATIC_DISCOVERY_RANGE", env["ROS_AUTOMATIC_DISCOVERY_RANGE"])
-    if "FASTRTPS_DEFAULT_PROFILES_FILE" in env:
-        os.environ.setdefault("FASTRTPS_DEFAULT_PROFILES_FILE", env["FASTRTPS_DEFAULT_PROFILES_FILE"])
-    tmp_session = Path(tempfile.mkdtemp(prefix="pnav_gazebo_nav_"))
+        env.setdefault('FASTRTPS_DEFAULT_PROFILES_FILE', str(shm_xml))
+    os.environ.update({
+        'ROS_AUTOMATIC_DISCOVERY_RANGE': env['ROS_AUTOMATIC_DISCOVERY_RANGE'],
+        'ROS_DOMAIN_ID': env['ROS_DOMAIN_ID'],
+    })
+    if 'FASTRTPS_DEFAULT_PROFILES_FILE' in env:
+        os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'] = env['FASTRTPS_DEFAULT_PROFILES_FILE']
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix='pnav_live_e2e_'))
+    nav_cfg_path = tmp_dir / 'navigation_live_e2e.yaml'
+    base_nav = yaml.safe_load((ROOT / 'config' / 'navigation.default.yaml').read_text(encoding='utf-8')) or {}
+    base_nav.setdefault('switches', {}).update({
+        'use_prior_terrain_map': False,
+        'match_on_startup': False,
+        'continuous_match_correction': False,
+    })
+    base_nav.setdefault('arena', {})['spawn_pose_self'] = [0.0, 0.0, 0.0]
+    nav_cfg_path.write_text(yaml.safe_dump(base_nav, sort_keys=False), encoding='utf-8')
+
     cmd = [
-        "ros2", "launch", "nav_bringup", "navigation.launch.py",
-        "mode:=gazebo",
-        "launch_gazebo:=true",
-        "arena:=rmul",
-        "gui:=false",
-        "dynamic_obstacles:=false",
-        "auto_record:=true",
-        f"navigation_config:={ROOT / 'config' / 'navigation.default.yaml'}",
-        f"session_dir:={tmp_session}",
+        'ros2', 'launch', 'nav_bringup', 'navigation.launch.py',
+        'auto_record:=true',
+        'default_control_locked:=false',
+        f'hardware_config:={hw_path}',
+        f'navigation_config:={nav_cfg_path}',
+        f'session_dir:={tmp_dir / "session"}',
     ]
     proc = subprocess.Popen(
         cmd,
@@ -52,182 +134,166 @@ def main() -> int:
         text=True,
         preexec_fn=os.setsid,
     )
+    launch_tail: deque[str] = deque(maxlen=300)
+
+    def _drain():
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            launch_tail.append(line)
+
+    threading.Thread(target=_drain, daemon=True).start()
+
     try:
         import rclpy
+        from nav_msgs.msg import Odometry
         from rclpy.node import Node
-        from std_msgs.msg import String
+        from sensor_msgs.msg import Imu, PointCloud2
+        from std_msgs.msg import Float32, String
 
         rclpy.init()
-        node = Node("pnav_gazebo_nav_tester")
-        received: dict[str, dict] = {}
-        goal_pub = node.create_publisher(String, "/nav/command_json", 10)
+        node = Node('pnav_live_e2e_tester')
+        pub_nav_cmd = node.create_publisher(String, '/nav/command_json', 10)
 
-        def _make_cb(key: str):
+        metrics = {
+            'livox_pc_cnt': 0,
+            'livox_pc_pts': 0,
+            'livox_pc_age_s': 999.0,
+            'livox_imu_cnt': 0,
+            'livox_imu_age_s': 999.0,
+            'fused_pc_cnt': 0,
+            'fused_pc_pts': 0,
+            'zlio_odom_cnt': 0,
+            'loc_odom_cnt': 0,
+            'loc_tilt_deg': 999.0,
+            'big_yaw_cnt': 0,
+        }
+        latest: dict[str, dict] = {}
+
+        def on_livox_pc(m: PointCloud2):
+            metrics['livox_pc_cnt'] += 1
+            metrics['livox_pc_pts'] = int(m.width * m.height)
+            metrics['livox_pc_age_s'] = abs(time.time() - (m.header.stamp.sec + m.header.stamp.nanosec * 1e-9))
+
+        def on_livox_imu(m: Imu):
+            metrics['livox_imu_cnt'] += 1
+            metrics['livox_imu_age_s'] = abs(time.time() - (m.header.stamp.sec + m.header.stamp.nanosec * 1e-9))
+
+        def on_fused_pc(m: PointCloud2):
+            metrics['fused_pc_cnt'] += 1
+            metrics['fused_pc_pts'] = int(m.width * m.height)
+
+        def on_zlio_odom(_m: Odometry):
+            metrics['zlio_odom_cnt'] += 1
+
+        def on_loc_odom(m: Odometry):
+            metrics['loc_odom_cnt'] += 1
+            q = m.pose.pose.orientation
+            metrics['loc_tilt_deg'] = _quat_tilt_deg(q.x, q.y, q.z, q.w)
+
+        def on_big_yaw(_m: Float32):
+            metrics['big_yaw_cnt'] += 1
+
+        def _json_cb(key: str):
             def _cb(msg: String):
                 try:
-                    received[key] = json.loads(msg.data)
+                    latest[key] = json.loads(msg.data)
                 except Exception:
-                    received[key] = {"raw": msg.data}
+                    pass
             return _cb
 
-        node.create_subscription(String, "/localization/status_json", _make_cb("loc"), 10)
-        node.create_subscription(String, "/nav/status_json", _make_cb("nav"), 10)
-        node.create_subscription(String, "/chassis/status_json", _make_cb("chassis"), 10)
+        node.create_subscription(PointCloud2, '/livox/lidar', on_livox_pc, 10)
+        node.create_subscription(Imu, '/livox/imu', on_livox_imu, 50)
+        node.create_subscription(PointCloud2, '/lidar/points', on_fused_pc, 10)
+        node.create_subscription(Odometry, '/odometry', on_zlio_odom, 20)
+        node.create_subscription(Odometry, '/localization/odometry', on_loc_odom, 20)
+        node.create_subscription(Float32, '/chassis/big_yaw', on_big_yaw, 50)
+        node.create_subscription(String, '/localization/status_json', _json_cb('loc'), 10)
+        node.create_subscription(String, '/nav/status_json', _json_cb('nav'), 10)
+        node.create_subscription(String, '/chassis/status_json', _json_cb('chassis'), 10)
 
         t0 = time.monotonic()
-        goal_sent = False
-        goal_sent_t = 0.0
-        last_log_t = 0.0
-        saw_duck = False
-        max_y_reached = 0.0
-        arrived = False
-        false_reroutes = 0
-        max_obs_dyn = 0
-
-        # Phase A: Drive through Tunnel #1 (x≈0.55, y≈3.5) to (1.20, 5.50), then across RMUL to (1.20, 10.50)
-        target_xy = (1.20, 5.50)
-        leg = 1
-        while time.monotonic() - t0 < 44.0:
+        link_ready = False
+        while time.monotonic() - t0 < 20.0:
             if proc.poll() is not None:
                 break
             rclpy.spin_once(node, timeout_sec=0.05)
-            loc_cur = received.get("loc", {})
-            nav_cur = received.get("nav", {})
-            ch_cur = received.get("chassis", {})
-            m_cur = loc_cur.get("match") or {}
-            pos = nav_cur.get("pos") or {}
-            px = float(pos.get("x", 0.0))
-            py = float(pos.get("y", 0.0))
-            max_y_reached = max(max_y_reached, py)
-            if nav_cur.get("passage_mode") == "TUNNEL_DUCK":
-                saw_duck = True
-            if goal_sent:
-                if nav_cur.get("plan_status") == "REROUTED_BLOCKED":
-                    false_reroutes += 1
-                max_obs_dyn = max(max_obs_dyn, len(nav_cur.get("obs_dyn") or []))
+            loc_st = latest.get('loc', {})
+            nav_st = latest.get('nav', {})
+            ch_st = latest.get('chassis', {})
+            if (
+                metrics['livox_pc_cnt'] >= 10
+                and metrics['livox_imu_cnt'] >= 200
+                and metrics['fused_pc_cnt'] >= 10
+                and metrics['zlio_odom_cnt'] >= 10
+                and metrics['loc_odom_cnt'] >= 10
+                and bool(loc_st.get('has_odom'))
+                and bool(nav_st.get('nav_state'))
+                and bool(ch_st.get('online'))
+                and int(ch_st.get('rx_frames', 0)) >= 50
+            ):
+                link_ready = True
+                break
 
-            ready = (
-                bool(loc_cur.get("has_odom"))
-                and float(loc_cur.get("sensor_age_s", 99.0)) < 1.5
-                and len(m_cur.get("inliers_2d") or []) > 20
-                and bool(ch_cur.get("online"))
-            )
-            if ready and not goal_sent:
-                goal_pub.publish(String(data=json.dumps({"action": "set_goal", "x": target_xy[0], "y": target_xy[1]})))
-                goal_sent = True
-                goal_sent_t = time.monotonic()
-                print(f"[INFO] Sent live Gazebo leg 1 goal {target_xy} at t={goal_sent_t - t0:.1f}s (start=({px:.2f},{py:.2f}))")
-
-            now_t = time.monotonic()
-            if goal_sent:
-                dist = math.hypot(target_xy[0] - px, target_xy[1] - py)
-                if now_t - last_log_t >= 2.0:
-                    last_log_t = now_t
-                    print(
-                        f"[GAZEBO leg={leg} t={now_t - goal_sent_t:4.1f}s] pos=({px:5.2f},{py:5.2f}) "
-                        f"yb={float(pos.get('yaw_base',0)):+.2f} mode={nav_cur.get('passage_mode')} "
-                        f"state={nav_cur.get('nav_state')} plan={nav_cur.get('plan_status')} "
-                        f"dist={dist:4.2f}m obs_d={len(nav_cur.get('obs_dyn') or [])} "
-                        f"cl={nav_cur.get('min_clearance_m')} loc_inl={m_cur.get('inlier_ratio',0):.2f}"
-                    )
-                if leg == 1 and dist < 0.60:
-                    leg = 2
-                    target_xy = (1.20, 10.50)
-                    goal_pub.publish(String(data=json.dumps({"action": "set_goal", "x": target_xy[0], "y": target_xy[1]})))
-                    print(f"[INFO] Tunnel #1 cleared! Advancing to leg 2 goal {target_xy} at t={now_t - goal_sent_t:.1f}s")
-                elif leg == 2 and (dist < 0.35 or nav_cur.get("nav_state") == "HOLDING_GOAL"):
-                    arrived = True
-                    break
-
-        # Phase B: Solid-wall goal (0.05, 11.95) near current position -> must project & settle into HOLDING_GOAL!
-        wall_settled = False
-        wall_escape_frames = 0
-        if arrived:
-            goal_pub.publish(String(data=json.dumps({"action": "set_goal", "x": 0.05, "y": 11.95})))
-            tw = time.monotonic()
-            while time.monotonic() - tw < 12.0:
-                rclpy.spin_once(node, timeout_sec=0.05)
-                nav_cur = received.get("nav", {})
-                if nav_cur.get("nav_state") == "ESCAPE_STUCK":
-                    wall_escape_frames += 1
-                if time.monotonic() - tw > 0.6 and nav_cur.get("nav_state") == "HOLDING_GOAL":
-                    wall_settled = True
-                    break
-            print(f"[PHASE B] solid-wall goal (0.05,11.95) settled={wall_settled} escape_frames={wall_escape_frames}")
-
-        # Phase C: Emergency lock -> chassis_sim must immediately engage pause_tx and come to a full stop!
         lock_pause_ok = False
-        lock_coast_m = 99.0
-        post_brake_drift_m = 99.0
-        if arrived:
-            goal_pub.publish(String(data=json.dumps({"action": "set_goal", "x": 4.0, "y": 9.0})))
+        if link_ready:
+            pub_nav_cmd.publish(String(data=json.dumps({'action': 'set_lock', 'locked': True})))
             tl = time.monotonic()
-            while time.monotonic() - tl < 1.2:
-                rclpy.spin_once(node, timeout_sec=0.04)
-            p_before = received.get("nav", {}).get("pos") or {}
-            x0, y0 = float(p_before.get("x", 0.0)), float(p_before.get("y", 0.0))
-            goal_pub.publish(String(data=json.dumps({"action": "set_lock", "locked": True})))
-            tl2 = time.monotonic()
-            while time.monotonic() - tl2 < 0.7:
-                rclpy.spin_once(node, timeout_sec=0.04)
-                if received.get("chassis", {}).get("pause_tx") is True:
+            while time.monotonic() - tl < 1.5:
+                rclpy.spin_once(node, timeout_sec=0.05)
+                if latest.get('chassis', {}).get('pause_tx') is True:
                     lock_pause_ok = True
-            p_braked = received.get("nav", {}).get("pos") or {}
-            xb, yb = float(p_braked.get("x", 0.0)), float(p_braked.get("y", 0.0))
-            lock_coast_m = math.hypot(xb - x0, yb - y0)
-            tl3 = time.monotonic()
-            while time.monotonic() - tl3 < 0.6:
-                rclpy.spin_once(node, timeout_sec=0.04)
-            p_after = received.get("nav", {}).get("pos") or {}
-            post_brake_drift_m = math.hypot(float(p_after.get("x", 0.0)) - xb, float(p_after.get("y", 0.0)) - yb)
-            print(f"[PHASE C] emergency lock pause_tx={lock_pause_ok} coast={lock_coast_m:.3f}m post_brake_drift={post_brake_drift_m:.3f}m")
+                    break
+            pub_nav_cmd.publish(String(data=json.dumps({'action': 'set_lock', 'locked': False})))
+            rclpy.spin_once(node, timeout_sec=0.1)
 
-        discovered_nodes = sorted(set(node.get_node_names()))
+        ch_final = latest.get('chassis', {})
+        loc_final = latest.get('loc', {})
+        nav_final = latest.get('nav', {})
+        bag_dir_ok = (tmp_dir / 'session' / 'bag').is_dir()
         node.destroy_node()
         rclpy.shutdown()
 
-        loc = received.get("loc", {})
-        nav = received.get("nav", {})
-        ch = received.get("chassis", {})
-        match = loc.get("match") or {}
-        bag_dir_ok = (tmp_session / "bag").is_dir()
-
         print(
-            f"[SUMMARY] arrived={arrived} max_y={max_y_reached:.2f}m saw_duck={saw_duck} "
-            f"false_reroutes={false_reroutes} max_obs_dyn={max_obs_dyn} "
-            f"wall_settled={wall_settled} wall_escapes={wall_escape_frames} "
-            f"lock_pause_ok={lock_pause_ok} lock_coast={lock_coast_m:.3f}m post_drift={post_brake_drift_m:.3f}m "
-            f"loc_mode={loc.get('mode')} inl={match.get('inlier_ratio',0):.2f} "
-            f"chassis={ch.get('online')} auto_bag={bag_dir_ok}"
+            f'[SUMMARY] host={host_ip} lidar={lidar_ip} '
+            f'livox_pc={metrics["livox_pc_cnt"]}({metrics["livox_pc_pts"]}pts age={metrics["livox_pc_age_s"]:.2f}s) '
+            f'imu={metrics["livox_imu_cnt"]}(age={metrics["livox_imu_age_s"]:.2f}s) '
+            f'fused={metrics["fused_pc_cnt"]} zlio={metrics["zlio_odom_cnt"]} '
+            f'loc_odom={metrics["loc_odom_cnt"]}(tilt={metrics["loc_tilt_deg"]:.2f}deg) '
+            f'nav_state={nav_final.get("nav_state")} '
+            f'ch_online={ch_final.get("online")} proto={ch_final.get("protocol")} port={ch_final.get("port")} '
+            f'tx={ch_final.get("tx_frames",0)} rx={ch_final.get("rx_frames",0)} bad_crc={ch_final.get("bad_crc",0)} '
+            f'lock_ok={lock_pause_ok} auto_bag={bag_dir_ok}',
+            flush=True,
         )
 
         ok = (
-            goal_sent
-            and bool(loc.get("has_odom"))
-            and bool(ch.get("online"))
-            and bag_dir_ok
-            and arrived
-            and saw_duck
-            and false_reroutes == 0
-            and max_obs_dyn < 180
-            and wall_settled
-            and wall_escape_frames == 0
+            link_ready
+            and metrics['livox_pc_pts'] >= 1000
+            and metrics['livox_pc_age_s'] < 2.0
+            and metrics['livox_imu_age_s'] < 1.0
+            and metrics['loc_tilt_deg'] < 3.0
+            and bool(loc_final.get('has_odom'))
+            and bool(ch_final.get('online'))
+            and int(ch_final.get('tx_frames', 0)) >= 20
+            and int(ch_final.get('rx_frames', 0)) >= 50
+            and int(ch_final.get('bad_crc', 0)) == 0
+            and metrics['big_yaw_cnt'] >= 50
             and lock_pause_ok
-            and lock_coast_m < 0.90
-            and post_brake_drift_m < 0.08
+            and bag_dir_ok
         )
         if not ok:
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGINT)
             except Exception:
                 pass
-            out, _ = proc.communicate(timeout=6)
-            print("=== Launch Output ===\n" + out[-3000:], file=sys.stderr)
-            shutil.rmtree(tmp_session, ignore_errors=True)
+            try:
+                proc.wait(timeout=6)
+            except Exception:
+                pass
+            print('=== Launch Output (tail) ===\n' + ''.join(launch_tail)[-4000:], file=sys.stderr)
             return 1
 
-        shutil.rmtree(tmp_session, ignore_errors=True)
-        print("REAL_GAZEBO_3D_CLOSED_LOOP_NAV_PASSED")
+        print('UNIFIED_LIVE_STACK_E2E_PASSED', flush=True)
         return 0
     finally:
         try:
@@ -241,7 +307,12 @@ def main() -> int:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(main())

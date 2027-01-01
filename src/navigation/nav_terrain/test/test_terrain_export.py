@@ -311,3 +311,46 @@ def test_lzf_and_terrain_bin_reject_corrupt_inputs(tmp_path):
     p_trunc.write_bytes(struct.pack('<8sIIIffff', b'PNAVTRN2', 2, 10, 10, 0.05, 0.0, 0.0, 1.0) + b'\x00' * 10)
     with pytest.raises(ValueError):
         read_terrain_bin(p_trunc)
+
+
+def test_write_prior_low_pcd_uses_nearest_passable_ground_for_obstacle_cells(tmp_path):
+    from nav_terrain.point_cloud import read_pcd
+    from nav_terrain.terrain_v2 import _write_pcd_xyz_binary, write_prior_low_pcd_from_pcd
+
+    # Multi-elevation arena:
+    #   - Majority of FLAT cells sit at z=0.30m (so global modal z_floor == 0.30m)
+    #   - Left strip (cols 0..5) is lower FLAT ground at z=0.115m
+    #   - OBSTACLE wall at col 2 (elevation=1.80m roof height) stands on the low 0.115m ground
+    m = TerrainMap.blank(30, 10, 0.10, (0.0, 0.0))
+    m.terrain[:, :] = FLAT
+    m.elevation = np.full((10, 30), 0.30, dtype=np.float32)
+    m.elevation[:, :6] = 0.115
+    m.terrain[:, 2] = OBSTACLE
+    m.elevation[:, 2] = 1.80
+
+    # Source scanned PCD:
+    #   - Low wall at x=0.25 (inside col 2 OBSTACLE): z=0.22m (0.105m above local 0.115m ground, BELOW global 0.30m!)
+    #   - Low wall at x=0.25: z=0.55m
+    #   - Low flat floor sheet at x=0.45: z=0.115m (must be stripped)
+    #   - Upper flat floor sheet at x=1.50: z=0.30m (must be stripped)
+    #   - Upper wall at x=2.00: z=0.50m (must be kept)
+    src_pts = np.array([
+        [0.25, 0.50, 0.22],
+        [0.25, 0.50, 0.55],
+        [0.45, 0.50, 0.115],
+        [1.50, 0.50, 0.30],
+        [2.00, 0.50, 0.50],
+    ], dtype=np.float32)
+    src_pcd = tmp_path / 'scan.pcd'
+    _write_pcd_xyz_binary(src_pcd, src_pts)
+
+    out_pcd = tmp_path / 'prior_low.pcd'
+    n = write_prior_low_pcd_from_pcd(
+        out_pcd, src_pcd, z_min=0.08, z_max=1.00, voxel=0.02,
+        source_transform={'tx': 0.0, 'ty': 0.0, 'yaw_deg': 0.0},
+        target_tmap=m,
+    )
+    assert n == 3
+    kept = read_pcd(out_pcd)
+    zs = sorted(round(float(z), 3) for z in kept[:, 2])
+    assert zs == [0.22, 0.50, 0.55], f'Expected low wall z=0.22 kept and both floors stripped, got {zs}'

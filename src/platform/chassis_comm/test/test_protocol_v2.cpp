@@ -140,3 +140,52 @@ TEST(ProtocolV2Test, UplinkStreamingParserResyncsAcrossNoiseAndRejectsInvalidEnu
   EXPECT_FLOAT_EQ(out[1].goal_x, 8.5f);
   EXPECT_FLOAT_EQ(out[1].goal_y, 0.5f);
 }
+
+TEST(ProtocolV2Test, SupportsRmppV1ProtocolForSimMasterFactoryFirmware) {
+  // Captured live 15B 0xA4 frame from SimMaster tunnel_sentry (rmpp jelly_sentry main.elf)
+  {
+    const std::vector<uint8_t> live_frame = {
+        0xA4, 0x00, 0x00, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0D, 0x32};
+    UplinkParser parser(WireProtocol::RmppV1);
+    const auto got = parser.feed(live_frame.data(), live_frame.size());
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].goal_valid, 0);
+    EXPECT_NEAR(got[0].yaw_enc_rad, -4.7922e-5f, 1e-6f);
+    EXPECT_FLOAT_EQ(got[0].goal_x, 0.0f);
+    EXPECT_FLOAT_EQ(got[0].goal_y, 0.0f);
+  }
+
+  // Reference rmpp 15B 0xA4: yaw=pi/4, x=1.5, y=-2.5
+  {
+    const std::vector<uint8_t> ref = {
+        0xA4, 0xDB, 0x0F, 0x49, 0x3F, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0x20, 0xC0, 0x41, 0x20};
+    UplinkFeedback fb{1, WIRE_FOLD_UNFOLDED, static_cast<float>(M_PI * 0.25), 1.5f, -2.5f};
+    EXPECT_EQ(encodeUplink(fb, WireProtocol::RmppV1), ref);
+    UplinkParser parser(WireProtocol::RmppV1);
+    const auto got = parser.feed(ref.data(), ref.size());
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].goal_valid, 1);
+    EXPECT_FLOAT_EQ(got[0].yaw_enc_rad, static_cast<float>(M_PI * 0.25));
+    EXPECT_FLOAT_EQ(got[0].goal_x, 1.5f);
+    EXPECT_FLOAT_EQ(got[0].goal_y, -2.5f);
+  }
+
+  // Downlink rmpp_v1 A3 maps TUNNEL_DUCK -> is_through_hole=1, FREE_SPIN -> 0 with rel_yaw=0
+  {
+    DownlinkCmd cmd;
+    cmd.yaw_mode = WIRE_FREE_SPIN;
+    cmd.vx_gimbal = 1.0f;
+    cmd.wr_radps = 2.0f;
+    const auto frame = encodeDownlink(cmd, WireProtocol::RmppV1);
+    ASSERT_EQ(frame.size(), kDownlinkFrameSize);
+    EXPECT_EQ(frame[0], kSofDownlink);
+    EXPECT_EQ(frame[1], 0);
+    const uint16_t rx_crc = static_cast<uint16_t>(frame[22]) | (static_cast<uint16_t>(frame[23]) << 8);
+    EXPECT_EQ(rx_crc, crc16Modbus(frame.data(), 22));
+
+    cmd.yaw_mode = WIRE_TUNNEL_DUCK;
+    const auto duck = encodeDownlink(cmd, WireProtocol::RmppV1);
+    ASSERT_EQ(duck.size(), kDownlinkFrameSize);
+    EXPECT_EQ(duck[1], 1);
+  }
+}

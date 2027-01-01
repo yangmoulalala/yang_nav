@@ -24,7 +24,7 @@ echo "============================================================"
 
 echo "[1/6] C++20 & Python Package Unit Tests (colcon test)..."
 colcon test --base-paths src \
-  --packages-select bringup pnav_localization frontend chassis_comm sentry_nav_core nav_terrain sentry_gazebo lidar_fusion sentry_description \
+  --packages-select bringup pnav_localization frontend chassis_comm sentry_nav_core nav_terrain lidar_fusion sentry_description \
   --executor sequential --return-code-on-test-failure
 colcon test-result --all --verbose | tail -n 30
 
@@ -50,14 +50,11 @@ if [ -d "$ROOT_DIR/real_car_bag/202611292305/mapping_backup/bag" ] && [ -f "$ROO
 fi
 
 echo "[4/6] Live 5-Tab WebUI HTTP & Terrain API Smoke Test..."
+python3 "$ROOT_DIR/tests/webui/test_process_group_reaping.py"
 python3 "$ROOT_DIR/tests/webui/smoke_test_webui.py"
 
 echo "[5/6] Unified Single-Process ROS 2 Container Integration Test..."
-if [ -f "$ROOT_DIR/maps/rmul/RMUL2027_3V3_V1.0.0_terrain/terrain.bin" ]; then
-  python3 "$ROOT_DIR/tests/integration/test_single_process_container.py"
-else
-  echo "[SKIP] Official RMUL terrain map not present under maps/rmul/; skipping Gazebo RMUL closed-loop test."
-fi
+python3 "$ROOT_DIR/tests/integration/test_single_process_container.py"
 
 if [ "$MODE" = "--full" ]; then
   echo "[6/6] Full Mode: Power-Safe Atomic PCD Durability & Active Terrain Map Consistency Check..."

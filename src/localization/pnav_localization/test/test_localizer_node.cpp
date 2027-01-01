@@ -4,17 +4,20 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <localization_interfaces/msg/frontend_frame.hpp>
 #include <localization_interfaces/msg/frontend_odometry.hpp>
 #include <localization_interfaces/msg/frontend_session.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 #include <thread>
 #include <vector>
 
 #include "pnav_localization/localizer_node.hpp"
+#include "pnav_localization/pcd_io.hpp"
 
 namespace {
 
@@ -740,4 +743,400 @@ TEST(LocalizerNodeTest, LateTfReanchorLeverArmTwistAndFourDofEpochReanchor) {
   tester.reset();
   std::filesystem::remove(cfg_path);
   std::filesystem::remove_all(session_dir);
+}
+
+namespace {
+
+sensor_msgs::msg::PointCloud2 encodeCloudXYZ(const pnav_localization::PointList& pts) {
+  sensor_msgs::msg::PointCloud2 msg;
+  msg.height = 1;
+  msg.width = static_cast<uint32_t>(pts.size());
+  msg.point_step = 12;
+  msg.row_step = msg.width * 12;
+  msg.is_dense = true;
+  const char* names[3] = {"x", "y", "z"};
+  for (int i = 0; i < 3; ++i) {
+    sensor_msgs::msg::PointField f;
+    f.name = names[i];
+    f.offset = static_cast<uint32_t>(i * 4);
+    f.datatype = sensor_msgs::msg::PointField::FLOAT32;
+    f.count = 1;
+    msg.fields.push_back(f);
+  }
+  msg.data.resize(pts.size() * 12);
+  for (size_t i = 0; i < pts.size(); ++i) {
+    const float xyz[3] = {pts[i].x(), pts[i].y(), pts[i].z()};
+    std::memcpy(msg.data.data() + i * 12, xyz, 12);
+  }
+  return msg;
+}
+
+void writeFlatOrSlopedTerrainBin(const std::filesystem::path& path,
+                                 uint32_t w, uint32_t h, float res_m,
+                                 const std::function<float(uint32_t, uint32_t)>& z_fn) {
+  std::vector<uint8_t> labels(static_cast<size_t>(w) * h, 0);
+  std::vector<uint8_t> triggers(static_cast<size_t>(w) * h, 0);
+  std::vector<float> z_ground(static_cast<size_t>(w) * h, 0.0f);
+  for (uint32_t r = 0; r < h; ++r) {
+    for (uint32_t c = 0; c < w; ++c) {
+      z_ground[static_cast<size_t>(r) * w + c] = z_fn(r, c);
+    }
+  }
+  std::ofstream ofs(path, std::ios::binary);
+  ofs.write("PNAVTRN2", 8);
+  const uint32_t ver = 2;
+  ofs.write(reinterpret_cast<const char*>(&ver), 4);
+  ofs.write(reinterpret_cast<const char*>(&w), 4);
+  ofs.write(reinterpret_cast<const char*>(&h), 4);
+  ofs.write(reinterpret_cast<const char*>(&res_m), 4);
+  const float ox = 0.0f, oy = 0.0f, tm = 1.0f;
+  ofs.write(reinterpret_cast<const char*>(&ox), 4);
+  ofs.write(reinterpret_cast<const char*>(&oy), 4);
+  ofs.write(reinterpret_cast<const char*>(&tm), 4);
+  ofs.write(reinterpret_cast<const char*>(labels.data()), static_cast<std::streamsize>(labels.size()));
+  ofs.write(reinterpret_cast<const char*>(triggers.data()), static_cast<std::streamsize>(triggers.size()));
+  ofs.write(reinterpret_cast<const char*>(z_ground.data()),
+            static_cast<std::streamsize>(z_ground.size() * sizeof(float)));
+}
+
+pnav_localization::PointList makeBoxArenaPrior(float z_base = 0.0f) {
+  pnav_localization::PointList pts;
+  auto addWall = [&](float x0, float y0, float x1, float y1) {
+    const float len = std::hypot(x1 - x0, y1 - y0);
+    const int steps = std::max(2, static_cast<int>(len / 0.08f));
+    for (int i = 0; i <= steps; ++i) {
+      const float t = static_cast<float>(i) / steps;
+      const float x = x0 + t * (x1 - x0);
+      const float y = y0 + t * (y1 - y0);
+      for (float z = z_base + 0.12f; z <= z_base + 0.85f; z += 0.08f) {
+        pts.emplace_back(x, y, z);
+      }
+    }
+  };
+  addWall(0.5f, 0.5f, 11.5f, 0.5f);
+  addWall(11.5f, 0.5f, 11.5f, 7.5f);
+  addWall(11.5f, 7.5f, 0.5f, 7.5f);
+  addWall(0.5f, 7.5f, 0.5f, 0.5f);
+  addWall(3.5f, 2.0f, 5.5f, 2.0f);
+  addWall(5.5f, 2.0f, 5.5f, 5.0f);
+  addWall(7.5f, 3.0f, 9.0f, 3.0f);
+  return pts;
+}
+
+}  // namespace
+
+TEST(LocalizerNodeTest, EpochResetClampsBlownUpZAndSoftMatchGentlyCorrectsDriftedZ) {
+  RclcppGuard guard;
+  const auto work_dir = std::filesystem::temp_directory_path() / "pnav_test_loc_z_fix";
+  std::filesystem::remove_all(work_dir);
+  std::filesystem::create_directories(work_dir / "map");
+  const auto session_dir = work_dir / "session";
+
+  // Terrain: flat z=0.30m for x < 6.0, smooth 10% ramp rising from 0.30m at x=6.0 to 0.60m at x=9.0
+  const auto terr_bin = work_dir / "map" / "terrain.bin";
+  writeFlatOrSlopedTerrainBin(terr_bin, 120, 80, 0.10f, [](uint32_t, uint32_t c) {
+    const float x = (c + 0.5f) * 0.10f;
+    if (x < 6.0f) return 0.30f;
+    if (x > 9.0f) return 0.60f;
+    return 0.30f + 0.10f * (x - 6.0f);
+  });
+
+  // Prior walls sitting on terrain z_ground(x)
+  pnav_localization::PointList prior;
+  for (const auto& p : makeBoxArenaPrior(0.0f)) {
+    const float gz = (p.x() < 6.0f) ? 0.30f : ((p.x() > 9.0f) ? 0.60f : (0.30f + 0.10f * (p.x() - 6.0f)));
+    prior.emplace_back(p.x(), p.y(), p.z() + gz);
+  }
+  ASSERT_TRUE(pnav_localization::writePcdAtomic((work_dir / "map" / "prior_low.pcd").string(), prior));
+
+  const std::string cfg_path = writeTempNavConfig(
+      "pnav_test_loc_z_fix.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: true\n"
+      "  match_on_startup: false\n"
+      "  continuous_match_correction: true\n"
+      "  mid_match_relocalization: false\n"
+      "arena:\n"
+      "  spawn_pose_self: [2.5, 4.0, 0.0]\n"
+      "  gimbal_height_m: 0.05\n"
+      "  prior_map_dir: " + (work_dir / "map").string() + "\n"
+      "  terrain_file: " + terr_bin.string() + "\n"
+      "matcher:\n"
+      "  match_z_min_m: 0.08\n"
+      "  match_z_max_m: 1.00\n"
+      "  continuous_period_s: 0.1\n"
+      "  soft_max_z_step_m: 0.02\n");
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto loc_node = std::make_shared<pnav_localization::LocalizerNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("localizer_z_fix_tester");
+
+  nav_msgs::msg::Odometry last_odom;
+  bool got_odom = false;
+  auto odom_sub = tester->create_subscription<nav_msgs::msg::Odometry>(
+      "/localization/odometry", 30, [&](const nav_msgs::msg::Odometry::SharedPtr m) {
+        last_odom = *m;
+        got_odom = true;
+      });
+  auto pred_pub = tester->create_publisher<localization_interfaces::msg::FrontendOdometry>("/frontend/odometry", 30);
+  auto frame_pub = tester->create_publisher<localization_interfaces::msg::FrontendFrame>("/frontend/frame", 30);
+  auto sess_pub = tester->create_publisher<localization_interfaces::msg::FrontendSession>(
+      "/frontend/session", rclcpp::QoS(5).reliable().transient_local());
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(loc_node);
+  exec.add_node(tester);
+  auto pump = [&](int ms = 40) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  pump(50);
+
+  // 1. Simulate ZLIO vertical blow-up before epoch reset (odom z jumps to +1.04m -> map z=1.39m!)
+  {
+    localization_interfaces::msg::FrontendOdometry m;
+    m.instance_id = 1;
+    m.epoch = 1;
+    m.odometry.header.stamp = makeStamp(1, 0);
+    m.odometry.pose.pose.orientation.w = 1.0;
+    pred_pub->publish(m);
+    pump(35);
+    ASSERT_TRUE(got_odom);
+    EXPECT_NEAR(last_odom.pose.pose.position.z, 0.35, 0.02);
+
+    m.odometry.header.stamp = makeStamp(1, 200000000u);
+    m.odometry.pose.pose.position.z = 1.04;  // blown up to map z=1.39m!
+    pred_pub->publish(m);
+    pump(35);
+    EXPECT_NEAR(last_odom.pose.pose.position.z, 1.39, 0.02);
+  }
+
+  // 2. ZLIO autonomous reset (epoch 1 -> 2): new-epoch odom starts at z=0.0; map Z MUST clamp back to ~0.35m!
+  {
+    localization_interfaces::msg::FrontendSession sess;
+    sess.instance_id = 1;
+    sess.epoch = 2;
+    sess_pub->publish(sess);
+    pump(30);
+
+    localization_interfaces::msg::FrontendOdometry m;
+    m.instance_id = 1;
+    m.epoch = 2;
+    m.odometry.header.stamp = makeStamp(1, 500000000u);
+    m.odometry.pose.pose.position.z = 0.0;
+    m.odometry.pose.pose.orientation.w = 1.0;
+    pred_pub->publish(m);
+    pump(40);
+    EXPECT_NEAR(last_odom.pose.pose.position.z, 0.35, 0.02)
+        << "Epoch reset froze pre-reset blown-up Z instead of clamping to terrain ground + body_height!";
+  }
+
+  // 3. Drive onto slope at x=7.5 (dx=+5.0, terrain z_ground=0.45m, true z=0.50m) with +0.08m vertical drift (z=0.58m),
+  //    then feed clean scans: soft match must gently pull Z back toward 0.50m in <=0.02m steps!
+  Eigen::Isometry3d T_slope_true = Eigen::Isometry3d::Identity();
+  T_slope_true.translation() = Eigen::Vector3d(7.5, 4.0, 0.50);
+  const Eigen::Isometry3d T_slope_inv = T_slope_true.inverse();
+  pnav_localization::PointList slope_scan;
+  for (const auto& pw : prior) {
+    if ((pw.head<2>() - Eigen::Vector2f(7.5f, 4.0f)).norm() < 6.0f) {
+      slope_scan.push_back((T_slope_inv * pw.cast<double>()).cast<float>());
+    }
+  }
+  const auto cloud_msg = encodeCloudXYZ(slope_scan);
+
+  double prev_z = 0.58;
+  for (int step = 0; step < 6; ++step) {
+    localization_interfaces::msg::FrontendFrame fm;
+    fm.instance_id = 1;
+    fm.epoch = 2;
+    fm.odometry.header.stamp = makeStamp(2 + step, 0);
+    fm.odometry.pose.pose.position.x = 5.0;   // map x = 2.5 + 5.0 = 7.5
+    fm.odometry.pose.pose.position.y = 0.0;
+    fm.odometry.pose.pose.position.z = 0.23;  // 0.35 + 0.23 = 0.58 (+0.08m drifted above slope 0.50m)
+    fm.odometry.pose.pose.orientation.w = 1.0;
+    fm.cloud = cloud_msg;
+    frame_pub->publish(fm);
+    pump(45);
+    const double cur_z = last_odom.pose.pose.position.z;
+    EXPECT_LE(prev_z - cur_z, 0.021 + 1e-4) << "Soft Z pull exceeded soft_max_z_step_m=0.02m!";
+    prev_z = cur_z;
+  }
+  // After 5+ soft-match steps, Z must converge tightly to slope target 0.50m (0.45m slope + 0.05m body_h)
+  EXPECT_NEAR(last_odom.pose.pose.position.z, 0.50, 0.025);
+
+  exec.remove_node(loc_node);
+  exec.remove_node(tester);
+  loc_node.reset();
+  tester.reset();
+  std::filesystem::remove(cfg_path);
+  std::filesystem::remove_all(work_dir);
+}
+
+TEST(LocalizerNodeTest, DecoupledMidMatchRelocalizerSwitchOffVsOnAndPauseGate) {
+  RclcppGuard guard;
+  const auto work_dir = std::filesystem::temp_directory_path() / "pnav_test_loc_mid_reloc";
+  std::filesystem::remove_all(work_dir);
+  std::filesystem::create_directories(work_dir / "map");
+  const auto session_dir = work_dir / "session";
+
+  const auto terr_bin = work_dir / "map" / "terrain.bin";
+  writeFlatOrSlopedTerrainBin(terr_bin, 120, 80, 0.10f, [](uint32_t, uint32_t) { return 0.0f; });
+  const auto prior = makeBoxArenaPrior(0.0f);
+  ASSERT_TRUE(pnav_localization::writePcdAtomic((work_dir / "map" / "prior_low.pcd").string(), prior));
+
+  const std::string cfg_path = writeTempNavConfig(
+      "pnav_test_loc_mid_reloc.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: true\n"
+      "  match_on_startup: false\n"
+      "  continuous_match_correction: false\n"
+      "  mid_match_relocalization: false\n"
+      "arena:\n"
+      "  spawn_pose_self: [2.5, 4.0, 0.0]\n"
+      "  gimbal_height_m: 0.05\n"
+      "  prior_map_dir: " + (work_dir / "map").string() + "\n"
+      "  terrain_file: " + terr_bin.string() + "\n"
+      "matcher:\n"
+      "  match_z_min_m: 0.08\n"
+      "  match_z_max_m: 1.00\n"
+      "  continuous_period_s: 0.2\n"
+      "  mid_match_cooldown_s: 1.0\n"
+      "  mid_match_search_radius_m: 3.5\n");
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto loc_node = std::make_shared<pnav_localization::LocalizerNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("localizer_mid_reloc_tester");
+
+  nav_msgs::msg::Odometry last_odom;
+  std::string last_status;
+  auto odom_sub = tester->create_subscription<nav_msgs::msg::Odometry>(
+      "/localization/odometry", 30, [&](const nav_msgs::msg::Odometry::SharedPtr m) { last_odom = *m; });
+  auto status_sub = tester->create_subscription<std_msgs::msg::String>(
+      "/localization/status_json", 20, [&](const std_msgs::msg::String::SharedPtr m) { last_status = m->data; });
+  auto frame_pub = tester->create_publisher<localization_interfaces::msg::FrontendFrame>("/frontend/frame", 30);
+  auto sess_pub = tester->create_publisher<localization_interfaces::msg::FrontendSession>(
+      "/frontend/session", rclcpp::QoS(5).reliable().transient_local());
+  auto cmd_pub = tester->create_publisher<std_msgs::msg::String>("/localization/command_json", 10);
+  auto pause_pub = tester->create_publisher<std_msgs::msg::Bool>("/nav/pause_match_update", 10);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(loc_node);
+  exec.add_node(tester);
+  auto pump = [&](int ms = 50) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  pump(80);
+
+  // Build scan from true kidnapped robot pose (4.0, 5.2, yaw=70 deg) while map believes it is at (2.5, 4.0, yaw=0)
+  const double true_x = 4.0, true_y = 5.2, true_yaw = 70.0 * M_PI / 180.0;
+  Eigen::Isometry3d T_true = Eigen::Isometry3d::Identity();
+  T_true.linear() = Eigen::AngleAxisd(true_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  T_true.translation() = Eigen::Vector3d(true_x, true_y, 0.05);
+  const Eigen::Isometry3d T_inv = T_true.inverse();
+  pnav_localization::PointList kidnapped_scan;
+  for (const auto& pw : prior) {
+    if ((pw.head<2>() - Eigen::Vector2f(true_x, true_y)).norm() < 7.5f) {
+      kidnapped_scan.push_back((T_inv * pw.cast<double>()).cast<float>());
+    }
+  }
+  const auto cloud_msg = encodeCloudXYZ(kidnapped_scan);
+
+  auto publishFrame = [&](uint64_t epoch, int32_t sec, uint32_t nsec) {
+    localization_interfaces::msg::FrontendFrame fm;
+    fm.instance_id = 1;
+    fm.epoch = epoch;
+    fm.odometry.header.stamp = makeStamp(sec, nsec);
+    fm.odometry.pose.pose.orientation.w = 1.0;
+    fm.cloud = cloud_msg;
+    frame_pub->publish(fm);
+    pump(40);
+  };
+
+  // 1. Switch OFF (default): epoch reset + post-reset frames MUST NOT trigger mid-match relocalization!
+  publishFrame(1, 1, 0);
+  publishFrame(1, 1, 100000000u);
+  {
+    localization_interfaces::msg::FrontendSession sess;
+    sess.instance_id = 1;
+    sess.epoch = 2;
+    sess_pub->publish(sess);
+    pump(30);
+  }
+  publishFrame(2, 2, 0);
+  publishFrame(2, 2, 100000000u);
+  pump(250);
+  EXPECT_NE(last_status.find("\"mid_match_relocalization\":false"), std::string::npos) << last_status;
+  EXPECT_NE(last_status.find("\"mid_match_reloc_triggers\":0"), std::string::npos) << last_status;
+  EXPECT_NEAR(last_odom.pose.pose.position.x, 2.5, 0.05);
+
+  // 2. Enable switch live, BUT set pause_match_update=true (TUNNEL_DUCK): epoch reset must NOT trigger!
+  {
+    std_msgs::msg::String cmd;
+    cmd.data = "{\"action\":\"set_switches\",\"mid_match_relocalization\":true}";
+    cmd_pub->publish(cmd);
+    std_msgs::msg::Bool pb;
+    pb.data = true;
+    pause_pub->publish(pb);
+    pump(50);
+
+    localization_interfaces::msg::FrontendSession sess;
+    sess.instance_id = 1;
+    sess.epoch = 3;
+    sess_pub->publish(sess);
+    pump(30);
+  }
+  publishFrame(3, 3, 0);
+  publishFrame(3, 3, 100000000u);
+  pump(250);
+  EXPECT_NE(last_status.find("\"mid_match_reloc_triggers\":0"), std::string::npos) << last_status;
+
+  // 3. Unpause & trigger epoch reset (epoch 3 -> 4) with continuous_match_correction STILL FALSE (decoupled!):
+  //    Must trigger async global relocalization and recover true pose (4.0, 5.2, yaw=70 deg)!
+  {
+    std_msgs::msg::Bool pb;
+    pb.data = false;
+    pause_pub->publish(pb);
+    pump(40);
+
+    localization_interfaces::msg::FrontendSession sess;
+    sess.instance_id = 1;
+    sess.epoch = 4;
+    sess_pub->publish(sess);
+    pump(30);
+  }
+  publishFrame(4, 5, 0);
+  publishFrame(4, 5, 100000000u);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+  while (std::chrono::steady_clock::now() < deadline) {
+    exec.spin_some();
+    if (last_status.find("\"mid_match_reloc_applied\":1") != std::string::npos) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  publishFrame(4, 6, 0);
+  pump(120);
+
+  EXPECT_NE(last_status.find("\"mid_match_relocalization\":true"), std::string::npos) << last_status;
+  EXPECT_NE(last_status.find("\"mid_match_reloc_triggers\":1"), std::string::npos) << last_status;
+  EXPECT_NE(last_status.find("\"mid_match_reloc_applied\":1"), std::string::npos) << last_status;
+  EXPECT_NEAR(last_odom.pose.pose.position.x, true_x, 0.12);
+  EXPECT_NEAR(last_odom.pose.pose.position.y, true_y, 0.12);
+
+  exec.remove_node(loc_node);
+  exec.remove_node(tester);
+  loc_node.reset();
+  tester.reset();
+  std::filesystem::remove(cfg_path);
+  std::filesystem::remove_all(work_dir);
 }

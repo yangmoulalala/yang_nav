@@ -32,10 +32,30 @@ void Semaphore::Signal() {
   cv_.notify_one();
 }
 
-void Semaphore::Wait() {
+bool Semaphore::Wait() {
   std::unique_lock<std::mutex> lock(mutex_);
-  cv_.wait(lock, [=] { return count_ > 0; });
+  cv_.wait(lock, [this] { return count_ > 0 || stopped_; });
+  if (stopped_) {
+    return false;
+  }
   --count_;
+  return true;
+}
+
+void Semaphore::Stop() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  stopped_ = true;
+  cv_.notify_all();
+}
+
+void Semaphore::Reset() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  stopped_ = false;
+}
+
+int Semaphore::GetCount() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return count_;
 }
 
 } // namespace livox_ros

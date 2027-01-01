@@ -24,6 +24,7 @@
 
 #include "pnav_localization/auto_mapper.hpp"
 #include "pnav_localization/lowband_matcher.hpp"
+#include "pnav_localization/mid_match_relocalizer.hpp"
 #include "pnav_localization/terrain_elevation.hpp"
 
 namespace pnav_localization {
@@ -38,6 +39,13 @@ private:
     double stamp_s = 0.0;
     Eigen::Isometry3d T_odom_sensor = Eigen::Isometry3d::Identity();
     PointList points_sensor;
+  };
+
+  enum class MatchRequestKind {
+    STARTUP_AUTO,
+    MANUAL_CANDIDATE,
+    MANUAL_AUTO,
+    MID_MATCH_RELOC,
   };
 
   void loadNavigationConfig(const std::string& config_path);
@@ -57,10 +65,13 @@ private:
   void publishStatusJson();
   PointList buildAccumulatedLeveledCloud(const Eigen::Isometry3d& T_odom_body_latest,
                                          double latest_stamp_s) const;
-  void launchAsyncMatch(double hint_x, double hint_y, double hint_yaw, bool auto_apply);
-  void runStartupOrManualMatch(double hint_x, double hint_y, double hint_yaw, bool auto_apply);
+  void launchAsyncMatch(double hint_x, double hint_y, double hint_yaw,
+                        MatchRequestKind kind, float search_radius_override_m = -1.0f);
+  void runStartupOrManualMatch(double hint_x, double hint_y, double hint_yaw,
+                               MatchRequestKind kind, float search_radius_override_m = -1.0f);
   void applyMapBodyPose(double x, double y, double yaw, bool anchor_z = true,
-                        const Eigen::Isometry3d* ref_T_odom_body = nullptr);
+                        const Eigen::Isometry3d* ref_T_odom_body = nullptr,
+                        const double* explicit_z = nullptr);
   double targetAnchorZ(double x, double y, bool use_prior) const;
   void computeLocalMatchBand(double x, double y, bool use_prior,
                              float& z_min_out, float& z_max_out) const;
@@ -92,7 +103,11 @@ private:
   double continuous_period_s_ = 0.5;
   double soft_max_trans_step_m_ = 0.03;
   double soft_max_rot_step_rad_ = 1.5 * M_PI / 180.0;
+  double soft_max_z_step_m_ = 0.02;
   double auto_map_save_period_s_ = 10.0;
+
+  // Decoupled mid-match divergence relocalization policy (guarded by state_mtx_)
+  MidMatchRelocalizer mid_match_reloc_;
 
   // Extrinsic sensor <- body (guarded by state_mtx_)
   Eigen::Isometry3d T_sensor_body_ = Eigen::Isometry3d::Identity();

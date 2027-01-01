@@ -6,7 +6,21 @@
 
 namespace chassis_comm {
 
-// Navigation USB-CDC binary protocol (0xA3 downlink 24B, 0xA4 uplink 17B, CRC16/MODBUS).
+// Navigation USB-CDC binary protocol:
+// - V2 (default real car): 24B 0xA3 downlink (yaw_mode, vx, vy, wr, x, y),
+//   17B 0xA4 uplink (goal_valid, fold_state, yaw, x, y), CRC16/MODBUS.
+// - RmppV1 (upstream rmpp / SimMaster factory tunnel_sentry main.elf):
+//   24B 0xA3 downlink (is_through_hole, vx, vy, rel_yaw, x, y),
+//   15B 0xA4 uplink (yaw, x, y), CRC16/MODBUS.
+
+enum class WireProtocol : uint8_t {
+  V2 = 0,
+  RmppV1 = 1
+};
+
+inline const char* wireProtocolName(WireProtocol p) {
+  return p == WireProtocol::RmppV1 ? "rmpp_v1" : "v2";
+}
 
 enum YawModeWire : uint8_t {
   WIRE_FREE_SPIN = 0,   // MCU free-spins, requests UNFOLDED
@@ -60,23 +74,31 @@ constexpr uint8_t kSofDownlink = 0xA3;
 constexpr uint8_t kSofUplink = 0xA4;
 constexpr size_t kDownlinkFrameSize = 24;
 constexpr size_t kUplinkFrameSize = 17;
+constexpr size_t kUplinkRmppV1FrameSize = 15;
 
 uint16_t crc16Modbus(const uint8_t* data, size_t len);
 
 /// Encode downlink A3 frame; returns empty vector if fields are invalid/NaN.
-std::vector<uint8_t> encodeDownlink(const DownlinkCmd& cmd);
+std::vector<uint8_t> encodeDownlink(const DownlinkCmd& cmd, WireProtocol protocol = WireProtocol::V2);
 /// Encode uplink A4 frame (used by PTY/simulation tests).
-std::vector<uint8_t> encodeUplink(const UplinkFeedback& fb);
+std::vector<uint8_t> encodeUplink(const UplinkFeedback& fb, WireProtocol protocol = WireProtocol::V2);
 
 /// Byte-wise streaming parser with CRC16/MODBUS resync and NaN/Inf rejection.
 class UplinkParser {
 public:
+  explicit UplinkParser(WireProtocol protocol = WireProtocol::V2) : protocol_(protocol) {}
+  void setProtocol(WireProtocol protocol) {
+    protocol_ = protocol;
+    buf_.clear();
+  }
+  WireProtocol protocol() const { return protocol_; }
   void reset() { buf_.clear(); }
   std::vector<UplinkFeedback> feed(const uint8_t* data, size_t len);
   uint64_t badCrcCount() const { return bad_crc_; }
   uint64_t validFrameCount() const { return valid_frames_; }
 
 private:
+  WireProtocol protocol_ = WireProtocol::V2;
   std::vector<uint8_t> buf_;
   uint64_t bad_crc_ = 0;
   uint64_t valid_frames_ = 0;

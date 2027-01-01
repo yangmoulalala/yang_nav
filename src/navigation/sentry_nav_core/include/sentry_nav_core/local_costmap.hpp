@@ -113,6 +113,101 @@ public:
   /// - Aligned: 20 overlapping disks (16 perimeter r=0.060m + 4 interior r=0.145m) -> zero thin-pillar miss!
   float sweptSquareClearance(float x, float y, float yaw_base, float spin_sweep_rad) const;
 
+  /// Lightweight read-only view for zero-overhead inline A* cost queries.
+  struct CostView {
+    int width = 0;
+    int height = 0;
+    bool ignore_dynamic = false;
+    bool uses_prior = true;
+    bool has_confirmed_prior_clear = false;
+    bool has_tactical = false;
+    float unknown_cell_cost = 2.0f;
+    float no_go_soft_cost = 50.0f;
+    float dyn_pen = 320.0f;
+    float half_w_plus_004 = 0.337f;
+    float inv_half_w = 1.0f / 0.297f;
+    float r_circ_plus_006 = 0.480f;
+    float inv_spin_span = 1.0f / 0.183f;
+    float inflation_radius_m = 0.65f;
+    float inv_infl_span = 1.0f / 0.353f;
+    const uint8_t* unknown_mask = nullptr;
+    const uint8_t* soft_nogo = nullptr;
+    const uint8_t* tunnel_mask = nullptr;
+    const uint8_t* tunnel_body_mask = nullptr;
+    const uint8_t* static_base_occ = nullptr;
+    const uint8_t* confirmed_prior_cleared = nullptr;
+    const uint8_t* hard_safety_occ = nullptr;
+    const uint8_t* dyn_occ = nullptr;
+    const uint8_t* fused_occ = nullptr;
+    const float* eff_static_esdf = nullptr;
+    const float* signed_esdf = nullptr;
+    const float* hard_safety_esdf = nullptr;
+    const TacticalBitMask* tactical = nullptr;
+
+    inline bool isStaticBaseOcc(size_t idx) const {
+      return (static_base_occ[idx] != 0) &&
+             (!has_confirmed_prior_clear || confirmed_prior_cleared[idx] == 0);
+    }
+
+    inline bool isPlanningBlocked(size_t idx) const {
+      if (isStaticBaseOcc(idx)) return true;
+      return !ignore_dynamic && (tunnel_body_mask[idx] == 0) && (dyn_occ[idx] != 0);
+    }
+
+    inline bool isFusedOcc(size_t idx) const {
+      return fused_occ[idx] != 0;
+    }
+
+    inline float planningEsdf(size_t idx) const {
+      const bool in_tunnel_body = (tunnel_body_mask[idx] != 0);
+      const float esdf_s = eff_static_esdf[idx];
+      return (ignore_dynamic || in_tunnel_body) ? esdf_s : std::min(esdf_s, signed_esdf[idx]);
+    }
+
+    inline float rescueCellCost(int col, int row, size_t idx, float full_cost) const {
+      // Preserve full wall/obstacle/no-go/tactical/pinch penalties, while compressing only the
+      // passable spin-inflation halo (d >= aligned chassis half-width) so weighted rescue walks
+      // decisively down long narrow 0.80m corridors instead of flooding 100k open-arena cells.
+      if (isPlanningBlocked(idx) || soft_nogo[idx]) return full_cost;
+      if (has_tactical && tactical->isMasked(col, row)) return full_cost;
+      const float half_w = half_w_plus_004 - 0.04f;
+      if (planningEsdf(idx) < half_w) return full_cost;
+      return 1.0f + std::min(full_cost - 1.0f, 1.5f);
+    }
+
+    inline float cellCost(int col, int row, size_t idx) const {
+      float cost = 1.0f;
+      if (unknown_mask[idx]) cost += unknown_cell_cost;
+      if (soft_nogo[idx]) cost += no_go_soft_cost;
+      if (has_tactical) cost += tactical->cellSoftCost(col, row);
+
+      const bool in_tunnel_body = (tunnel_body_mask[idx] != 0);
+      const bool eff_static_occ = isStaticBaseOcc(idx);
+      const float esdf_s = eff_static_esdf[idx];
+      const float d = (ignore_dynamic || in_tunnel_body) ? esdf_s : std::min(esdf_s, signed_esdf[idx]);
+      if (!ignore_dynamic && !in_tunnel_body && dyn_occ[idx]) {
+        cost += dyn_pen + std::max(0.0f, -d) * 300.0f;
+      }
+      if (eff_static_occ) {
+        cost += 5000.0f + std::max(0.0f, -esdf_s) * 4000.0f;
+        if (hard_safety_occ[idx]) {
+          cost += 2000.0f + std::max(0.0f, -hard_safety_esdf[idx]) * 4000.0f;
+        }
+      } else if (d < half_w_plus_004) {
+        cost += (tunnel_mask[idx] ? 35.0f : 120.0f) * (half_w_plus_004 - d) * inv_half_w;
+      } else if (!tunnel_mask[idx] && d < r_circ_plus_006) {
+        const float t = (r_circ_plus_006 - d) * inv_spin_span;
+        cost += 45.0f * t * t;
+      } else if (d < inflation_radius_m) {
+        const float t = (inflation_radius_m - d) * inv_infl_span;
+        cost += (tunnel_mask[idx] ? 1.5f : 6.0f) * t * t;
+      }
+      return cost;
+    }
+  };
+
+  CostView makeCostView(bool ignore_dynamic = false) const;
+
   /// Cell traversal cost for Always-Plan A* (immutable static prior + dynamic + soft NO_GO + optimistic unknown).
   float cellTraversalCost(int col, int row, bool ignore_dynamic = false) const;
   bool isCellOccupied(int col, int row, bool ignore_dynamic = false) const;

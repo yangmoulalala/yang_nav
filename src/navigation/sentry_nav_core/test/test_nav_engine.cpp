@@ -2,6 +2,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <vector>
@@ -3710,4 +3711,132 @@ TEST(NavEngineTest, MppiSurvivesNonFiniteTargetAxisWithoutPoisoningWarmStart) {
   const MppiOutput m2 = mppi.solve(mi, path, eng.costmap());
   EXPECT_TRUE(m2.vel_world.allFinite() && m2.vel_world.x() > 0.1f);
   EXPECT_TRUE(std::isfinite(m2.wr_radps));
+}
+
+TEST(NavEngineTest, CostViewMatchesCellTraversalCostAcrossAllLayers) {
+  LocalCostmap cm;
+  CostmapConfig cfg;
+  cfg.arena_length_m = 8.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.grid_resolution_m = 0.05f;
+  cm.configure(cfg);
+
+  TerrainGrid tg;
+  tg.createSynthetic(160, 120, 0.05f, 0.0f, 0.0f);
+  tg.setRect(2.0f, 2.0f, 3.0f, 3.0f, TERRAIN_OBSTACLE);
+  tg.setRect(4.0f, 1.0f, 5.0f, 1.8f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+  tg.setRect(5.5f, 3.0f, 6.5f, 4.0f, TERRAIN_STEP_HIGH);
+  tg.setRect(0.5f, 4.5f, 1.5f, 5.5f, TERRAIN_UNKNOWN);
+  tg.rebuildTunnelTrigger(1.0f);
+
+  std::vector<Eigen::Vector3f> cloud = {{1.5f, 1.5f, 0.12f}, {1.55f, 1.5f, 0.12f}};
+  cm.update(1.0, Eigen::Isometry3d::Identity(), pose2d(1.0, 1.0, 0.0), 0.0, cloud, &tg, true, false, true);
+  cm.update(1.1, Eigen::Isometry3d::Identity(), pose2d(1.0, 1.0, 0.0), 0.0, cloud, &tg, true, false, true);
+  cm.setTacticalCircle("fire_zone", Eigen::Vector2f(6.0f, 1.5f), 0.6f, 1.1, 10.0, 35.0f);
+
+  for (bool ignore_dyn : {false, true}) {
+    const auto cv = cm.makeCostView(ignore_dyn);
+    for (int r = 0; r < cm.height(); r += 3) {
+      for (int c = 0; c < cm.width(); c += 3) {
+        const size_t idx = static_cast<size_t>(r) * cm.width() + c;
+        EXPECT_NEAR(cv.cellCost(c, r, idx), cm.cellTraversalCost(c, r, ignore_dyn), 1e-3f)
+            << "Mismatch at (" << c << "," << r << ") ignore_dyn=" << ignore_dyn;
+      }
+    }
+  }
+}
+
+TEST(NavEngineTest, RmucOccupiedGoalPlansCompleteAndFastWithoutWholeMapFlood) {
+  TerrainGrid tg;
+  tg.createSynthetic(560, 300, 0.05f, 0.0f, 0.0f);
+  // Outer walls + central fortress + intervening baffle wall between start and fortress
+  tg.setRect(0.0f, 0.0f, 28.0f, 0.15f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 14.85f, 28.0f, 15.0f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 0.0f, 0.15f, 15.0f, TERRAIN_OBSTACLE);
+  tg.setRect(27.85f, 0.0f, 28.0f, 15.0f, TERRAIN_OBSTACLE);
+  tg.setRect(6.5f, 3.0f, 7.2f, 11.0f, TERRAIN_OBSTACLE);   // intervening wall
+  tg.setRect(11.0f, 5.0f, 17.0f, 10.0f, TERRAIN_OBSTACLE); // large central obstacle fortress
+
+  LocalCostmap cm;
+  CostmapConfig ccfg;
+  ccfg.arena_length_m = 28.0f;
+  ccfg.arena_width_m = 15.0f;
+  cm.configure(ccfg);
+  cm.update(1.0, Eigen::Isometry3d::Identity(), pose2d(3.0, 7.5, 0.0), 0.0, {}, &tg, true, false, false);
+
+  AlwaysPlanAStar planner;
+  PlannerConfig pcfg;
+  planner.configure(pcfg);
+
+  // 1. Goal buried 1.5m deep inside central fortress, separated from start by an intervening wall
+  const Eigen::Vector2f start(3.0f, 7.5f);
+  const Eigen::Vector2f raw_goal(12.5f, 7.5f);
+  // Warm up reusable buffers once, then time clean plan
+  (void)planner.plan(start, raw_goal, cm, 1.0, &tg);
+  planner.resetRerouteState();
+  const auto t0 = std::chrono::steady_clock::now();
+  const PlanResult res = planner.plan(start, raw_goal, cm, 2.0, &tg);
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+  ASSERT_FALSE(res.path.empty());
+  EXPECT_TRUE(res.goal_in_obstacle);
+  EXPECT_FALSE(res.goal_projected);
+  EXPECT_NEAR(res.path.back().x(), raw_goal.x(), 1e-3f);
+  EXPECT_NEAR(res.path.back().y(), raw_goal.y(), 1e-3f);
+  // Must detour around intervening wall x in [6.5, 7.2], y in [3.0, 11.0] (never cut through it!)
+  for (const auto& pt : res.path) {
+    if (pt.x() >= 6.6f && pt.x() <= 7.1f) {
+      EXPECT_TRUE(pt.y() < 3.0f || pt.y() > 11.0f)
+          << "Must route around intervening baffle wall, not punch through at (" << pt.x() << "," << pt.y() << ")";
+    }
+  }
+  EXPECT_LT(ms, 10.0) << "Occupied goal on 560x300 RMUC grid must not flood whole map (took " << ms << "ms)";
+
+  // 2. Start already inside the fortress ramming toward raw_goal -> immediate direct chain
+  planner.resetRerouteState();
+  const PlanResult res_in = planner.plan(Eigen::Vector2f(11.3f, 7.5f), raw_goal, cm, 3.0, &tg);
+  ASSERT_FALSE(res_in.path.empty());
+  EXPECT_NEAR(res_in.path.back().x(), raw_goal.x(), 1e-3f);
+  EXPECT_NEAR(res_in.path.back().y(), raw_goal.y(), 1e-3f);
+}
+
+TEST(NavEngineTest, RmucLongHairpinUturnNeverTruncatesIntoDeadEndAndStaysWithin50HzBudget) {
+  TerrainGrid tg;
+  tg.createSynthetic(560, 300, 0.05f, 0.0f, 0.0f);
+  tg.setRect(0.0f, 0.0f, 28.0f, 0.15f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 14.85f, 28.0f, 15.0f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 0.0f, 0.15f, 15.0f, TERRAIN_OBSTACLE);
+  tg.setRect(27.85f, 0.0f, 28.0f, 15.0f, TERRAIN_OBSTACLE);
+  // 12m dividing wall with a dead-end south lane and a tight 0.80m north corridor behind it
+  tg.setRect(1.0f, 7.0f, 13.0f, 7.4f, TERRAIN_OBSTACLE);
+  tg.setRect(1.0f, 5.6f, 13.0f, 6.0f, TERRAIN_OBSTACLE);
+  tg.setRect(1.0f, 8.2f, 20.0f, 8.6f, TERRAIN_OBSTACLE);
+  tg.setRect(0.0f, 0.0f, 1.2f, 15.0f, TERRAIN_OBSTACLE);
+
+  LocalCostmap cm;
+  CostmapConfig ccfg;
+  ccfg.arena_length_m = 28.0f;
+  ccfg.arena_width_m = 15.0f;
+  cm.configure(ccfg);
+  cm.update(1.0, Eigen::Isometry3d::Identity(), pose2d(10.0, 6.5, 0.0), 0.0, {}, &tg, true, false, false);
+
+  AlwaysPlanAStar planner;
+  PlannerConfig pcfg;
+  planner.configure(pcfg);
+
+  const Eigen::Vector2f start(10.0f, 6.5f);
+  const Eigen::Vector2f goal(2.5f, 7.8f);
+  (void)planner.plan(start, goal, cm, 1.0, &tg);
+  planner.resetRerouteState();
+  const auto t0 = std::chrono::steady_clock::now();
+  const PlanResult res = planner.plan(start, goal, cm, 2.0, &tg);
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+  ASSERT_GE(res.path.size(), 3u);
+  EXPECT_NEAR(res.path.back().x(), goal.x(), 1e-3f);
+  EXPECT_NEAR(res.path.back().y(), goal.y(), 1e-3f);
+  float max_x = 0.0f;
+  for (const auto& pt : res.path) max_x = std::max(max_x, pt.x());
+  EXPECT_GT(max_x, 13.2f) << "Hairpin U-turn path must round east end of dividing wall (x > 13.2m)!";
+  EXPECT_LT(ms, 15.0) << "560x300 RMUC hairpin U-turn plan exceeded budget: " << ms << "ms";
 }

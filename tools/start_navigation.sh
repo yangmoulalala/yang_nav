@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start yang_nav v2 unified single-process navigation stack (Gazebo / Real / Replay).
+# Start yang_nav v2 unified single-process navigation stack (Live / Replay).
 set -e -o pipefail
 
 usage() {
@@ -7,32 +7,30 @@ usage() {
 Usage: bash tools/start_navigation.sh [--dry-run] [launch arguments...]
 
 Launch the unified yang_nav v2 stack via nav_bringup/navigation.launch.py
-(single-process component_container_mt: ZLIO + pnav_localizer + sentry_nav_core [+ chassis_comm]).
+(single-process component_container_mt: ZLIO + pnav_localizer + sentry_nav_core + chassis_comm).
+Works identically against the physical robot or an externally started SimMaster session.
 
 Examples:
-  bash tools/start_navigation.sh mode:=gazebo arena:=rmul gui:=true
-  bash tools/start_navigation.sh mode:=gazebo arena:=rmuc gui:=false dynamic_obstacles:=true
-  bash tools/start_navigation.sh mode:=real lidar:=single
+  bash tools/start_navigation.sh
+  bash tools/start_navigation.sh lidar:=single
   bash tools/start_navigation.sh mode:=replay bag:=logs/20261230_120000/bag replay_rate:=1.0
-  bash tools/start_navigation.sh --dry-run mode:=real
+  bash tools/start_navigation.sh --dry-run
 
 Options:
   --help       Show this help without loading ROS.
   --dry-run    Load the environment and print the command without launching nodes.
 
 Key launch arguments (nav_bringup/navigation.launch.py):
-  mode:=gazebo|real|replay       Default: auto (gazebo unless transport:=serial)
-  arena:=rmul|rmuc|custom_room   Gazebo world (auto-detected from navigation.yaml if empty)
-  launch_gazebo:=true|false      Start Gazebo Harmonic in gazebo mode (default: true)
-  launch_lidar:=true|false       Start livox_ros_driver2 in real mode (default: true)
-  gui:=true|false                Show Gazebo 3D GUI (default: true)
-  dynamic_obstacles:=auto|true|false  Patrolling opponent models in Gazebo
+  mode:=live|replay              Default: live (unified real/SimMaster hardware pipeline)
+  launch_lidar:=true|false       Start livox_ros_driver2 in live mode (default: true)
+  serial_port:=PATH              Optional override for chassis serial port
+  chassis_protocol:=v2|rmpp_v1   Optional override for chassis serial protocol
   lidar:=auto|single|dual        LiDAR configuration (default: auto from hardware.yaml)
   bag:=PATH                      MCAP bag/session directory for mode:=replay
   replay_rate:=FLOAT             Bag replay speed multiplier (default: 1.0)
   replay_loop:=true|false        Loop bag playback (default: false)
   auto_record:=auto|true|false   10s-segmented MCAP auto-recording (default: auto)
-  default_control_locked:=auto|true|false  Start with emergency lock engaged (default: false; real-car unlock handled by MCU)
+  default_control_locked:=auto|true|false  Start with emergency lock engaged (default: false; unlock handled by MCU)
   navigation_config:=PATH        Path to navigation.yaml
   hardware_config:=PATH          Path to hardware.yaml
   session_dir:=PATH              Session output directory under logs/

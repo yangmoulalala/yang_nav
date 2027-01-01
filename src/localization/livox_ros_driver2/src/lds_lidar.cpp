@@ -86,6 +86,7 @@ bool LdsLidar::InitLdsLidar(const std::string& path_name) {
     g_lds_ldiar = this;
   }
 
+  CleanRequestExit();
   path_ = path_name;
   if (!InitLidars()) {
     return false;
@@ -199,11 +200,14 @@ int LdsLidar::DeInitLdsLidar(void) {
     return -1;
   }
 
+  pub_handler().Uninit();
+
   if (lidar_summary_info_.lidar_type & kLivoxLidarType) {
     LivoxLidarSdkUninit();
     printf("Livox Lidar SDK Deinit completely!\n");
   }
 
+  is_initialized_ = false;
   return 0;
 }
 

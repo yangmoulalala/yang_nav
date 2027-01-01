@@ -101,6 +101,9 @@ private:
   bool has_goal_ = false;
   GoalSource goal_source_ = GoalSource::NONE;
   Eigen::Vector2f goal_xy_{0.f, 0.f};
+  bool has_last_mcu_goal_ = false;
+  bool mcu_goal_suppressed_ = false;
+  Eigen::Vector2f last_mcu_goal_xy_{0.f, 0.f};
   bool emergency_locked_ = false;
   std::vector<Eigen::Vector3f> latest_cloud_;
   Eigen::Vector3f latest_cloud_sensor_origin_gimbal_{0.f, 0.f, 0.f};

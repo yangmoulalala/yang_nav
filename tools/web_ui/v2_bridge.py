@@ -1,4 +1,4 @@
-"""v2_bridge: ROS 2 遥测桥接、地图选择、自动录包开关、离线地图优化、Gazebo 3D 联动与断电安全日志接口。"""
+"""v2_bridge: ROS 2 遥测桥接、地图选择、自动录包开关、离线地图优化与断电安全日志接口。"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -26,8 +26,7 @@ LOGS_DIR = WORKSPACE / 'logs'
 MAPS_DIR = WORKSPACE / 'maps'
 REPORTS_DIR = WORKSPACE / 'tests' / 'reports'
 
-CONFIG_FILES = ('hardware', 'navigation', 'sim', 'system')
-SIM_ARENAS = ('rmul', 'rmuc', 'custom_room')
+CONFIG_FILES = ('hardware', 'navigation', 'system')
 FASTDDS_SHM_PROFILE = CONFIG_DIR / 'fastdds_shm.xml'
 
 _CONFIG_WRITE_LOCK = threading.Lock()
@@ -313,23 +312,7 @@ def list_selectable_maps() -> dict:
             if has_prior or has_terrain:
                 rel_dir = str(p.relative_to(WORKSPACE))
                 rel_terrain = str(tbin.relative_to(WORKSPACE)) if has_terrain else ''
-                lower = rel_dir.lower()
-                if lower.startswith('maps/custom/') or '/custom/' in f'/{lower}/':
-                    venue = 'custom'
-                    short_name = p.name
-                    venue_tag = '自定义'
-                elif 'rmuc' in lower:
-                    venue = 'rmuc'
-                    short_name = p.name
-                    venue_tag = '7V7'
-                elif 'rmul' in lower or 'cad_rmul' in lower:
-                    venue = 'rmul'
-                    short_name = p.name
-                    venue_tag = '3V3'
-                else:
-                    venue = 'custom'
-                    short_name = p.name
-                    venue_tag = '地图'
+                short_name = p.name
                 edit_source = ''
                 for cand in (
                     p / 'annotation.surf.npz',
@@ -358,13 +341,12 @@ def list_selectable_maps() -> dict:
                     'terrain_file': rel_terrain,
                     'has_prior': has_prior,
                     'has_terrain': has_terrain,
-                    'venue': venue,
                     'short_name': short_name,
                     'edit_source': edit_source,
                     'mtime': mtime,
-                    'label': f'[{venue_tag}] {short_name}（{"+".join(label_tags)} · {rel_dir}）',
+                    'label': f'{short_name}（{"+".join(label_tags)} · {rel_dir}）',
                 })
-    # Sort: newest modified first within each venue so freshly saved custom maps appear right at the top
+    # Sort: newest modified first so freshly saved maps appear right at the top
     items.sort(key=lambda x: (-float(x.get('mtime', 0.0)), x['map_dir']))
     return {'current': get_nav_arena(), 'maps': items}
 
@@ -596,44 +578,12 @@ def select_active_map(map_dir: str, terrain_file: str = '') -> dict:
     span_x = w * res
     span_y = h * res
 
-    lower_dir = map_dir.lower()
-    is_custom = ('/custom/' in f'/{lower_dir}/') or lower_dir.startswith('maps/custom')
-    is_rmuc = (not is_custom) and (('rmuc' in lower_dir) or (max(span_x, span_y) > 20.0))
-    is_rmul = (not is_custom) and (('rmul' in lower_dir) or ('cad_rmul' in lower_dir))
-    if is_rmuc:
-        length_m = round(span_x, 1)
-        width_m = round(span_y, 1)
-        arena_name = 'rmuc_2027'
-        if span_x >= span_y:
-            sx = round(ox + 4.5, 2)
-            sy = round(oy + 0.5 * span_y, 2)
-            syaw = 0.0
-        else:
-            sx = round(ox + 0.5 * span_x, 2)
-            sy = round(oy + 4.5, 2)
-            syaw = 1.5708
-        spawn_str = f'[{sx:.2f}, {sy:.2f}, {syaw:.4f}]'
-    elif is_rmul and span_x < 10.5 and span_y > 10.5:
-        length_m, width_m = 8.0, 12.0
-        arena_name = 'rmul_2027'
-        if abs(ox) <= 1.0 and abs(oy) <= 1.0:
-            spawn_str = '[1.25, 1.25, 1.5708]'
-        else:
-            spawn_str = f'[{ox + 1.55:.2f}, {oy + 1.55:.2f}, 1.5708]'
-    elif is_rmul and span_x > 10.5 and span_y < 10.5:
-        length_m, width_m = 12.0, 8.0
-        arena_name = 'rmul_2027'
-        if abs(ox) <= 1.0 and abs(oy) <= 1.0:
-            spawn_str = '[1.25, 6.75, 0.0]'
-        else:
-            spawn_str = f'[{ox + 1.55:.2f}, {oy + span_y - 1.55:.2f}, 0.0]'
-    else:
-        import re
-        safe_tag = re.sub(r'[^A-Za-z0-9_]+', '_', mpath.name).strip('_') or 'room'
-        length_m = round(max(2.0, span_x), 1)
-        width_m = round(max(2.0, span_y), 1)
-        arena_name = f'custom_{safe_tag}'
-        spawn_str = _pick_custom_spawn(tpath_abs, ox, oy, res, w, h)
+    import re
+    safe_tag = re.sub(r'[^A-Za-z0-9_]+', '_', mpath.name).strip('_') or 'map'
+    length_m = round(max(2.0, span_x), 1)
+    width_m = round(max(2.0, span_y), 1)
+    arena_name = safe_tag
+    spawn_str = _pick_custom_spawn(tpath_abs, ox, oy, res, w, h)
 
     _patch_navigation_yaml({
         'name': arena_name,
@@ -718,6 +668,7 @@ def get_nav_switches() -> dict:
             'use_prior_terrain_map': bool(sw.get('use_prior_terrain_map', True)),
             'match_on_startup': bool(sw.get('match_on_startup', True)),
             'continuous_match_correction': bool(sw.get('continuous_match_correction', True)),
+            'mid_match_relocalization': bool(sw.get('mid_match_relocalization', False)),
             'allow_free_prior_ray_clear': bool(pc.get('allow_free_prior_ray_clear', False)),
         }
     except Exception:
@@ -725,6 +676,7 @@ def get_nav_switches() -> dict:
             'use_prior_terrain_map': True,
             'match_on_startup': True,
             'continuous_match_correction': True,
+            'mid_match_relocalization': False,
             'allow_free_prior_ray_clear': False,
         }
 
@@ -734,11 +686,18 @@ def set_nav_switches(updates: dict) -> dict:
     p = CONFIG_DIR / 'navigation.yaml'
     with _CONFIG_WRITE_LOCK:
         cur = get_nav_switches()
-        for k in ('use_prior_terrain_map', 'match_on_startup', 'continuous_match_correction', 'allow_free_prior_ray_clear'):
+        for k in (
+            'use_prior_terrain_map',
+            'match_on_startup',
+            'continuous_match_correction',
+            'mid_match_relocalization',
+            'allow_free_prior_ray_clear',
+        ):
             if k in updates:
                 cur[k] = strict_bool(updates[k], name=k)
         lines = p.read_text(encoding='utf-8').splitlines()
         found_free_clear = False
+        found_mid_reloc = False
         for i, line in enumerate(lines):
             stripped = line.lstrip()
             if not stripped or stripped.startswith('#'):
@@ -748,11 +707,30 @@ def set_nav_switches(updates: dict) -> dict:
                 if stripped.startswith(f'{k}:'):
                     if k == 'allow_free_prior_ray_clear':
                         found_free_clear = True
+                    elif k == 'mid_match_relocalization':
+                        found_mid_reloc = True
                     comment = ''
                     if '#' in stripped:
                         comment = '  #' + stripped.split('#', 1)[1]
                     lines[i] = f'{indent}{k}: {"true" if v else "false"}{comment}'
                     break
+        if not found_mid_reloc:
+            val = 'true' if cur['mid_match_relocalization'] else 'false'
+            inserted = False
+            for i, line in enumerate(lines):
+                if line.lstrip().startswith('continuous_match_correction:'):
+                    indent = line[:len(line) - len(line.lstrip())]
+                    lines.insert(i + 1, f'{indent}mid_match_relocalization: {val}  # 是否在局中定位发散/ZLIO重置后自动触发全局重定位（完全解耦，可随时开关）')
+                    inserted = True
+                    break
+            if not inserted:
+                for i, line in enumerate(lines):
+                    if line.strip() == 'switches:':
+                        lines.insert(i + 1, f'  mid_match_relocalization: {val}  # 是否在局中定位发散/ZLIO重置后自动触发全局重定位（完全解耦，可随时开关）')
+                        inserted = True
+                        break
+            if not inserted:
+                lines.append(f'switches:\n  mid_match_relocalization: {val}')
         if not found_free_clear:
             val = 'true' if cur['allow_free_prior_ray_clear'] else 'false'
             inserted = False
@@ -850,50 +828,6 @@ def set_auto_record(enabled: bool) -> dict:
             out = '\n'.join(lines) + '\n'
         _write_text_atomic(p, out)
     return {'ok': True, 'auto_record': bool(enabled)}
-
-
-def get_sim_arena() -> str:
-    try:
-        cfg = _load_yaml_cached('sim')
-        val = str(cfg.get('arena', '')).strip().lower()
-        if val in SIM_ARENAS:
-            return val
-    except Exception:
-        pass
-    nav_name = str(get_nav_arena().get('name', '')).lower()
-    return 'rmuc' if 'rmuc' in nav_name else 'rmul'
-
-
-def set_sim_arena(arena: str) -> dict:
-    val = str(arena or '').strip().lower()
-    if val not in SIM_ARENAS:
-        raise ValueError(f'无效的仿真场地: {arena}（仅支持 rmul、rmuc 或 custom_room）')
-    ensure_configs()
-    p = CONFIG_DIR / 'sim.yaml'
-    with _CONFIG_WRITE_LOCK:
-        raw = p.read_text(encoding='utf-8') if p.is_file() else ''
-        lines = raw.splitlines()
-        replaced = False
-        for i, line in enumerate(lines):
-            stripped = line.lstrip()
-            if stripped.startswith('arena:') and not stripped.startswith('arena_'):
-                indent = line[:len(line) - len(stripped)]
-                comment = ''
-                if '#' in stripped:
-                    comment = '  #' + stripped.split('#', 1)[1]
-                lines[i] = f'{indent}arena: {val}{comment}'
-                replaced = True
-                break
-        if not replaced:
-            insert_at = 0
-            for i, line in enumerate(lines):
-                if line.lstrip().startswith('arena_stl:'):
-                    insert_at = i
-                    break
-            lines.insert(insert_at, f'arena: {val}                       # Gazebo 仿真场地：rmul (3v3) | rmuc (7v7) | custom_room')
-        out = '\n'.join(lines) + '\n'
-        _write_text_atomic(p, out)
-    return {'ok': True, 'sim_arena': val}
 
 
 def collect_terrain_catalog() -> dict:
@@ -1177,13 +1111,13 @@ def export_diag_zip(seconds: int = 60) -> bytes:
 
 
 class RosV2Bridge:
-    """单进程 ROS 2 导航栈实时遥测、指令、自动录包、Gazebo 3D 联动与离线优化桥接器。"""
+    """单进程 ROS 2 导航栈实时遥测、指令、自动录包与离线优化桥接器。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._loc_status: dict = {'mode': 'OFFLINE', 'detail': '系统未启动', 'pose': {'x': 0, 'y': 0, 'z': 0, 'yaw': 0}}
         self._nav_status: dict = {'nav_state': 'IDLE', 'passage_mode': 'FREE_CRUISE', 'plan_status': '-', 'detail': '系统未启动', 'emergency_locked': False}
-        self._chassis_status: dict = {'transport': 'gazebo', 'online': False, 'tx_frames': 0, 'rx_frames': 0, 'bad_crc': 0}
+        self._chassis_status: dict = {'transport': 'serial', 'online': False, 'tx_frames': 0, 'rx_frames': 0, 'bad_crc': 0}
         self._loc_stamp = 0.0
         self._nav_stamp = 0.0
         self._chassis_stamp = 0.0
@@ -1203,8 +1137,7 @@ class RosV2Bridge:
         self._stack_log: list[str] = []
         self._pub_lock = threading.Lock()
         self._control_locked = False
-        self._sim_mode_label = '未运行'
-        self._running_sim_arena: str | None = None
+        self._mode_label = '未运行'
         self._bag_recorder_alive = False
         self._shutdown_evt = threading.Event()
         _clean_zombie_fastdds_shm()
@@ -1344,7 +1277,13 @@ class RosV2Bridge:
             if 'auto_apply' in payload:
                 clean['auto_apply'] = strict_bool(payload['auto_apply'], name='auto_apply')
         elif action == 'set_switches':
-            for bk in ('use_prior_terrain_map', 'match_on_startup', 'continuous_match_correction', 'reset_origin'):
+            for bk in (
+                'use_prior_terrain_map',
+                'match_on_startup',
+                'continuous_match_correction',
+                'mid_match_relocalization',
+                'reset_origin',
+            ):
                 if bk in payload:
                     clean[bk] = strict_bool(payload[bk], name=bk)
             for fk in ('match_z_min_m', 'match_z_max_m'):
@@ -1416,6 +1355,7 @@ class RosV2Bridge:
             'use_prior_terrain_map': cur['use_prior_terrain_map'],
             'match_on_startup': cur['match_on_startup'],
             'continuous_match_correction': cur['continuous_match_correction'],
+            'mid_match_relocalization': cur['mid_match_relocalization'],
         }
         if reset_origin:
             loc_cmd['reset_origin'] = True
@@ -1452,11 +1392,10 @@ class RosV2Bridge:
     def apply_scene_preset(self, preset: str, map_dir: str = '') -> dict:
         key = str(preset or '').strip().lower()
         need_restart_map = False
-        sim_arena_target: str | None = None
-        if key == 'rmul_race':
-            rmul_dir = 'maps/rmul/RMUL2027_3V3_V1.0.0_terrain'
-            if (WORKSPACE / rmul_dir / 'terrain.bin').is_file():
-                select_active_map(rmul_dir)
+        target_dir = str(map_dir or '').strip()
+        if key == 'tunnel_strict':
+            if target_dir and (WORKSPACE / target_dir / 'terrain.bin').is_file():
+                select_active_map(target_dir)
                 need_restart_map = True
             self.apply_switches({
                 'use_prior_terrain_map': True,
@@ -1464,25 +1403,9 @@ class RosV2Bridge:
                 'continuous_match_correction': True,
                 'allow_free_prior_ray_clear': False,
             })
-            self.apply_quick_params({'obs_z_max_m': 0.21, 'match_z_max_m': 0.50, 'max_vel_xy_mps': 2.20})
-            sim_arena_target = 'rmul'
-            title = 'RMUL 3v3 竞赛预设（障碍≤0.21m · 匹配≤0.50m · 2.2m/s）'
-        elif key == 'rmuc_race':
-            rmuc_dir = 'maps/rmuc/RMUC2027_V1.0.0_terrain'
-            if (WORKSPACE / rmuc_dir / 'terrain.bin').is_file():
-                select_active_map(rmuc_dir)
-                need_restart_map = True
-            self.apply_switches({
-                'use_prior_terrain_map': True,
-                'match_on_startup': True,
-                'continuous_match_correction': True,
-                'allow_free_prior_ray_clear': False,
-            })
-            self.apply_quick_params({'obs_z_max_m': 0.21, 'match_z_max_m': 1.00, 'max_vel_xy_mps': 2.20})
-            sim_arena_target = 'rmuc'
-            title = 'RMUC 7v7 竞赛预设（障碍≤0.21m · 匹配≤1.00m · 2.2m/s）'
-        elif key == 'custom_map_test':
-            target_dir = str(map_dir or '').strip()
+            self.apply_quick_params({'obs_z_max_m': 0.21, 'max_vel_xy_mps': 2.20})
+            title = '矮洞模式参数（严格先验 · 障碍≤0.21m · 2.2m/s）'
+        elif key == 'open_debug':
             if target_dir and (WORKSPACE / target_dir / 'terrain.bin').is_file():
                 select_active_map(target_dir)
                 need_restart_map = True
@@ -1493,9 +1416,8 @@ class RosV2Bridge:
                 'allow_free_prior_ray_clear': True,
             })
             self.apply_quick_params({'obs_z_max_m': 0.45, 'match_z_max_m': 0.80, 'max_vel_xy_mps': 2.00})
-            sim_arena_target = 'custom_room'
-            title = '自建场地实测预设（实体先验射线可清 · 障碍≤0.45m · 匹配≤0.80m · 限速2.0m/s）'
-        elif key == 'no_prior_test':
+            title = '开放调试参数（实体先验射线可清 · 障碍≤0.45m · 匹配≤0.80m · 限速2.0m/s）'
+        elif key == 'no_prior':
             _patch_navigation_yaml({'spawn_pose_self': '[0.00, 0.00, 0.0000]'})
             self.apply_switches({
                 'use_prior_terrain_map': False,
@@ -1504,15 +1426,12 @@ class RosV2Bridge:
                 'allow_free_prior_ray_clear': False,
             }, reset_origin=True)
             self.apply_quick_params({'obs_z_max_m': 0.45, 'match_z_max_m': 0.80, 'max_vel_xy_mps': 2.00})
-            sim_arena_target = 'custom_room'
-            title = '无先验直跑 / 纯建图预设（已归零原点与体素 · 障碍≤0.45m · 限速2.0m/s）'
+            title = '无先验直跑 / 纯建图（已归零原点与体素 · 障碍≤0.45m · 限速2.0m/s）'
         else:
-            raise ValueError(f'未知场景预设: {preset}')
+            raise ValueError(f'未知参数预设: {preset}')
 
         if need_restart_map:
             self.reload_running_map()
-        if sim_arena_target:
-            set_sim_arena(sim_arena_target)
         return {
             'ok': True,
             'preset': key,
@@ -1522,7 +1441,6 @@ class RosV2Bridge:
             'arena': get_nav_arena(),
             'switches': get_nav_switches(),
             'quick_params': get_quick_params(),
-            'sim_arena': get_sim_arena(),
         }
 
     def save_current_map(self, name: str = '', source_session: str = '') -> dict:
@@ -1639,52 +1557,26 @@ class RosV2Bridge:
 
     def quick_launch(
         self,
-        env_mode: str = 'real',
-        venue: str = 'custom',
         intent: str = 'match',
         map_dir: str = '',
         start: bool = True,
-        gui: bool = True,
     ) -> dict:
-        """Unified one-click setup & launch: (real|gazebo) x (rmul|rmuc|custom) x (match|mapping|direct)."""
-        env_norm = 'real' if str(env_mode or '').strip().lower() == 'real' else 'gazebo'
-        venue_norm = str(venue or 'custom').strip().lower()
-        if venue_norm not in ('rmul', 'rmuc', 'custom'):
-            raise ValueError(f'未知场地类型: {venue}（仅支持 rmul / rmuc / custom）')
+        """Unified one-click setup & launch driven strictly by user intent and chosen map (match|mapping|direct)."""
         intent_norm = str(intent or 'match').strip().lower()
         if intent_norm not in ('match', 'mapping', 'direct'):
             raise ValueError(f'未知运行方式: {intent}（仅支持 match / mapping / direct）')
-
-        sim_arena_map = {'rmul': 'rmul', 'rmuc': 'rmuc', 'custom': 'custom_room'}
-        target_sim_arena = sim_arena_map[venue_norm]
-        set_sim_arena(target_sim_arena)
-
-        # Venue-specific sensible defaults
-        if venue_norm == 'rmul':
-            qp_defaults = {'obs_z_max_m': 0.21, 'match_z_max_m': 0.50, 'max_vel_xy_mps': 2.20}
-        elif venue_norm == 'rmuc':
-            qp_defaults = {'obs_z_max_m': 0.21, 'match_z_max_m': 1.00, 'max_vel_xy_mps': 2.20}
-        else:
-            qp_defaults = {'obs_z_max_m': 0.45, 'match_z_max_m': 0.80, 'max_vel_xy_mps': 2.00}
 
         reloaded_map = False
         chosen_map_dir = str(map_dir or '').strip()
 
         if intent_norm == 'match':
-            # Auto-resolve map if caller didn't pick one explicitly
             if not chosen_map_dir:
                 cat = list_selectable_maps()['maps']
-                matched = [m for m in cat if m.get('has_terrain') and m.get('venue') == venue_norm]
-                if not matched and venue_norm == 'custom':
-                    matched = [m for m in cat if m.get('has_terrain')]
+                matched = [m for m in cat if m.get('has_terrain')] or cat
                 if matched:
                     chosen_map_dir = matched[0]['map_dir']
             if not chosen_map_dir:
-                if venue_norm in ('rmul', 'rmuc'):
-                    v_label = '3V3 (RMUL)' if venue_norm == 'rmul' else '7V7 (RMUC)'
-                    raise ValueError(f'本地未找到 {v_label} 官方地图，请在下拉框手动选择一幅已有地图，或改用「自定义空间 / 自己建图 / 不建图直接运行」')
-                raise ValueError('当前没有可匹配的已导出地图，请先选择「自己建图」或「不建图直跑」')
-            # Auto-generate terrain if user picked a scanned map that has PCD but not yet terrain.bin
+                raise ValueError('当前没有可匹配的已保存地图，请先选择「自己建图」或「不建图直接运行」')
             mpath = (WORKSPACE / chosen_map_dir).resolve()
             if _is_under_workspace(mpath) and mpath.is_dir():
                 has_tbin = any((mpath / rel).is_file() for rel in ('terrain.bin', 'terrain/terrain.bin', 'terrain_web/terrain.bin'))
@@ -1696,10 +1588,8 @@ class RosV2Bridge:
                 'use_prior_terrain_map': True,
                 'match_on_startup': True,
                 'continuous_match_correction': True,
-                'allow_free_prior_ray_clear': (venue_norm == 'custom'),
             })
         else:
-            # mapping or direct (no prior map)
             _patch_navigation_yaml({'spawn_pose_self': '[0.00, 0.00, 0.0000]'})
             self.apply_switches({
                 'use_prior_terrain_map': False,
@@ -1708,54 +1598,35 @@ class RosV2Bridge:
                 'allow_free_prior_ray_clear': False,
             }, reset_origin=(intent_norm == 'mapping'))
 
-        self.apply_quick_params(qp_defaults)
-
         start_res = None
         if start:
             with self._lock:
                 running = self._stack_proc is not None and self._stack_proc.poll() is None
-                cur_label = self._sim_mode_label
-                cur_sim_arena = self._running_sim_arena
-            cur_is_real = ('真车' in cur_label) if running else False
-            need_restart = running and (
-                (env_norm == 'real') != cur_is_real or
-                (env_norm == 'gazebo' and cur_sim_arena != target_sim_arena)
-            )
-            if need_restart:
+                in_replay = running and (self._active_replay_bag is not None)
+            if in_replay:
                 self.stop_stack()
                 running = False
             if not running:
-                start_res = self.start_stack(
-                    mode=env_norm,
-                    gui=gui,
-                    arena=(target_sim_arena if env_norm == 'gazebo' else None),
-                )
+                start_res = self.start_stack()
             elif reloaded_map:
                 self.reload_running_map()
         elif reloaded_map:
             self.reload_running_map()
 
-        env_zh = '真车' if env_norm == 'real' else 'Gazebo 仿真'
-        venue_zh = {'rmul': '3V3 场地', 'rmuc': '7V7 场地', 'custom': '自定义空间'}[venue_norm]
         intent_zh = {'match': '匹配已有地图', 'mapping': '自己建图', 'direct': '不建图直跑'}[intent_norm]
-        summary = f'{env_zh} · {venue_zh} · {intent_zh}'
-        if intent_norm == 'match' and chosen_map_dir:
-            summary += f'（{Path(chosen_map_dir).name}）'
+        summary = f'{intent_zh}（{Path(chosen_map_dir).name}）' if (intent_norm == 'match' and chosen_map_dir) else intent_zh
         return {
             'ok': True,
             'summary': summary,
-            'env': env_norm,
-            'venue': venue_norm,
             'intent': intent_norm,
             'arena': get_nav_arena(),
             'switches': get_nav_switches(),
             'quick_params': get_quick_params(),
-            'sim_arena': get_sim_arena(),
             'started': bool(start_res is not None),
             'start_result': start_res,
         }
 
-    def start_stack(self, mode: str = 'gazebo', gui: bool = True, arena: str | None = None) -> dict:
+    def start_stack(self) -> dict:
         ensure_configs()
         logs_root = _get_logs_dir()
         session_name = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -1773,40 +1644,24 @@ class RosV2Bridge:
             _ensure_prior_pcd(WORKSPACE / nav_arena['prior_map_dir'])
 
             env = _apply_local_dds_env(os.environ.copy())
-            is_gazebo = (mode != 'real')
             locked = False
             self._control_locked = False
             auto_rec = get_auto_record()
-            if is_gazebo:
-                if arena is not None and str(arena).strip():
-                    sim_arena = set_sim_arena(str(arena))['sim_arena']
-                else:
-                    sim_arena = get_sim_arena()
-                self._running_sim_arena = sim_arena
-                arena_zh = {'rmul': 'RMUL 3v3', 'rmuc': 'RMUC 7v7', 'custom_room': '陌生房间 10×8m'}.get(sim_arena, sim_arena.upper())
-                self._sim_mode_label = f'Gazebo 3D 物理仿真（{arena_zh}）'
-            else:
-                sim_arena = None
-                self._running_sim_arena = None
-                self._sim_mode_label = '真车实机模式（含 MID-360 驱动）'
+            self._mode_label = '导航系统运行中（MID-360 + STM32）'
 
             cmd = [
                 'ros2', 'launch', 'nav_bringup', 'navigation.launch.py',
-                f'mode:={"gazebo" if is_gazebo else "real"}',
-                f'launch_gazebo:={"true" if is_gazebo else "false"}',
-                f'gui:={"true" if gui else "false"}',
+                'mode:=live',
                 f'session_dir:={session_dir}',
                 f'default_control_locked:={"true" if locked else "false"}',
                 f'auto_record:={"true" if auto_rec else "false"}',
             ]
-            if is_gazebo and sim_arena:
-                cmd.append(f'arena:={sim_arena}')
             self._stack_proc = subprocess.Popen(
                 cmd, cwd=str(WORKSPACE), env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 preexec_fn=os.setsid,
             )
-            self._stack_log = [f'[启动 {self._sim_mode_label}] {" ".join(cmd)}']
+            self._stack_log = [f'[启动 {self._mode_label}] {" ".join(cmd)}']
 
             def drain(proc):
                 assert proc.stdout is not None
@@ -1828,8 +1683,7 @@ class RosV2Bridge:
                 'ok': True,
                 'session_dir': session_dir,
                 'auto_record': auto_rec,
-                'mode': self._sim_mode_label,
-                'sim_arena': sim_arena,
+                'mode': self._mode_label,
             }
 
     def start_replay(self, bag_path: str, rate: float = 1.0, loop: bool = False) -> dict:
@@ -1861,9 +1715,8 @@ class RosV2Bridge:
             self._active_replay_bag = bpath
             env = _apply_local_dds_env(os.environ.copy())
             self._control_locked = False
-            self._running_sim_arena = None
             label_name = bpath.parent.name if bpath.name == 'bag' else bpath.name
-            self._sim_mode_label = f'录包离线回放（{label_name} · {rate_val:.1f}x）'
+            self._mode_label = f'录包离线回放（{label_name} · {rate_val:.1f}x）'
             cmd = [
                 'ros2', 'launch', 'nav_bringup', 'navigation.launch.py',
                 'mode:=replay',
@@ -1879,7 +1732,7 @@ class RosV2Bridge:
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 preexec_fn=os.setsid,
             )
-            self._stack_log = [f'[启动 {self._sim_mode_label}] {" ".join(cmd)}']
+            self._stack_log = [f'[启动 {self._mode_label}] {" ".join(cmd)}']
 
             def drain_rep(proc):
                 assert proc.stdout is not None
@@ -1899,58 +1752,97 @@ class RosV2Bridge:
             threading.Thread(target=drain_rep, args=(self._stack_proc,), daemon=True).start()
             return {
                 'ok': True,
-                'mode': self._sim_mode_label,
+                'mode': self._mode_label,
                 'bag_path': str(bpath.relative_to(WORKSPACE)),
                 'rate': rate_val,
             }
 
     @staticmethod
-    def _kill_proc_unlocked(proc: subprocess.Popen | None) -> None:
+    def _kill_proc_unlocked(
+        proc: subprocess.Popen | None,
+        *,
+        sigint_timeout: float = 8.0,
+        sigterm_timeout: float = 3.0,
+        sigkill_timeout: float = 2.0,
+        post_exit_grace: float = 1.0,
+    ) -> None:
         """Gracefully escalate SIGINT -> SIGTERM -> SIGKILL across process group without holding lock."""
         if proc is None:
             return
-        pgid = proc.pid
+        own_pgrp = os.getpgrp()
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, PermissionError):
+            pgid = proc.pid
+        except Exception:
+            pgid = proc.pid
+        use_pgid = pgid > 0 and pgid != own_pgrp
+
+        def _pgid_alive() -> bool:
+            if not use_pgid:
+                return False
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except (ProcessLookupError, PermissionError):
+                return False
+
+        def _send_signal(sig: int) -> None:
+            if use_pgid:
+                try:
+                    os.killpg(pgid, sig)
+                    return
+                except ProcessLookupError:
+                    return
+                except (PermissionError, Exception):
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                except Exception:
+                    try:
+                        if sig == signal.SIGKILL:
+                            proc.kill()
+                        else:
+                            proc.terminate()
+                    except (ProcessLookupError, PermissionError):
+                        pass
+
+        def _wait_group(timeout: float, child_grace: float | None = None) -> bool:
+            deadline = time.monotonic() + max(0.0, timeout)
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    return False
+            child_deadline = deadline
+            if child_grace is not None:
+                child_deadline = min(deadline, time.monotonic() + max(0.0, child_grace))
+            while _pgid_alive():
+                remaining = child_deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                time.sleep(min(0.05, remaining))
+            return True
+
+        # Stage 1: SIGINT when leader is still running.
         if proc.poll() is None:
-            try:
-                os.killpg(pgid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                proc.terminate()
-            try:
-                proc.wait(timeout=8.0)
+            _send_signal(signal.SIGINT)
+            if _wait_group(sigint_timeout, child_grace=post_exit_grace):
                 return
-            except subprocess.TimeoutExpired:
-                pass
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                proc.terminate()
-            try:
-                proc.wait(timeout=3.0)
-                return
-            except subprocess.TimeoutExpired:
-                pass
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                proc.kill()
-            try:
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
-        else:
-            # Leader exited, still clean up any surviving children in the same session group.
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                pass
+        elif not _pgid_alive():
+            return
+
+        # Stage 2: SIGTERM if leader or any process-group descendant is still alive.
+        _send_signal(signal.SIGTERM)
+        if _wait_group(sigterm_timeout):
+            return
+
+        # Stage 3: SIGKILL any stubborn leader or surviving process-group descendants.
+        _send_signal(signal.SIGKILL)
+        _wait_group(sigkill_timeout)
 
     def stop_stack(self) -> dict:
         with self._lock:
@@ -1962,12 +1854,11 @@ class RosV2Bridge:
             self._sim_report_proc = None
             self._active_session_dir = None
             self._active_replay_bag = None
-            self._sim_mode_label = '未运行'
-            self._running_sim_arena = None
+            self._mode_label = '未运行'
         self._kill_proc_unlocked(proc)
         self._kill_proc_unlocked(sim_proc)
         self._kill_proc_unlocked(rep_proc)
-        return {'ok': True, 'message': '导航栈与 Gazebo 进程已安全停止' if proc else '当前没有由页面启动的导航进程'}
+        return {'ok': True, 'message': '导航系统已安全停止' if proc else '当前没有由页面启动的导航进程'}
 
     def start_optimizer(self, payload: dict) -> dict:
         with self._lock:
@@ -2114,7 +2005,6 @@ class RosV2Bridge:
     def state_snapshot(self) -> dict:
         now = time.time()
         auto_rec = get_auto_record()
-        sim_arena = get_sim_arena()
         arena = get_nav_arena()
         cfg_switches = get_nav_switches()
         cfg_quick = get_quick_params()
@@ -2174,12 +2064,10 @@ class RosV2Bridge:
                 'stack_running': live_stack,
                 'map_sync_mismatch': map_sync_mismatch,
                 'loaded_terrain_path': loaded_terrain_path,
-                'sim_mode_label': self._sim_mode_label if stack_running else ('外部终端运行中' if live_stack else '未运行'),
+                'mode_label': self._mode_label if stack_running else ('外部终端运行中' if live_stack else '未运行'),
                 'sim_suite_running': sim_running,
                 'control_locked': self._control_locked,
                 'auto_record': auto_rec,
-                'sim_arena': sim_arena,
-                'running_sim_arena': self._running_sim_arena if stack_running else None,
                 'bag_recording': bool(self._bag_recorder_alive),
                 'arena': arena,
                 'switches': eff_switches,

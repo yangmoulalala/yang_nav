@@ -122,22 +122,26 @@ RCLCPP_COMPONENTS_REGISTER_NODE(livox_ros::DriverNode)
 
 void DriverNode::PointCloudDataPollThread()
 {
-  std::future_status status;
-  std::this_thread::sleep_for(std::chrono::seconds(3));
-  do {
+  std::shared_future<void> exit_future = future_;
+  if (exit_future.wait_for(std::chrono::seconds(3)) != std::future_status::timeout) {
+    return;
+  }
+  while (exit_future.wait_for(std::chrono::microseconds(0)) == std::future_status::timeout &&
+         lddc_ptr_ && lddc_ptr_->lds_ && !lddc_ptr_->lds_->IsRequestExit()) {
     lddc_ptr_->DistributePointCloudData();
-    status = future_.wait_for(std::chrono::microseconds(0));
-  } while (status == std::future_status::timeout);
+  }
 }
 
 void DriverNode::ImuDataPollThread()
 {
-  std::future_status status;
-  std::this_thread::sleep_for(std::chrono::seconds(3));
-  do {
+  std::shared_future<void> exit_future = future_;
+  if (exit_future.wait_for(std::chrono::seconds(3)) != std::future_status::timeout) {
+    return;
+  }
+  while (exit_future.wait_for(std::chrono::microseconds(0)) == std::future_status::timeout &&
+         lddc_ptr_ && lddc_ptr_->lds_ && !lddc_ptr_->lds_->IsRequestExit()) {
     lddc_ptr_->DistributeImuData();
-    status = future_.wait_for(std::chrono::microseconds(0));
-  } while (status == std::future_status::timeout);
+  }
 }
 
 

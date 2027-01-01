@@ -95,11 +95,27 @@ public:
   int distinct_switch_count_ = 0;
 
   // Reusable O(1)-reset generation-stamped search buffers
+  struct HeapNode {
+    float f;
+    int32_t idx;
+  };
   mutable std::vector<float> g_score_buf_;
   mutable std::vector<int32_t> parent_buf_;
   mutable std::vector<uint32_t> seen_stamp_buf_;
   mutable std::vector<uint32_t> closed_stamp_buf_;
+  mutable std::vector<float> cell_cost_buf_;
+  mutable std::vector<uint32_t> cell_cost_stamp_buf_;
+  mutable std::vector<HeapNode> open_heap_;
   mutable uint32_t search_stamp_ = 0;
+  mutable uint32_t cost_stamp_ = 0;
+
+  // Reusable occupied-goal reverse-boundary search buffers
+  mutable std::vector<float> obs_dist_buf_;
+  mutable std::vector<int32_t> obs_parent_buf_;
+  mutable std::vector<uint32_t> obs_seen_stamp_buf_;
+  mutable std::vector<uint32_t> obs_closed_stamp_buf_;
+  mutable std::vector<uint32_t> obs_entry_stamp_buf_;
+  mutable uint32_t obs_stamp_ = 0;
 
   mutable std::vector<uint32_t> bfs_stamp_buf_;
   mutable uint32_t bfs_stamp_ = 0;

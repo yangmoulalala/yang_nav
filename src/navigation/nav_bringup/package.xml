@@ -21,7 +21,6 @@
   <exec_depend>chassis_comm</exec_depend>
   <exec_depend>nav_terrain</exec_depend>
   <exec_depend>sentry_description</exec_depend>
-  <exec_depend>sentry_gazebo</exec_depend>
   <exec_depend>robot_state_publisher</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>rosbag2_storage_mcap</exec_depend>

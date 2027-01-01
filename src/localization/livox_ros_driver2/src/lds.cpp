@@ -74,7 +74,15 @@ void Lds::ResetLds(uint8_t data_src) {
 }
 
 void Lds::RequestExit() {
-  request_exit_ = true;
+  request_exit_.store(true);
+  pcd_semaphore_.Stop();
+  imu_semaphore_.Stop();
+}
+
+void Lds::CleanRequestExit() {
+  request_exit_.store(false);
+  pcd_semaphore_.Reset();
+  imu_semaphore_.Reset();
 }
 
 bool Lds::IsAllQueueEmpty() {

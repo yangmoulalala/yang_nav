@@ -61,6 +61,7 @@ const LOC_MODE_ZH = {
   PURE_LIO_WARN: '纯里程计（匹配告警）',
   LOCKED_MATCHED: '低空匹配已锁定',
   LOCKED_SOFT: '后台软拉回锁定',
+  LOCKED_RELOCALIZED: '局中重定位已锁定',
   LOCKED_MANUAL: '人工初值锁定',
   DEGRADED_LIO: '低空退化保护',
 };
@@ -102,12 +103,6 @@ const PLAN_STATUS_ZH = {
   '-': '等待规划',
 };
 
-const YAW_MODE_ZH = {
-  0: '自由小陀螺',
-  1: '上坡锁定航向',
-  2: '过洞停转并压低',
-};
-
 const GRADE_ZH = {
   GREEN: '绿灯（优秀）',
   YELLOW: '黄灯（可用）',
@@ -118,7 +113,6 @@ function zhLocMode(m) { return LOC_MODE_ZH[m] || m || '未知'; }
 function zhNavState(s) { return NAV_STATE_ZH[s] || s || '待机'; }
 function zhPassage(m) { return PASSAGE_MODE_ZH[m] || m || '自由巡航'; }
 function zhPlan(p) { return PLAN_STATUS_ZH[p] || p || '-'; }
-function zhYawMode(y) { return YAW_MODE_ZH[y] ?? '自由小陀螺'; }
 function zhFoldState(f) { return FOLD_STATE_ZH[f] ?? '未知'; }
 function zhGrade(g) { return GRADE_ZH[g] || g || '等待匹配'; }
 
@@ -198,21 +192,13 @@ async function loadMapVisuals() {
   } catch (e) {}
 }
 
-// ---- 极简三步快速启动向导状态 ----
+// ---- 极简快速启动状态（只关心运行方式与用户所选地图，不预设场地） ----
 let qlState = {
-  env: 'real',       // 'real' | 'gazebo'
-  venue: 'custom',   // 'rmul' | 'rmuc' | 'custom'
   intent: 'match',   // 'match' | 'mapping' | 'direct'
   userTouched: false,
 };
 
 function renderQuickLaunch() {
-  document.querySelectorAll('[data-ql-env]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.qlEnv === qlState.env);
-  });
-  document.querySelectorAll('[data-ql-venue]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.qlVenue === qlState.venue);
-  });
   document.querySelectorAll('[data-ql-intent]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.qlIntent === qlState.intent);
   });
@@ -226,9 +212,8 @@ function renderQuickLaunch() {
   const launchBtn = element('btn-ql-launch');
   if (launchBtn) {
     const running = !!(lastState && lastState.stack_running);
-    const envLabel = qlState.env === 'real' ? '真车' : 'Gazebo 仿真';
-    const intentVerb = qlState.intent === 'mapping' ? '开始建图' : (qlState.intent === 'direct' ? '直跑' : '启动');
-    launchBtn.textContent = running ? `应用并切换（${envLabel}）` : `${intentVerb}${envLabel}`;
+    const intentVerb = qlState.intent === 'mapping' ? '开始建图' : (qlState.intent === 'direct' ? '启动直跑' : '启动导航系统');
+    launchBtn.textContent = running ? '应用并切换' : intentVerb;
     launchBtn.className = qlState.intent === 'mapping' ? 'ok' : 'primary';
   }
   updateQuickMapHint();
@@ -243,37 +228,9 @@ function updateQuickMapHint() {
     hint.textContent = '暂无已保存地图，请先切换到「自己建图」或「不建图直接运行」。';
     return;
   }
-  const hasVenueMap = selectableMaps.some((m) => m.venue === qlState.venue);
-  if (!hasVenueMap && qlState.venue !== 'custom') {
-    const vName = qlState.venue === 'rmul' ? '3V3' : '7V7';
-    hint.className = 'ql-hint warn';
-    hint.textContent = `本地未检测到官方 ${vName} 地图，可从下拉框任选一幅已有地图，或改用「自己建图 / 不建图直接运行」。`;
-  } else {
-    const cur = selectableMaps.find((m) => m.map_dir === sel.value);
-    hint.className = 'ql-hint';
-    hint.textContent = cur && !cur.has_terrain ? '提示：此图尚未生成地形，启动时会自动生成或点「去地形标注」。' : '';
-  }
-}
-
-function setQlEnv(env) {
-  qlState.env = env === 'gazebo' ? 'gazebo' : 'real';
-  qlState.userTouched = true;
-  renderQuickLaunch();
-}
-
-function setQlVenue(venue) {
-  if (!['rmul', 'rmuc', 'custom'].includes(venue)) return;
-  qlState.venue = venue;
-  qlState.userTouched = true;
-  const sel = element('active-map-select');
-  if (sel && selectableMaps.length) {
-    const preferred = selectableMaps.find((m) => m.venue === venue && m.has_terrain)
-      || selectableMaps.find((m) => m.venue === venue);
-    if (preferred) sel.value = preferred.map_dir;
-  }
-  const simSel = element('sim-arena-select');
-  if (simSel) simSel.value = venue === 'custom' ? 'custom_room' : venue;
-  renderQuickLaunch();
+  const cur = selectableMaps.find((m) => m.map_dir === sel.value);
+  hint.className = 'ql-hint';
+  hint.textContent = cur && !cur.has_terrain ? '提示：此图尚未生成地形，启动时会自动生成或点「去地形标注」。' : '';
 }
 
 function setQlIntent(intent) {
@@ -284,15 +241,7 @@ function setQlIntent(intent) {
 }
 
 function onQuickMapSelectChange() {
-  const sel = element('active-map-select');
-  if (!sel) return;
-  const entry = selectableMaps.find((m) => m.map_dir === sel.value);
-  if (entry && entry.venue && ['rmul', 'rmuc', 'custom'].includes(entry.venue)) {
-    qlState.venue = entry.venue;
-    renderQuickLaunch();
-  } else {
-    updateQuickMapHint();
-  }
+  updateQuickMapHint();
 }
 
 async function launchQuickProfile(startNow = true) {
@@ -300,12 +249,9 @@ async function launchQuickProfile(startNow = true) {
   const mapDir = (qlState.intent === 'match' && sel) ? sel.value : '';
   try {
     const r = await apiPost('/api/v2/quick_launch', {
-      env: qlState.env,
-      venue: qlState.venue,
       intent: qlState.intent,
       map_dir: mapDir,
       start: !!startNow,
-      gui: true,
     });
     await Promise.all([loadMapVisuals(), loadSelectableMaps(true)]);
     const actionText = startNow ? (r.started ? '已启动' : '已实时切换') : '已应用配置';
@@ -345,8 +291,6 @@ window.returnToOverviewWithMap = async function returnToOverviewWithMap(mapDir) 
   qlState.intent = 'match';
   qlState.userTouched = true;
   const sel = element('active-map-select');
-  const entry = selectableMaps.find((m) => m.map_dir === mapDir);
-  if (entry && entry.venue) qlState.venue = entry.venue;
   if (sel && selectableMaps.some((m) => m.map_dir === mapDir)) {
     sel.value = mapDir;
   }
@@ -456,13 +400,6 @@ function setLamp(id, color) {
   const el = element(id);
   if (!el) return;
   el.className = 'dot ' + (color || '');
-}
-
-function colorSvgNode(id, color) {
-  const rect = document.querySelector(`#${id} rect`);
-  if (!rect) return;
-  const map = { green: '#22c55e', yellow: '#f59e0b', red: '#ef4444', blue: '#38bdf8' };
-  rect.setAttribute('stroke', map[color] || '#38bdf8');
 }
 
 // ---- 场地画布坐标映射（自适应 RMUL/RMUC 及任意原点偏移的先验地图与实时位姿） ----
@@ -857,16 +794,24 @@ function updateBlocker(state) {
     bar.textContent = `当前阻断诊断：${terrainOverlay.frame_mismatch_msg}`;
   } else if (!state.stack_running) {
     bar.className = 'blocker-bar warn';
-    bar.textContent = '当前阻断诊断：导航系统未运行。请在上方「快速配置与启动」选好环境、场地与方式后点击启动。';
+    bar.textContent = '当前阻断诊断：导航系统未运行。请在上方选好运行方式（及匹配地图）后点击「启动导航系统」。';
   } else if (state.control_locked || nav.emergency_locked) {
     bar.className = 'blocker-bar warn';
     bar.textContent = '当前阻断诊断：紧急操控锁已开启，底盘下发已暂停（点击下方黄色「已锁定（点击解锁）」按钮即可恢复）。';
   } else if (lamps.sensor === 'red') {
     bar.className = 'blocker-bar bad';
-    bar.textContent = '当前阻断诊断：雷达或惯导超过 1 秒无有效数据，请检查仿真环境或雷达供电与网线连接。';
-  } else if (lamps.chassis === 'red') {
+    bar.textContent = '当前阻断诊断：雷达或惯导超过 1 秒无有效数据，请检查 MID-360 连接与 IP 配置（hardware.yaml）。';
+  } else if (lamps.chassis === 'red' || (state.stack_running && ch.online === false)) {
     bar.className = 'blocker-bar bad';
-    bar.textContent = '当前阻断诊断：底盘通信离线，请检查下位机串口连接或确认已处于仿真模式。';
+    const portStr = ch.port || '-';
+    const protoStr = ch.protocol || 'v2';
+    const badCrc = Number(ch.bad_crc || 0);
+    const rxCnt = Number(ch.rx_frames || 0);
+    if (badCrc > 0 && rxCnt === 0) {
+      bar.textContent = `当前阻断诊断：底盘通信离线（串口 ${portStr}，协议 ${protoStr}，bad_crc=${badCrc}），疑似上下位机协议版本不匹配，请检查 hardware.yaml 中的 chassis.protocol（v2 对应 rmpp 17B 0xA4）。`;
+    } else {
+      bar.textContent = `当前阻断诊断：底盘通信离线（串口 ${portStr}，协议 ${protoStr}），请检查下位机串口设备与协议配置（hardware.yaml）。`;
+    }
   } else if (nav.fold_fault_active || ch.fold_state === 4) {
     bar.className = 'blocker-bar bad';
     bar.textContent = '当前阻断诊断：下位机折叠机构报 FAULT（电机离线或二次超时），底盘已强制停车，等待下位机自恢复。';
@@ -901,15 +846,6 @@ async function pollState() {
     }
     const arSw = element('sw-auto-record');
     if (arSw) arSw.checked = !!st.auto_record;
-    const arenaSel = element('sim-arena-select');
-    if (arenaSel && st.sim_arena && document.activeElement !== arenaSel) {
-      arenaSel.value = st.sim_arena;
-    }
-
-    colorSvgNode('node-sensor', lamps.sensor);
-    colorSvgNode('node-loc', lamps.localization);
-    colorSvgNode('node-nav', lamps.navigation);
-    colorSvgNode('node-mcu', lamps.chassis);
 
     const loc = st.localization || {};
     const nav = st.navigation || {};
@@ -934,48 +870,108 @@ async function pollState() {
     }
 
     const sensorOk = lamps.sensor === 'green';
-    element('nav-state-pill').textContent = zhNavState(nav.nav_state);
-    element('svg-sensor-sub').textContent = sensorOk ? `延迟 ${Number(loc.sensor_age_s || 0).toFixed(2)} 秒` : '等待数据';
-    element('svg-loc-sub').textContent = zhLocMode(loc.mode);
-    element('svg-nav-sub').textContent = zhPassage(nav.passage_mode);
-    element('svg-mcu-sub').textContent = ch.online
-      ? ((ch.transport === 'sim' || ch.transport === 'gazebo') ? '仿真在线' : '串口在线')
-      : '离线';
-    const fsVal = ch.fold_state !== undefined ? ch.fold_state : nav.fold_state;
-    element('svg-passage-sub').textContent = `通行：${zhPassage(nav.passage_mode)} · ${zhFoldState(fsVal)}`;
-    element('svg-yaw-sub').textContent = `航向模式：${zhYawMode(nav.yaw_mode)}`;
+    const navPill = element('nav-state-pill');
+    navPill.textContent = zhNavState(nav.nav_state);
+    const navTone = !st.stack_running ? 'muted'
+      : (nav.nav_state === 'FOLD_FAULT' || nav.nav_state === 'EMERGENCY_LOCKED') ? 'bad'
+      : (nav.nav_state === 'WAITING_FOLD' || nav.nav_state === 'TUNNEL_RETREAT' || nav.nav_state === 'ESCAPE_STUCK') ? 'warn'
+      : (nav.nav_state === 'AT_GOAL' || nav.nav_state === 'HOLDING_GOAL') ? 'ok'
+      : (nav.nav_state === 'NAVIGATING' ? '' : 'muted');
+    navPill.className = navTone ? `badge ${navTone}` : 'badge';
 
     const yawBaseDeg = ((navPos.yaw_base !== undefined ? navPos.yaw_base : (pose.yaw || 0)) * 57.2958).toFixed(1);
     const yawGimbalDeg = ((pose.yaw || 0) * 57.2958).toFixed(1);
-    element('ov-env').textContent = `${st.sim_mode_label || '未运行'}`;
-    element('ov-pose').textContent =
-      `X=${Number(pose.x || 0).toFixed(2)} 米, Y=${Number(pose.y || 0).toFixed(2)} 米, 底盘偏航=${yawBaseDeg}°（云台 ${yawGimbalDeg}°）`;
+    element('ov-pose-x').textContent = Number(pose.x || 0).toFixed(2);
+    element('ov-pose-y').textContent = Number(pose.y || 0).toFixed(2);
+    element('ov-pose-yaw-base').textContent = yawBaseDeg;
+    element('ov-pose-yaw-gimbal').textContent = `${yawGimbalDeg}°`;
 
     const cmd = nav.cmd || {};
-    const vx = cmd.vx !== undefined ? cmd.vx : (cmd[0] || 0);
-    const vy = cmd.vy !== undefined ? cmd.vy : (cmd[1] || 0);
-    const wr = cmd.wr !== undefined ? cmd.wr : (cmd[2] || 0);
-    element('ov-cmd').textContent =
-      `前后=${Number(vx).toFixed(2)} 米/秒, 左右=${Number(vy).toFixed(2)} 米/秒, 底盘旋转=${Number(wr).toFixed(2)} 弧度/秒`;
+    const vx = Number(cmd.vx !== undefined ? cmd.vx : (cmd[0] || 0));
+    const vy = Number(cmd.vy !== undefined ? cmd.vy : (cmd[1] || 0));
+    const wr = Number(cmd.wr !== undefined ? cmd.wr : (cmd[2] || 0));
+    const vNorm = Math.hypot(vx, vy);
+    const moving = vNorm > 0.01 || Math.abs(wr) > 0.01;
+    element('ov-cmd-vx').textContent = vx.toFixed(2);
+    element('ov-cmd-vy').textContent = vy.toFixed(2);
+    element('ov-cmd-wr').textContent = wr.toFixed(2);
+    element('ov-cmd-vx-wrap').className = Math.abs(vx) > 0.01 ? 'tv active' : 'tv';
+    element('ov-cmd-vy-wrap').className = Math.abs(vy) > 0.01 ? 'tv active' : 'tv';
+    element('ov-cmd-wr-wrap').className = Math.abs(wr) > 0.01 ? 'tv active' : 'tv';
+    element('ov-cmd-card').classList.toggle('is-active', moving);
+    const cmdSpeedChip = element('ov-cmd-speed');
+    cmdSpeedChip.textContent = moving ? `合速 ${vNorm.toFixed(2)} m/s` : '静止';
+    cmdSpeedChip.className = moving ? 'telem-chip ok' : 'telem-chip';
 
     const goal = nav.goal || {};
-    element('ov-goal').textContent = goal.has
-      ? `(${Number(goal.x).toFixed(2)} 米, ${Number(goal.y).toFixed(2)} 米) · 剩余 ${Number(goal.dist || 0).toFixed(2)} 米 · ${zhPlan(nav.plan_status)}`
-      : '无目标（请在下方赛场图点击下发）';
-    element('ov-perf').textContent = `单步耗时 ${Number(nav.mppi_ms || 0).toFixed(2)} 毫秒 · 最小净空 ${Number(nav.min_clearance_m || 0).toFixed(2)} 米`;
+    const hasGoal = !!goal.has;
+    element('ov-goal-card').classList.toggle('is-active', hasGoal);
+    element('ov-goal-x').textContent = hasGoal ? Number(goal.x || 0).toFixed(2) : '--';
+    element('ov-goal-y').textContent = hasGoal ? Number(goal.y || 0).toFixed(2) : '--';
+    element('ov-goal-dist').textContent = hasGoal ? Number(goal.dist || 0).toFixed(2) : '--';
+    element('ov-goal-x-wrap').className = hasGoal ? 'tv' : 'tv muted';
+    element('ov-goal-y-wrap').className = hasGoal ? 'tv' : 'tv muted';
+    element('ov-goal-dist-wrap').className = hasGoal ? 'tv warn' : 'tv muted';
+    const goalPlanChip = element('ov-goal-plan');
+    if (hasGoal) {
+      goalPlanChip.textContent = zhPlan(nav.plan_status);
+      const planTone = nav.plan_status === 'OK' ? 'ok'
+        : (nav.plan_status === 'IDLE' || !nav.plan_status ? '' : 'warn');
+      goalPlanChip.className = planTone ? `telem-chip ${planTone}` : 'telem-chip info';
+    } else {
+      goalPlanChip.textContent = '无目标 · 点图下发';
+      goalPlanChip.className = 'telem-chip';
+    }
 
-    element('loc-mode').textContent = zhLocMode(loc.mode);
+    element('ov-status').textContent = `${st.mode_label || '未运行'}`;
+    const passageChip = element('ov-passage-chip');
+    passageChip.textContent = zhPassage(nav.passage_mode);
+    passageChip.className = nav.passage_mode === 'TUNNEL_DUCK' ? 'telem-chip warn'
+      : (nav.passage_mode === 'SLOPE_ALIGN' ? 'telem-chip info' : 'telem-chip');
+    const chassisStat = element('ov-chassis-stat');
+    const badCrc = Number(ch.bad_crc || 0);
+    chassisStat.textContent = ch.online
+      ? `在线 (${ch.tx_frames || 0}/${ch.rx_frames || 0})`
+      : (badCrc > 0 ? `离线 (CRC错 ${badCrc})` : '离线');
+    chassisStat.className = ch.online ? 'ok' : (st.stack_running ? 'bad' : '');
+    const fsVal = ch.fold_state !== undefined ? ch.fold_state : nav.fold_state;
+    const foldStat = element('ov-fold-stat');
+    foldStat.textContent = zhFoldState(fsVal);
+    foldStat.className = fsVal === 4 ? 'bad' : ((fsVal === 1 || fsVal === 3) ? 'warn' : '');
+
+    const locModeChip = element('loc-mode');
+    locModeChip.textContent = zhLocMode(loc.mode);
+    locModeChip.className = lamps.localization === 'green' ? 'telem-chip ok'
+      : (lamps.localization === 'yellow' ? 'telem-chip warn'
+      : (lamps.localization === 'red' ? 'telem-chip bad' : 'telem-chip'));
     const lm = loc.match || loc.last_match || {};
     const conf = lm.confidence || lm.grade;
-    element('loc-grade-pill').textContent = conf ? zhGrade(conf) : '等待匹配';
-    element('loc-grade').textContent = conf
-      ? `${zhGrade(conf)} · 内点率 ${(Number(lm.inlier_ratio || 0) * 100).toFixed(0)}% · 均方根误差 ${Number(lm.rmse_m || 0).toFixed(3)} 米`
-      : '等待首次低空匹配';
-    element('loc-age').textContent = sensorOk ? `${Number(loc.sensor_age_s || 0).toFixed(2)} 秒` : '超时无数据';
-    const amText = `低空 ${loc.auto_map_voxels || 0} / 全3D ${loc.auto_map_full_voxels || 0} 体素（已安全落盘 ${loc.auto_map_flushes || 0} 次）`;
-    element('loc-automap').textContent = amText;
+    const gradeTone = conf === 'GREEN' ? 'ok' : (conf === 'YELLOW' ? 'warn' : (conf === 'RED' ? 'bad' : 'muted'));
+    const gradePill = element('loc-grade-pill');
+    gradePill.textContent = conf ? zhGrade(conf) : '等待匹配';
+    gradePill.className = `badge ${gradeTone}`;
+    const gradeEl = element('loc-grade');
+    gradeEl.textContent = conf ? (conf === 'GREEN' ? '优秀' : (conf === 'YELLOW' ? '可用' : '偏差大')) : '等待匹配';
+    gradeEl.className = `tv sm ${gradeTone}`;
+    const inlierEl = element('loc-inlier');
+    inlierEl.textContent = conf ? `${(Number(lm.inlier_ratio || 0) * 100).toFixed(0)}%` : '--';
+    inlierEl.className = conf ? `tv ${gradeTone}` : 'tv muted';
+    element('loc-rmse').textContent = conf ? Number(lm.rmse_m || 0).toFixed(3) : '--';
+    element('loc-rmse-wrap').className = conf ? 'tv' : 'tv muted';
+
+    if (element('loc-age')) element('loc-age').textContent = sensorOk ? `${Number(loc.sensor_age_s || 0).toFixed(2)} 秒` : '超时无数据';
+    const voxLow = Number(loc.auto_map_voxels || 0);
+    const voxFull = Number(loc.auto_map_full_voxels || 0);
+    const voxFlushes = Number(loc.auto_map_flushes || 0);
+    const amText = `低空 ${voxLow} / 全3D ${voxFull} 体素（已安全落盘 ${voxFlushes} 次）`;
+    element('loc-automap').textContent = voxFull >= 10000 ? `${(voxFull / 1000).toFixed(1)}k` : String(voxFull);
+    element('ov-automap-meta').textContent = `低空 ${voxLow >= 10000 ? (voxLow / 1000).toFixed(1) + 'k' : voxLow} · 落盘 ${voxFlushes} 次`;
+    element('ov-perf-ms').textContent = Number(nav.mppi_ms || 0).toFixed(2);
+    const minClear = Number(nav.min_clearance_m || 0);
+    element('ov-perf-clear').textContent = minClear.toFixed(2);
+    element('ov-perf-clear-wrap').className = (st.stack_running && minClear > 0 && minClear < 0.15) ? 'tv warn' : 'tv';
     if (element('ql-mapping-voxels')) {
-      element('ql-mapping-voxels').textContent = `已扫 ${loc.auto_map_full_voxels || 0} 体素（低空 ${loc.auto_map_voxels || 0}）`;
+      element('ql-mapping-voxels').textContent = `已扫 ${voxFull} 体素（低空 ${voxLow}）`;
     }
     if (element('map-live-voxels')) element('map-live-voxels').textContent = amText;
     if (element('map-live-path') && loc.auto_map_path) element('map-live-path').textContent = loc.auto_map_path;
@@ -984,14 +980,6 @@ async function pollState() {
       : '等待低空匹配…';
 
     if (!qlState.userTouched) {
-      const lbl = String(st.sim_mode_label || '');
-      if (lbl.includes('Gazebo')) qlState.env = 'gazebo';
-      else if (lbl.includes('真车')) qlState.env = 'real';
-      const ar = st.arena || {};
-      const pd = String(ar.prior_map_dir || '').toLowerCase();
-      if (pd.includes('/custom/') || pd.startsWith('maps/custom')) qlState.venue = 'custom';
-      else if (pd.includes('rmuc') || st.sim_arena === 'rmuc') qlState.venue = 'rmuc';
-      else if (pd.includes('rmul') || st.sim_arena === 'rmul') qlState.venue = 'rmul';
       if (st.mapping_mode) qlState.intent = 'mapping';
       else if (st.switches && st.switches.use_prior_terrain_map === false) qlState.intent = 'direct';
       else qlState.intent = 'match';
@@ -1003,14 +991,16 @@ async function pollState() {
       element('sw-prior').checked = !!effSw.use_prior_terrain_map;
       element('sw-startup').checked = !!effSw.match_on_startup;
       element('sw-cont').checked = !!effSw.continuous_match_correction;
+      const mdrEl = element('sw-mid-reloc');
+      if (mdrEl && effSw.mid_match_relocalization !== undefined) {
+        mdrEl.checked = !!effSw.mid_match_relocalization;
+      }
       const fpcEl = element('sw-free-prior-clear');
       if (fpcEl && effSw.allow_free_prior_ray_clear !== undefined) {
         fpcEl.checked = !!effSw.allow_free_prior_ray_clear;
       }
     }
     const noPriorNow = isNoPriorMode();
-    if (element('btn-goal-1')) element('btn-goal-1').textContent = noPriorNow ? '测试目标：前方 +2.0m' : '测试目标：敌方对角';
-    if (element('btn-goal-2')) element('btn-goal-2').textContent = noPriorNow ? '测试目标：左侧 +2.0m' : '测试目标：场中 / 洞口';
     if (element('btn-goal-spawn')) element('btn-goal-spawn').textContent = noPriorNow ? '返回原点 (0,0)' : '返回己方出发点';
     const qp = st.quick_params;
     if (qp) {
@@ -1018,25 +1008,18 @@ async function pollState() {
       const matchVal = Number(qp.match_z_max_m);
       const velVal = Number(qp.max_vel_xy_mps);
       if (Number.isFinite(obsVal)) {
-        for (const id of ['qp-obs-z', 'cfg-qp-obs-z']) {
-          const inp = element(id);
-          if (inp && document.activeElement !== inp) inp.value = obsVal.toFixed(2);
-        }
+        const inp = element('cfg-qp-obs-z');
+        if (inp && document.activeElement !== inp) inp.value = obsVal.toFixed(2);
       }
       if (Number.isFinite(matchVal)) {
-        for (const id of ['qp-match-z', 'cfg-qp-match-z']) {
-          const inp = element(id);
-          if (inp && document.activeElement !== inp) inp.value = matchVal.toFixed(2);
-        }
+        const inp = element('cfg-qp-match-z');
+        if (inp && document.activeElement !== inp) inp.value = matchVal.toFixed(2);
       }
       if (Number.isFinite(velVal)) {
-        for (const id of ['qp-max-vel', 'cfg-qp-max-vel']) {
-          const inp = element(id);
-          if (inp && document.activeElement !== inp) inp.value = velVal.toFixed(2);
-        }
+        const inp = element('cfg-qp-max-vel');
+        if (inp && document.activeElement !== inp) inp.value = velVal.toFixed(2);
       }
       const qpText = `障碍 ≤ ${Number.isFinite(obsVal) ? obsVal.toFixed(2) : '-'}m · 匹配 ≤ ${Number.isFinite(matchVal) ? matchVal.toFixed(2) : '-'}m · 限速 ${Number.isFinite(velVal) ? velVal.toFixed(1) : '-'}m/s`;
-      if (element('qp-status-pill')) element('qp-status-pill').textContent = qpText;
       if (element('cfg-qp-pill')) element('cfg-qp-pill').textContent = qpText;
     }
     const isMapping = !!st.mapping_mode;
@@ -1087,43 +1070,6 @@ async function setAutoRecordFlag(enabled) {
 async function toggleAutoRecord() {
   const next = !(lastState && lastState.auto_record);
   await setAutoRecordFlag(next);
-}
-
-async function setSimArena(arena) {
-  const val = String(arena || 'rmul').trim().toLowerCase();
-  try {
-    const r = await apiPost('/api/v2/sim_arena', { arena: val });
-    const labelMap = { rmul: 'RMUL (3v3)', rmuc: 'RMUC (7v7)', custom_room: '陌生房间 (10×8m 自定义)' };
-    const label = labelMap[r.sim_arena] || r.sim_arena;
-    const running = lastState && lastState.stack_running;
-    message(
-      `已选择 Gazebo 仿真场地：${label}` +
-      (running ? '；请先点击「停止系统」再重新启动仿真以切换场地' : '')
-    );
-    if (element('tab-config')?.classList.contains('active')) loadConfigs();
-    pollState();
-  } catch (e) {
-    message(e.message, true);
-  }
-}
-
-async function startStack(mode) {
-  try {
-    const payload = {
-      mode: mode || 'gazebo',
-      gui: true,
-    };
-    if (payload.mode !== 'real') {
-      const arenaSel = element('sim-arena-select');
-      payload.arena = (arenaSel && arenaSel.value) || 'rmul';
-    }
-    const r = await apiPost('/api/v2/stack/start', payload);
-    const recNote = r.auto_record ? '，已同步开启 10 秒分段防断电录包' : '';
-    message(`${r.mode || '导航系统'}已启动${recNote}`);
-    return r;
-  } catch (e) {
-    message(e.message, true);
-  }
 }
 
 async function stopStack() {
@@ -1197,51 +1143,6 @@ async function sendGoalSpawn() {
   await sendGoal(Number(sp[0]), Number(sp[1]));
 }
 
-async function sendGoalPreset(kind) {
-  if (isNoPriorMode()) {
-    const pose = (lastState && lastState.localization && lastState.localization.pose) || {};
-    const rx = Number.isFinite(Number(pose.x)) ? Number(pose.x) : 0.0;
-    const ry = Number.isFinite(Number(pose.y)) ? Number(pose.y) : 0.0;
-    const yaw = Number.isFinite(Number(pose.yaw)) ? Number(pose.yaw) : 0.0;
-    if (kind === 'opposite') {
-      return sendGoal(rx + 2.0 * Math.cos(yaw), ry + 2.0 * Math.sin(yaw));
-    }
-    if (kind === 'tunnel_or_center') {
-      return sendGoal(rx - 2.0 * Math.sin(yaw), ry + 2.0 * Math.cos(yaw));
-    }
-  }
-  const [ax0, ax1, ay0, ay1] = arenaBox();
-  const spanX = ax1 - ax0;
-  const spanY = ay1 - ay0;
-  const isRmul8x12 = (Math.abs(ax0) <= 0.6 && Math.abs(ay0) <= 0.6 && spanX < 10.5 && spanY > 10.5);
-  if (kind === 'opposite') {
-    if (isRmul8x12) return sendGoal(6.75, 10.75);
-    const margin = Math.min(2.5, Math.min(spanX, spanY) * 0.15);
-    return sendGoal(ax1 - margin, ay1 - margin);
-  }
-  if (kind === 'tunnel_or_center') {
-    if (isRmul8x12) return sendGoal(7.45, 10.0);
-    return sendGoal(0.5 * (ax0 + ax1), 0.5 * (ay0 + ay1));
-  }
-}
-
-async function applyPreset(preset) {
-  try {
-    const sel = element('active-map-select');
-    const mapDir = (preset === 'custom_map_test' && sel) ? sel.value : '';
-    const r = await apiPost('/api/v2/preset', { preset, map_dir: mapDir });
-    await Promise.all([loadMapVisuals(), loadSelectableMaps(true)]);
-    qlState.userTouched = false;
-    const running = lastState && lastState.stack_running;
-    const reloadHint = (running && r.reloaded_live) ? '，已实时热重载地图到运行中的定位与导航节点' : '';
-    message(`已应用预设：${r.title}${reloadHint}`);
-    if (element('tab-config')?.classList.contains('active')) loadConfigs();
-    pollState();
-  } catch (e) {
-    message(e.message, true);
-  }
-}
-
 async function applyQuickMaxVel(val) {
   const v = Number(val);
   if (!Number.isFinite(v)) return message('请输入有效的最大平移速度（米/秒）', true);
@@ -1249,9 +1150,7 @@ async function applyQuickMaxVel(val) {
     const r = await apiPost('/api/v2/quick_params', { max_vel_xy_mps: v });
     const q = r.quick_params || {};
     const eff = Number(q.max_vel_xy_mps ?? v);
-    for (const id of ['qp-max-vel', 'cfg-qp-max-vel']) {
-      if (element(id)) element(id).value = eff.toFixed(2);
-    }
+    if (element('cfg-qp-max-vel')) element('cfg-qp-max-vel').value = eff.toFixed(2);
     message(`已更新最大平移速度上限为 ${eff.toFixed(2)} m/s（实时生效并写入配置）`);
     if (element('tab-config')?.classList.contains('active')) loadConfigs();
     pollState();
@@ -1260,7 +1159,7 @@ async function applyQuickMaxVel(val) {
   }
 }
 
-async function submitQuickMaxVel(inputId = 'qp-max-vel') {
+async function submitQuickMaxVel(inputId = 'cfg-qp-max-vel') {
   const inp = element(inputId);
   if (!inp) return;
   await applyQuickMaxVel(parseFloat(inp.value));
@@ -1273,9 +1172,7 @@ async function applyQuickObsHeight(val) {
     const r = await apiPost('/api/v2/quick_params', { obs_z_max_m: v });
     const q = r.quick_params || {};
     const eff = Number(q.obs_z_max_m ?? v);
-    for (const id of ['qp-obs-z', 'cfg-qp-obs-z']) {
-      if (element(id)) element(id).value = eff.toFixed(2);
-    }
+    if (element('cfg-qp-obs-z')) element('cfg-qp-obs-z').value = eff.toFixed(2);
     message(`已更新障碍物最大高度为 ${eff.toFixed(2)} 米（${Math.round(eff * 100)} cm，常态/缩头统一生效并写入配置）`);
     if (element('tab-config')?.classList.contains('active')) loadConfigs();
     pollState();
@@ -1284,7 +1181,7 @@ async function applyQuickObsHeight(val) {
   }
 }
 
-async function submitQuickObsHeight(inputId = 'qp-obs-z') {
+async function submitQuickObsHeight(inputId = 'cfg-qp-obs-z') {
   const inp = element(inputId);
   if (!inp) return;
   await applyQuickObsHeight(parseFloat(inp.value));
@@ -1297,9 +1194,7 @@ async function applyQuickMatchHeight(val) {
     const r = await apiPost('/api/v2/quick_params', { match_z_max_m: v });
     const q = r.quick_params || {};
     const eff = Number(q.match_z_max_m ?? v);
-    for (const id of ['qp-match-z', 'cfg-qp-match-z']) {
-      if (element(id)) element(id).value = eff.toFixed(2);
-    }
+    if (element('cfg-qp-match-z')) element('cfg-qp-match-z').value = eff.toFixed(2);
     message(`已更新匹配过滤高度上限为 ${eff.toFixed(2)} 米（${Math.round(eff * 100)} cm，实时生效并写入配置）`);
     if (element('tab-config')?.classList.contains('active')) loadConfigs();
     pollState();
@@ -1308,7 +1203,7 @@ async function applyQuickMatchHeight(val) {
   }
 }
 
-async function submitQuickMatchHeight(inputId = 'qp-match-z') {
+async function submitQuickMatchHeight(inputId = 'cfg-qp-match-z') {
   const inp = element(inputId);
   if (!inp) return;
   await applyQuickMatchHeight(parseFloat(inp.value));
@@ -1321,11 +1216,13 @@ async function clearGoal() {
 
 async function pushSwitches() {
   try {
+    const mdrEl = element('sw-mid-reloc');
     const fpcEl = element('sw-free-prior-clear');
     const r = await apiPost('/api/v2/switches', {
       use_prior_terrain_map: element('sw-prior').checked,
       match_on_startup: element('sw-startup').checked,
       continuous_match_correction: element('sw-cont').checked,
+      mid_match_relocalization: mdrEl ? !!mdrEl.checked : false,
       allow_free_prior_ray_clear: fpcEl ? !!fpcEl.checked : false,
     });
     message(r.mapping_mode ? '已切换至纯建图模式并写入配置' : '定位与先验开关已更新并保存');
@@ -1430,13 +1327,12 @@ async function autoGenerateSelectedMapTerrain() {
 async function applySavedCustomMapPreset() {
   if (!lastSavedMapDir) return;
   try {
-    const r = await apiPost('/api/v2/preset', { preset: 'custom_map_test', map_dir: lastSavedMapDir });
+    const r = await apiPost('/api/v2/preset', { preset: 'open_debug', map_dir: lastSavedMapDir });
     await Promise.all([loadMapVisuals(), loadSelectableMaps(true)]);
-    qlState.venue = 'custom';
     qlState.intent = 'match';
     renderQuickLaunch();
     const running = lastState && lastState.stack_running;
-    message(`已切换到自定义地图 ${lastSavedMapDir} 并应用「${r.title}」` + (running ? '（已热重载到运行中节点）' : ''));
+    message(`已切换到地图 ${lastSavedMapDir} 并应用「${r.title}」` + (running ? '（已热重载到运行中节点）' : ''));
     switchTab('overview');
     pollState();
   } catch (e) {
