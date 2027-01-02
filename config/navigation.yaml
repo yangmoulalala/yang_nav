@@ -1,0 +1,130 @@
+# yang_nav v2 定位与导航核心配置模板（首次构建/运行自动复制为本机 config/navigation.yaml）
+# 坐标系约定（右手系，+Z 向上）：
+#   - 3v3 (rmul_2027, 8x12m)：己方视角左下角（补给区转角）为 (0,0,0)，+X 沿 8m 短边指向己方右翼，+Y 沿 12m 长边指向敌方。
+#   - 7v7 (rmuc_2027, 28x16m)：己方视角右下角为 (0,0,0)，+X 沿 28m 长边指向敌方，+Y 沿 16m 短边指向己方左翼。
+
+# ---- 四个正交布尔功能开关 ----
+switches:
+  use_prior_terrain_map: true  # 是否加载离线 2.5D 先验地形与静态拓扑
+  match_on_startup: true  # 是否开局执行场内低空点云匹配
+  continuous_match_correction: true  # 是否在局中后台 1-2Hz 执行温和软拉回
+  mid_match_relocalization: true  # 是否在局中定位发散/ZLIO重置后自动触发全局重定位（完全解耦，可随时开关）
+
+# ---- 场地与出生偏移 ----
+arena:
+  name: RMUC2027_V1_1_0_terrain  # rmul_2027 (8x12m) | rmuc_2027 (28x16m)
+  length_m: 28.2  # X 方向场地尺寸 (m)（3v3 短边 8.0m / 7v7 长边 28.0m）
+  width_m: 15.2  # Y 方向场地尺寸 (m)（3v3 长边 12.0m / 7v7 短边 16.0m）
+  spawn_pose_self: [1.24, 0.19, 0.0000]  # 己方视角出生位姿 [x0, y0, yaw0_rad]（3v3 己方左下角原点系，朝 +Y 敌方）
+  gimbal_height_m: 0.05           # gimbal_nav 原点相对赛场地面的真实高度 (m)（URDF 实测 0.047~0.055m）
+  prior_map_dir: maps/rmuc/RMUC2027_V1.1.0_terrain  # 先验低空点云包路径
+  terrain_file: maps/rmuc/RMUC2027_V1.1.0_terrain/terrain.bin  # nav_terrain 导出的统一 2.5D 地形网格 (PNAVTRN2)
+
+# ---- ZLIO 前端保护（注意：绝不对 ZLIO 输入做高度过滤！） ----
+zlio_guard:
+  max_valid_speed_mps: 5.0        # 物理速度熔断阈值 (m/s)
+  max_single_step_jump_m: 0.40    # 单帧最大合理位移跳变 (m)
+  max_input_gap_s: 0.15           # 触发软衔接的最大点云/IMU 断流间隙 (s)
+  enable_ray_clearing: true       # 仅按射线穿透清理动态残影，绝不按时间盲删老静态墙
+
+# ---- 轻量匹配后端（仅此处做场内低空对称带通，严禁用于 ZLIO！） ----
+matcher:
+  accum_window_s: 0.35            # 因果拼帧窗口 (s)，解决 MID-360 单帧花瓣稀疏
+  max_accum_frames: 4             # 最大拼帧数（超窗自动截断最新帧，永不报错）
+  voxel_size_m: 0.08              # 匹配降采样体素大小 (m)
+  match_z_min_m: 0.08             # 场内低空带通下限（滤除地面噪点）
+  match_z_max_m: 0.50  # 场内低空带通上限（逐点地形带通后 0.50m 已覆盖 RMUC 全高程层级并避开高处围挡网/道具杂点）
+  roi_margin_m: 0.50              # 场地水平包围盒外扩边距 (m)
+  search_radius_m: 2.5            # 开局/手动匹配搜索半径 (m)，物理排除 180° 对称半场
+  yaw_search_step_deg: 10.0       # 开局粗航向搜索步长 (deg)
+  huber_delta_m: 0.15             # 点到面 Huber 鲁棒核阈值 (m)
+  good_inlier_ratio: 0.72         # 绿灯内点率阈值（兼顾低空实测与防对称/长墙误锁）
+  warn_inlier_ratio: 0.35         # 黄灯内点率阈值（低于则红灯警示，仍输出结果由人拍板）
+  good_rmse_m: 0.050              # 绿灯 RMSE 阈值 (m)（真匹配典型 2.5-4.0cm，假峰 5.5-7.5cm）
+  continuous_period_s: 0.5        # 后台软拉回周期 (s)
+  soft_max_trans_step_m: 0.03     # 单步后台软拉回最大平移修正量 (m)
+  soft_max_rot_step_deg: 1.5      # 单步后台软拉回最大旋转修正量 (deg)
+  degeneracy_eigen_ratio: 0.05    # Partial-Rank 退化特征值截断比例（防长直墙顺滑）
+  auto_map_save_period_s: 10.0    # 后台干净低空地图断电安全原子落盘周期 (s)
+
+# ---- 机器人轮廓与感知障碍层 ----
+robot:
+  chassis_width_m: 0.594          # URDF 实测正方形边长 (m)
+  self_filter_margin_m: 0.04      # 车身矩形自遮挡剔除外扩余量 (m)
+  brake_window_s: 0.25            # 扫掠正方形短制动时间窗 (s)
+
+perception:
+  local_grid_size_m: 10.0         # 以车为中心的实时局部栅格边长 (m)
+  grid_resolution_m: 0.05         # 局部与 ESDF 栅格分辨率 (m)
+  obstacle_ttl_s: 0.8             # 动态障碍老化时间 (s)（配合射线穿透提前秒消）
+  no_prior_obstacle_ttl_s: 6.0    # 无先验模式静态墙体记忆保留时长 (s)（动态人/车仍由 3D 射线穿透秒消）
+  near_override_radius_m: 4.0     # 近场实时点云与穿透射线覆盖先验物理墙半径 (m)
+  allow_free_prior_ray_clear: false  # 允许3D障碍带射线持续穿透后临时清除已不存在的先验物理墙体；绝不擦除 HARD_FORBIDDEN（台阶/悬崖/波浪/规则硬禁区）及外边界
+  prior_clear_confirm_s: 0.25     # 实体先验障碍连续被穿透确认时长 (s)（且需 >=3 帧）
+  prior_clear_hold_s: 4.0         # 确认清除后的保持时长 (s)（一旦重新扫到障碍立即恢复）
+  obs_z_min_m: 0.06               # 相对地面最小障碍高度 (m)
+  normal_obs_z_max_m: 0.45  # 开阔区障碍检测高度上限 (m)（已知矮洞洞顶自动按净空高度透明，开阔区可完整识别敌车车体）
+  duck_obs_z_max_m: 0.21  # 矮洞/缩头障碍检测高度上限 (m)（250mm 洞顶透明，洞壁与洞内敌车留存）
+  overhead_check_radius_m: 0.60   # 门控 B：抬头前头顶净空检测半径 (m)
+  overhead_z_min_m: 0.22          # 门控 B：头顶悬空回波高度下限 (m)
+  overhead_z_max_m: 0.45          # 门控 B：头顶悬空回波高度上限 (m)
+  overhead_min_points: 6          # 门控 B：判定头顶有洞顶的最小回波点数
+
+# ---- 特殊地形状态机（顶层唯一显式迟滞锁存） ----
+passage:
+  tunnel_trigger_margin_m: 1.0    # 隧道走廊局部代价/漂移擦除框外扩距离 (m)
+  tunnel_duck_margin_m: 0.45      # 隧道缩头判定区域外扩距离 (m)（缩小缩头判定范围，避免路过隧道旁误缩头）
+  tunnel_exit_hysteresis_m: 0.25  # 离开隧道缩头框后的额外空间迟滞 (m)
+  tunnel_timeout_s: 15.0          # 单次连续折叠过洞最大允许时长 (s)；超时即判定失败，先回退再封禁该隧道并重规划另一条路径
+  tunnel_ban_duration_s: 30.0     # 失败隧道临时封禁时长 (s)，防止立刻折返再次钻入同一失败隧道
+  tunnel_ban_cost: 60.0           # 失败隧道逐格软代价（确保有替代路时优先绕行，同时远低于静态实墙 5000）
+  tunnel_retreat_timeout_s: 8.0   # 过洞超时回退原入口的等待上限 (s)；若入口亦被堵死则自动切换搜索其他洞外安全出口
+  require_fold_feedback: true     # 进洞门控开关：要求收到下位机新鲜 fold_state == 2 (FOLDED) 后才放行进洞
+  tunnel_fold_gate_margin_m: 0.25 # 未折叠到位前在洞口外保持的额外安全停靠余量 (m)（叠加外接圆半径 R_circ≈0.42m）
+  fold_state_timeout_s: 0.50      # /chassis/fold_state 反馈新鲜度超时阈值 (s)
+  fold_wait_timeout_s: 3.5        # 洞口外 WAITING_FOLD 连续等待上限 (s)；超时即判定折叠机构全局降级，封禁全部矮洞并改走开放/斜坡通道
+  fold_fault_reroute_s: 3.0       # 洞外持续收到 fold_state == 4 (FAULT) 超过该时长则封禁该隧道，恢复后自动绕路
+  slope_exit_hysteresis_m: 0.30   # 离开斜坡区域后的额外空间迟滞 (m)
+  slope_exit_confirm_s: 0.45      # 离开斜坡/窄道对齐前的最小净空驻留时长 (s)，抑制真实雷达单格边界抖动
+
+# ---- 全局 Always-Plan A* ----
+planner:
+  replan_rate_hz: 5.0             # 全局重规划频率 (Hz)
+  inflation_radius_m: 0.65        # 静态/动态软排斥膨胀半径 (m)
+  unknown_cell_cost: 2.0          # 未知/图外区域乐观通行代价（绝不设为致命障碍）
+  no_go_soft_cost: 50.0           # 高台/软禁行区高软代价（绕行但被撞上去绝不拒航）
+  dynamic_block_cost: 80.0        # 敌车持续堵路代价（触发自动换走替代通路）
+  reroute_hysteresis_ratio: 0.15  # 换路防抖滞回比例（新路代价须优 15% 才切换）
+  block_confirm_s: 0.30           # 判定主路径被敌车堵死的连续阻塞时间 (s)
+  distinct_route_deviation_m: 1.5 # 判定跨走廊不同候选路径的空间偏离阈值 (m)
+  distinct_reroute_confirm_s: 0.60 # 未堵死时跨走廊换线的连续确认时间 (s)
+  reroute_cooldown_s: 4.0         # 跨走廊切线后的主路径承诺冷却基准时间 (s)
+
+# ---- 50Hz 独立 C++ Omni-MPPI（FREE_CRUISE 2-DOF / TUNNEL&SLOPE 3-DOF） ----
+controller:
+  control_rate_hz: 50.0           # 主控制循环频率 (Hz)
+  odom_timeout_s: 0.50             # 定位里程计接收超时 (s)；超时后保持目标并持续下发零速度
+  xy_goal_tolerance_m: 0.15       # 到达目标容差 (m)（容差内发零平移保持小陀螺）
+  reacquire_distance_m: 0.25      # 到达后被撞离触发自动回位的阈值 (m)
+  horizon_steps: 20               # MPPI 前瞻步数 (20 * 0.05s = 1.0s)
+  dt_s: 0.05                      # MPPI 推演步长 (s)
+  num_samples: 256                # 随机采样轨迹数（额外固定注入 1 条确定性种子轨迹）
+  temperature: 0.35               # MPPI Softmax 温度 lambda
+  noise_std_vx: 0.45              # X 方向速度采样标准差 (m/s)
+  noise_std_vy: 0.45              # Y 方向速度采样标准差 (m/s)
+  noise_std_wr: 0.80              # 3-DOF 模式角速度采样标准差 (rad/s)
+  max_vel_xy_mps: 2.20  # 普通平地最大平移速度 (m/s)
+  tunnel_max_vel_mps: 1.8         # 过洞最大平移速度 (m/s)（决绝高速穿出窄洞，不降速拖沓）
+  slope_max_vel_mps: 1.8          # 上坡最大平移速度 (m/s)
+  max_acc_xy_mps2: 4.0            # 世界固定系最大平移加速度 (m/s^2)
+  max_wr_radps: 2.8               # 底盘最大控制角速度 (rad/s)
+  max_acc_wr_radps2: 8.0          # 最大角加速度 (rad/s^2)
+  weight_path: 14.0               # 路径贴合权重
+  weight_progress: 10.0           # 前瞻推进权重
+  weight_obstacle: 45.0           # 扫掠正方形 20 圆盘 ESDF 排斥权重
+  weight_smooth: 1.5              # 控制平滑权重
+  weight_yaw_align: 22.0          # 3-DOF 模式 90° 四向对称朝向对齐权重
+  stuck_check_window_s: 1.5       # 卡滞检测时间窗 (s)
+  stuck_min_displacement_m: 0.05  # 卡滞判定最小位移 (m)
+  stuck_escape_speed_mps: 0.45    # 卡滞脱困侧移/后撤速度 (m/s)
+  stuck_escape_duration_s: 0.9    # 卡滞脱困激励持续时间 (s)

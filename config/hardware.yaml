@@ -1,0 +1,37 @@
+# yang_nav v2 硬件与传感器配置模板（首次构建/运行自动复制为本机 config/hardware.yaml）
+# 严禁在代码中硬编码默认值；所有可调硬件参数统一以此处为唯一真源。
+
+lidar:
+  mode: single                    # single (主用单 MID-360) | dual (MID-360 + Unitree L2)
+  points_topic: /lidar/points     # 经 lidar_fusion 合并后的标准 PointCloud2 话题（含 offset_time）
+  imu_topic: /livox/imu           # MID-360 内置 IMU 话题
+  sensor_timeout_s: 1.0           # 雷达或 IMU 断流超过该时长触发下位机看门狗停转
+  min_range_m: 0.30               # 雷达近距最小有效测距（同步下发给 lidar_fusion 与 ZLIO）
+  max_range_m: 40.0               # 雷达最大有效测距（保留全高给 ZLIO，不做高度裁剪！）
+  devices:
+    - name: mid360
+      enabled: true
+      host_ip: "192.168.10.50"
+      lidar_ip: "192.168.10.145"
+      frame_id: mid360_link
+      imu_frame_id: mid360_imu_link
+      # 相对云台水平正前中心系 gimbal_nav 的 6-DOF 外参 [x, y, z, roll_deg, pitch_deg, yaw_deg]
+      extrinsic_gimbal_from_lidar: [0.0558, -0.1636, 0.1366, -15.0, 0.0, 180.0]
+      # MID-360 内置 IMU 相对 mid360_link 的出厂平移偏置 [x, y, z] (m)
+      imu_in_lidar_xyz: [0.011, 0.02329, -0.04412]
+    - name: unitree_l2
+      enabled: false
+      host_ip: "192.168.10.50"
+      lidar_ip: "192.168.10.124"
+      frame_id: l2_link
+      extrinsic_gimbal_from_lidar: [-0.0426, 0.1761, 0.1625, -90.0, 22.5, 0.0]
+
+chassis:
+  transport: serial_cdc           # serial_cdc（STM32H723 USB-CDC 串口，真车与 SimMaster 完全一致）
+  protocol: v2                    # v2 (24B 0xA3 / 17B 0xA4 含 fold_state，与 rmpp/lib/minipc 完全一致) | rmpp_v1 (旧版 15B 兼容)
+  serial_port: /dev/pnav_mcu      # 绑定 udev / SimMaster 固定软链 /dev/pnav_mcu（指向 CDC2 导航口）
+  serial_baud: 921600             # USB-CDC 忽略物理波特率，PTY/UART 时使用
+  tx_rate_hz: 50.0                # 串口下行参考频率 (Hz)（与 50Hz /cmd_vel 事件驱动下行一致）
+  rx_timeout_s: 0.2               # 上行编码器/目标失联判定阈值 (s)
+  reconnect_interval_s: 1.0       # 断线重连间隔 (s)
+  encoder_yaw_sign: 1.0           # 云台 yaw 编码器正方向（电控端已校准零位）：+1.0 (CCW 为正) | -1.0
