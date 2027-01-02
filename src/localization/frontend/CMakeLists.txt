@@ -67,7 +67,7 @@ add_library(zlio::zlio ALIAS zlio)
 
 add_library(zlio_component SHARED apps/node.cpp apps/parameters.cpp apps/input.cpp apps/ros.cpp apps/component.cpp)
 target_link_libraries(zlio_component zlio Threads::Threads)
-ament_target_dependencies(zlio_component rclcpp rclcpp_components sensor_msgs nav_msgs std_srvs tf2 tf2_ros
+ament_target_dependencies(zlio_component rclcpp rclcpp_components sensor_msgs nav_msgs geometry_msgs std_srvs tf2 tf2_ros
     localization_interfaces ${_ZLIO_LIVOX_DEP})
 if(livox_ros_driver2_FOUND)
     target_compile_definitions(zlio_component PUBLIC ZLIO_HAS_LIVOX_MSG=1)
@@ -77,7 +77,7 @@ rclcpp_components_register_nodes(zlio_component "zlio::ros::OdometryNode")
 add_executable(zlio_node apps/main.cpp apps/node.cpp apps/parameters.cpp apps/input.cpp
     apps/ros.cpp)
 target_link_libraries(zlio_node zlio Threads::Threads)
-ament_target_dependencies(zlio_node rclcpp sensor_msgs nav_msgs std_srvs tf2 tf2_ros
+ament_target_dependencies(zlio_node rclcpp sensor_msgs nav_msgs geometry_msgs std_srvs tf2 tf2_ros
     localization_interfaces ${_ZLIO_LIVOX_DEP})
 if(livox_ros_driver2_FOUND)
     target_compile_definitions(zlio_node PRIVATE ZLIO_HAS_LIVOX_MSG=1)

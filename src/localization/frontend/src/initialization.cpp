@@ -226,6 +226,9 @@ private:
     std::vector<WindowState> states_;
     std::size_t mean_count_ = 0;
     Vec3 mean_acc_ = Vec3::Zero();
+    std::size_t quiet_count_ = 0;
+    Vec3 quiet_acc_ = Vec3::Zero();
+    std::size_t consecutive_slide_rejects_ = 0;
     InitializationStatus status_;
     mutable double last_minimum_support_ = 0.0;
     /// 更新初始化状态及其说明。
@@ -258,16 +261,44 @@ private:
         resetCoarse();
         mean_acc_.setZero();
         mean_count_ = 0;
+        quiet_acc_.setZero();
+        quiet_count_ = 0;
+        consecutive_slide_rejects_ = 0;
 
         seed(imus);
     }
-    /// 由去除偏置初值后的平均比力猜测固定模长重力方向。
+    /// 仅淘汰窗口最旧的若干帧并保留其余已积累扫描，大幅缩短冷初始化重试黑屏。
+    void slideWindow(const std::vector<WindowState>& saved_states, const std::vector<Imu>& imus) {
+        const bool coarse_unhealthy = !coarse_.velocity.allFinite() || !coarse_.gyro_bias.allFinite() ||
+                                      !coarse_.accel_bias.allFinite() ||
+                                      coarse_.velocity.norm() > 8.0 ||
+                                      coarse_.gyro_bias.norm() > 1.0 ||
+                                      coarse_.accel_bias.norm() > 3.0;
+        if (saved_states.size() != frames_.size() || frames_.size() <= 2 ||
+            consecutive_slide_rejects_ >= 10 || coarse_unhealthy) {
+            restart(imus);
+            return;
+        }
+        states_ = saved_states;
+        const std::size_t drop = std::min<std::size_t>(2, frames_.size() - 1);
+        frames_.erase(frames_.begin(), frames_.begin() + static_cast<std::ptrdiff_t>(drop));
+        states_.erase(states_.begin(), states_.begin() + static_cast<std::ptrdiff_t>(drop));
+        ++consecutive_slide_rejects_;
+    }
+    /// 由去除偏置初值后的平均比力猜测固定模长重力方向；优先使用低动态/无剧烈向心加速度样本。
     void seed(const std::vector<Imu>& imus) {
         for (std::size_t i = 1; i < imus.size(); ++i) {
             ++mean_count_;
             mean_acc_ += (imus[i].acceleration - mean_acc_) / mean_count_;
+            const Vec3 sf = imus[i].acceleration - config_.initial_accel_bias;
+            if (std::abs(sf.norm() - config_.gravity) <= 1.5 &&
+                imus[i].angular_velocity.norm() <= 3.0) {
+                ++quiet_count_;
+                quiet_acc_ += (imus[i].acceleration - quiet_acc_) / quiet_count_;
+            }
         }
-        const Vec3 specific_force = mean_acc_ - config_.initial_accel_bias;
+        const bool use_quiet = quiet_count_ >= std::max<std::size_t>(5, mean_count_ / 3);
+        const Vec3 specific_force = (use_quiet ? quiet_acc_ : mean_acc_) - config_.initial_accel_bias;
         if (specific_force.norm() > 1e-9)
             coarse_.gravity = -config_.gravity * specific_force.normalized();
     }
@@ -385,7 +416,7 @@ private:
                           std::make_move_iterator(points.end()));
     }
     /// 统一世界重力坐标并生成末状态、初始协方差和地图。
-    std::optional<InitializationResult> makeResult() {
+    std::optional<InitializationResult> makeResult(const Vec3& seed_gravity_body0) {
         StartupCovariance inherited;
         {
             std::vector<std::vector<Observation>> clouds;
@@ -413,6 +444,47 @@ private:
                 inherited.reason);
         // 将全部窗口状态转换到重力对齐的世界坐标系。
         alignGravity(states_);
+
+        // Physical sanity guardrails so eccentric high-RPM spin cannot bake fake IMU biases or
+        // world tilt into the freshly initialized map!
+        const WindowState& final_state = states_.back();
+        constexpr double kMaxGyroBiasRadPs = 0.15;
+        constexpr double kMaxAccelBiasDeltaMps2 = 0.80;
+        constexpr double kMaxInitSpeedMps = 4.5;
+        constexpr double kMaxGravityDeltaRad = 10.0 * 3.14159265358979323846 / 180.0;
+        const double gyro_bias_norm = final_state.gyro_bias.norm();
+        const double accel_bias_delta = (final_state.accel_bias - config_.initial_accel_bias).norm();
+        const double init_speed = final_state.velocity.norm();
+        const Vec3 opt_gravity_body0 =
+            (states_.front().rotation.transpose() * Vec3(0, 0, -1)).normalized();
+        const double grav_dot = std::clamp(opt_gravity_body0.dot(seed_gravity_body0), -1.0, 1.0);
+        const double grav_delta_rad = std::acos(grav_dot);
+        if (gyro_bias_norm > kMaxGyroBiasRadPs) {
+            setStatus(InitializationState::WeakInformation,
+                      ("gyro bias bound exceeded: " + std::to_string(gyro_bias_norm) + " rad/s")
+                          .c_str());
+            return std::nullopt;
+        }
+        if (accel_bias_delta > kMaxAccelBiasDeltaMps2) {
+            setStatus(InitializationState::WeakInformation,
+                      ("accel bias bound exceeded: " + std::to_string(accel_bias_delta) + " m/s^2")
+                          .c_str());
+            return std::nullopt;
+        }
+        if (init_speed > kMaxInitSpeedMps) {
+            setStatus(InitializationState::WeakInformation,
+                      ("initial speed bound exceeded: " + std::to_string(init_speed) + " m/s")
+                          .c_str());
+            return std::nullopt;
+        }
+        if (grav_delta_rad > kMaxGravityDeltaRad) {
+            setStatus(InitializationState::WeakInformation,
+                      ("gravity tilt drift exceeded: " +
+                       std::to_string(grav_delta_rad * 180.0 / 3.14159265358979323846) + " deg")
+                          .c_str());
+            return std::nullopt;
+        }
+
         InitializationResult result;
         std::size_t total_points = 0;
         for (const auto& frame : frames_)
@@ -434,10 +506,10 @@ private:
         return result;
     }
     /// 执行窗口细化并构造通过验收的交接结果。
-    std::optional<InitializationResult> optimize() {
+    std::optional<InitializationResult> optimize(const Vec3& seed_gravity_body0) {
         setStatus(InitializationState::NotConverged);
         if (refine())
-            return makeResult();
+            return makeResult(seed_gravity_body0);
         return std::nullopt;
     }
     /// 推进粗状态、选择原始代表点、去畸变和配准后追加一帧。
@@ -452,7 +524,7 @@ private:
         states_.push_back(coarse_);
     }
 };
-/// 完成种子收集、窗口追加及成功交接或失败重试。
+/// 完成种子收集、窗口追加及成功交接或失败滑窗重试。
 std::optional<InitializationResult> Initializer::Impl::add(const Scan& scan, Time end,
                                                            const std::vector<Imu>& imus) {
     if (scan.empty() || imus.size() < 2 || imus.back().time != end)
@@ -465,12 +537,21 @@ std::optional<InitializationResult> Initializer::Impl::add(const Scan& scan, Tim
         append(scan, end, imus);
         if (frames_.size() < config_.initialization.window_frames)
             return std::nullopt;
-        auto result = optimize();
+        const auto saved_states = states_;
+        const Vec3 seed_gravity_body0 =
+            (saved_states.front().rotation.transpose() * saved_states.front().gravity).normalized();
+        auto result = optimize(seed_gravity_body0);
         ++status_.attempts;
-        if (!result)
-            restart(imus);
-        else
+        if (!result) {
+            if (status_.state == InitializationState::NonfiniteState ||
+                status_.state == InitializationState::Failed)
+                restart(imus);
+            else
+                slideWindow(saved_states, imus);
+        } else {
+            consecutive_slide_rejects_ = 0;
             clearWindow();
+        }
         return result;
     } catch (const NumericalError& error) {
         setStatus(InitializationState::Failed, error.what());

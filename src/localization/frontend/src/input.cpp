@@ -130,6 +130,11 @@ void ReturnBuffer::advance(Time end, double interval) {
     next_end_ = end + step;
     buffer_.discardThrough(end - length_);
 }
+/// 跨越雷达空窗快进调度端点，仅清理恢复起点之前的旧回波。
+void ReturnBuffer::fastForward(Time resume_begin) {
+    buffer_.discardThrough(resume_begin);
+    next_end_ = resume_begin + length_;
+}
 
 /// 分配回波身份并稳定合并有序输入。
 void ReturnBuffer::PointBuffer::push(Scan scan) {
@@ -217,6 +222,11 @@ Input::Input(const Config& config, InputBufferLimits limits)
 bool Input::addImu(const Imu& sample) {
     if (!imus_.push(sample))
         return false;
+    // During a pure LiDAR blackout (tracking mode with zero pending LiDAR returns),
+    // do not throw InputDiscontinuity even if the blackout outlasts imu_history_seconds;
+    // pendingGapResumeTime() + fastForwardTo() will warm-resume cleanly when LiDAR returns.
+    if (tracking_ && packets_.empty() && points_.size() == 0)
+        return true;
     const auto watermark = tracking_ ? std::optional<Time>(consumed_) : boundary_;
     if (watermark && *watermark < *imus_.minimumTime())
         throw InputDiscontinuity(
@@ -329,6 +339,40 @@ void Input::pushTracking(Scan scan) {
     points_.push(std::move(scan));
 }
 
+/// 若下一雷达包与上次消费水位之间存在空窗（如雷达断流后恢复），返回可直接快进到的恢复边界。
+std::optional<Time> Input::pendingGapResumeTime(double gap_threshold_s) {
+    if (!tracking_ || imus_.samples().empty())
+        return std::nullopt;
+    while (!packets_.empty() && packets_.front().second <= consumed_)
+        packets_.pop_front();
+    if (packets_.empty())
+        return std::nullopt;
+    const auto packet = packets_.front();
+    const Time gap_ns = nanoseconds(std::max(0.05, gap_threshold_s));
+    if (packet.first <= consumed_ + gap_ns)
+        return std::nullopt;
+    if (imus_.samples().back().time < packet.second)
+        return std::nullopt;
+    Time resume_begin = std::max(consumed_, packet.first - nanoseconds(0.005));
+    if (const auto min_imu = imus_.minimumTime())
+        resume_begin = std::max(resume_begin, *min_imu);
+    if (resume_begin >= packet.second)
+        resume_begin = packet.second - 1;
+    if (!imus_.covers(resume_begin))
+        return std::nullopt;
+    return resume_begin;
+}
+
+/// 跨越空窗快进消费水位与调度器，保留恢复边界之后到达的雷达回波。
+void Input::fastForwardTo(Time resume_begin) {
+    while (!packets_.empty() && packets_.front().second <= resume_begin)
+        packets_.pop_front();
+    consumed_ = resume_begin;
+    points_.fastForward(resume_begin);
+    if (imus_.covers(resume_begin))
+        imus_.discardBefore(resume_begin);
+}
+
 /// 根据已到齐数据和期望步长选择下一观测端点。
 std::optional<Time> Input::nextEnd(bool flush) {
     if (!tracking_ || imus_.samples().empty())
@@ -342,6 +386,15 @@ std::optional<Time> Input::nextEnd(bool flush) {
             continue;
         }
         const auto packet = packets_.front();
+        // If there is a clean empty gap > 0.25s before this packet and caller invoked nextEnd()
+        // directly, fast-forward past the empty gap instead of stepping empty 0.12s slices.
+        if (packet.first > consumed_ + nanoseconds(0.25) && packet.second <= available) {
+            Time resume_begin = std::max(consumed_, packet.first - nanoseconds(0.005));
+            if (const auto min_imu = imus_.minimumTime())
+                resume_begin = std::max(resume_begin, *min_imu);
+            if (resume_begin < packet.second && imus_.covers(resume_begin))
+                fastForwardTo(resume_begin);
+        }
         // A flash scan observes one instant, not an interval of continuous returns.
         // Updating at a synthetic window boundary extrapolates past its evidence
         // and can also create empty updates when the next window falls in a gap.

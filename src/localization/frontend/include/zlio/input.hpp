@@ -96,6 +96,8 @@ public:
     WindowPointRange pointRange(Time end) const;
     /// 安排下一端点并释放超出最大观测跨度的历史回波。
     void advance(Time end, double interval);
+    /// 激光长空窗恢复后快速前移调度端点并保留恢复时刻之后的新回波。
+    void fastForward(Time resume_begin);
 
 private:
     /// 拥有连续回波存储、唯一编号和有效区间起点。
@@ -156,6 +158,10 @@ public:
     void restartTracking(Time end);
     /// 返回当前可处理的下一个观测端点。
     std::optional<Time> nextEnd(bool flush);
+    /// 若下一到达雷达包与已消费水位间存在超过阈值的空窗，返回可直接快进到的恢复起点。
+    std::optional<Time> pendingGapResumeTime(double gap_threshold_s = 0.25);
+    /// 跨越激光空窗快进消费水位与调度起点，不丢失刚恢复的雷达回波。
+    void fastForwardTo(Time resume_begin);
     /// 提交观测端点及下一次期望间隔。
     void advance(Time end, double interval);
     /// 返回原始惯性历史。

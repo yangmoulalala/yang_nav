@@ -18,7 +18,7 @@ namespace zlio::ros {
 class InputQueue {
 public:
     using Event = std::variant<Imu, Scan>;
-    enum class CloseMode { Drain, Cancel };
+    enum class CloseMode { Drain, Interrupt, Cancel };
 
     /// 在作用域内持有一次输入准入，退出时自动归还在途计数。
     class Admission {
@@ -41,10 +41,12 @@ public:
 
     /// 设置待处理事件数及点数上限。
     InputQueue(std::size_t events, std::size_t points);
-    /// 关闭新准入；排空模式接收在途输入，取消模式丢弃其剩余结果。
+    /// 关闭新准入；排空模式接收在途输入，中断模式可暖恢复，取消模式进入失败态。
     void close(CloseMode mode = CloseMode::Drain);
     /// 返回队列是否已经进入失败取消状态。
     bool failed() const;
+    /// 返回队列是否因可恢复中断而关闭。
+    bool interrupted() const;
     /// 接收已获准回调产生的事件；超出容量时抛出异常。
     void push(Event event);
     /// 取得下一事件；正常排空完成或失败取消后返回空值。
@@ -53,7 +55,7 @@ public:
     void finish();
 
 private:
-    enum class State { Open, Draining, Failed };
+    enum class State { Open, Draining, Interrupted, Failed };
     /// 为开放队列增加一个在途输入。
     bool begin();
     /// 减少在途输入并唤醒排空等待者。

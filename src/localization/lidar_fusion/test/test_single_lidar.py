@@ -11,7 +11,7 @@ from sensor_msgs.msg import PointField
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header
 
-from lidar_fusion.merge_node import FIELDS, Input, MergeNode
+from lidar_fusion.merge_node import FIELDS, Input, MergeNode, filter_isolated_flying_points
 
 
 def cloud(rows, timed=False, frame='mid360_link'):
@@ -127,3 +127,60 @@ def test_nonfinite_and_outlier_timestamps_do_not_crash_or_overflow(node):
     pts = point_cloud2.read_points(output[0])
     assert len(pts) == 3
     np.testing.assert_array_equal(pts['offset_time'], [0, 20_000_000, 50_000_000])
+
+
+def test_livox_tag_filtering_drops_noise_and_bad_multireturn():
+    fields = FIELDS[:3] + [
+        PointField(name='tag', offset=12, datatype=PointField.UINT8, count=1),
+    ]
+    header = Header(frame_id='mid360_link')
+    header.stamp.sec, header.stamp.nanosec = 10, 0
+    rows = [
+        (1.0, 0.0, 0.5, 0x00),  # valid clean
+        (2.0, 0.0, 0.5, 0x10),  # valid moderate
+        (3.0, 0.0, 0.5, 0x20),  # bad confidence/multi-return -> drop
+        (4.0, 0.0, 0.5, 0x30),  # bad confidence -> drop
+        (5.0, 0.0, 0.5, 0x04),  # spatial noise bit -> drop
+        (6.0, 0.0, 0.5, 0x18),  # spatial noise bit with 0x10 -> drop
+    ]
+    msg = point_cloud2.create_cloud(header, fields, rows)
+    xyz, _ = source().read(msg)
+    np.testing.assert_allclose(xyz[:, 0], [1.0, 2.0])
+
+
+def test_max_range_and_isolated_flying_point_filter_preserve_sparse_walls(node):
+    node.min_range = 0.3
+    node.max_range = 40.0
+    # 70 low wall points + 10 high stadium roof points at z=8.0m (proving zero height clipping),
+    # plus 1 isolated flying dust point at (2.0, 0.0, 0.5) and 1 out-of-range point at (45.0, 0.0, 0.5).
+    rows = []
+    for i in range(70):
+        y = -3.5 + 0.1 * i
+        rows.append((10.0, y, 0.2 + 0.05 * (i % 5)))
+    for i in range(10):
+        rows.append((10.0, -1.0 + 0.2 * i, 8.0))
+    rows.insert(40, (2.0, 0.0, 0.5))   # isolated extreme range jump!
+    rows.append((45.0, 0.0, 0.5))      # exceeds max_range=40m!
+    xyz, _ = node.in_output_frame(source(), cloud(rows))
+    assert len(xyz) == 80
+    assert np.all(np.linalg.norm(xyz, axis=1) <= 40.0)
+    assert np.max(xyz[:, 2]) > 7.5  # never clips height!
+    assert not np.any(np.isclose(xyz[:, 0], 2.0))
+
+
+def test_dual_mode_secondary_watchdog_publishes_when_primary_drops():
+    config = Path(__file__).resolve().parents[1] / 'config/example.yaml'
+    rclpy.init(args=['--ros-args', '--params-file', str(config), '-p', 'dual:=true'])
+    dual_node = MergeNode()
+    try:
+        output = []
+        dual_node.pub = SimpleNamespace(publish=output.append)
+        dual_node._last_sync_mono -= 1.0  # simulate >0.5s since last sync
+        dual_node._last_primary_mono = 0.0  # primary absent/timed out
+        dual_node._on_secondary_watchdog(cloud([(2.0, 0.0, 0.5)], frame='mid360_link'))
+        assert len(output) == 1
+        pts = point_cloud2.read_points(output[0])
+        np.testing.assert_allclose(pts['x'], [2.0])
+    finally:
+        dual_node.destroy_node()
+        rclpy.shutdown()

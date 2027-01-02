@@ -43,8 +43,9 @@ public:
     void addImu(const Imu& sample);
     /// 接收逐点带时间的雷达回波。
     void addScan(Scan scan);
-    /// 处理已具备时间覆盖的观测并按需排空尾段。
-    std::vector<FrameResult> processAvailable(bool flush = false);
+    /// 处理已具备时间覆盖的观测并按需排空尾段；雷达长断流恢复时可选传入有界航位状态提示。
+    std::vector<FrameResult> processAvailable(
+        bool flush = false, const std::optional<State>& kinematic_hint = std::nullopt);
     /// 返回是否已完成初始化。
     bool initialized() const { return initialized_; }
     /// 返回已提交的导航估计。
@@ -63,6 +64,8 @@ private:
     void acceptInitialization(const InitializationResult& result, Time end);
     /// 将导航状态和名义轨迹推进到目标时刻。
     void predictTo(Time time);
+    /// 跨越激光空窗平滑前移姿态与有界位姿，避免加速度二次积分发散或冷重启。
+    void fastForwardAcrossGap(Time resume_begin, const std::optional<State>& kinematic_hint);
     /// 处理单个观测端点并提交估计结果。
     FrameResult process(Time end);
     Config config_;
@@ -78,5 +81,7 @@ private:
     double output_resolution_ = 0;
     Time initialization_time_ = 0;
     Vec3 gravity_;
+    int post_gap_check_frames_ = 0;
+    int post_gap_misses_ = 0;
 };
 }  // namespace zlio

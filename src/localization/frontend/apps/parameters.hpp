@@ -42,9 +42,11 @@ struct NodeParameters {
     bool coordinated_reset = false;
     double output_resolution = 0;
     double imu_acceleration_scale = 0;
-    /// 可选物理保险丝阈值（从 navigation.yaml / launch 参数传入，缺省保持保守值）。
+    /// 可选物理保险丝与断流护栏阈值（从 navigation.yaml / launch 参数传入，缺省保持保守值）。
     double guard_max_valid_speed_mps = 5.0;
     double guard_max_single_step_jump_m = 0.40;
+    double guard_max_input_gap_s = 0.15;
+    bool guard_enable_ray_clearing = true;
 };
 
 /// 读取并校验里程计节点的全部必填参数，拒绝未知参数。

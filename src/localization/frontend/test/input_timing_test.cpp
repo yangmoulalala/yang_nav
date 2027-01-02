@@ -47,5 +47,30 @@ TEST_F(FlashScanTiming, ContinuousScanRetainsBoundedObservationWindows) {
     input.advance(nanoseconds(.12), .06);
     ASSERT_EQ(input.nextEnd(false), nanoseconds(.18));
 }
+
+TEST_F(FlashScanTiming, FastForwardsAcrossLidarBlackoutGapWithoutEmptySlices) {
+    // Extend IMU history to t=3.0s while LiDAR stays silent for 2.0s after t=0.1s!
+    for (int i = 51; i <= 300; ++i)
+        input.addImu({nanoseconds(.01 * i), Vec3::Zero(), Vec3(0, 0, 9.81)});
+    input.addScan(flash(.1));
+    ASSERT_EQ(input.nextEnd(false), nanoseconds(.1));
+    input.advance(nanoseconds(.1), .12);
+
+    // LiDAR returns at t=2.20s..2.30s after a 2.1s blackout
+    Scan returning_scan;
+    for (int i = 0; i <= 10; ++i)
+        returning_scan.push_back({Vec3(2, 0, 0), nanoseconds(2.20 + 0.01 * i)});
+    input.addScan(std::move(returning_scan));
+
+    const auto resume = input.pendingGapResumeTime(0.25);
+    ASSERT_TRUE(resume.has_value());
+    EXPECT_GE(*resume, nanoseconds(2.19));
+    EXPECT_LT(*resume, nanoseconds(2.21));
+    input.fastForwardTo(*resume);
+    const auto end = input.nextEnd(false);
+    ASSERT_TRUE(end.has_value());
+    EXPECT_EQ(*end, nanoseconds(2.30));
+    EXPECT_EQ(input.points(*end).size(), 11U);
+}
 }  // namespace
 }  // namespace zlio

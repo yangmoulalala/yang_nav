@@ -24,12 +24,14 @@ InputQueue::InputQueue(std::size_t events, std::size_t points)
     : maximum_events_(events), maximum_points_(points) {
 }
 
-/// 关闭新输入，选择排空或取消待处理事件。
+/// 关闭新输入，选择排空、可恢复中断或失败取消待处理事件。
 void InputQueue::close(CloseMode mode) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (mode == CloseMode::Cancel || state_ == State::Failed)
             state_ = State::Failed;
+        else if (mode == CloseMode::Interrupt || state_ == State::Interrupted)
+            state_ = State::Interrupted;
         else
             state_ = State::Draining;
     }
@@ -42,11 +44,17 @@ bool InputQueue::failed() const {
     return state_ == State::Failed;
 }
 
+/// 返回输入通道是否因可恢复中断关闭。
+bool InputQueue::interrupted() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state_ == State::Interrupted;
+}
+
 /// 接收已经取得准入的回调所产生的事件。
 void InputQueue::push(Event event) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (state_ == State::Failed)
+        if (state_ == State::Failed || state_ == State::Interrupted)
             return;
         const auto* scan = std::get_if<Scan>(&event);
         const auto points = scan ? scan->size() : 0;
@@ -62,10 +70,10 @@ void InputQueue::push(Event event) {
 std::optional<InputQueue::Event> InputQueue::take() {
     std::unique_lock<std::mutex> lock(mutex_);
     changed_.wait(lock, [&] {
-        return state_ == State::Failed || !events_.empty() ||
+        return state_ == State::Failed || state_ == State::Interrupted || !events_.empty() ||
                (state_ == State::Draining && active_inputs_ == 0);
     });
-    if (state_ == State::Failed || events_.empty())
+    if (state_ == State::Failed || state_ == State::Interrupted || events_.empty())
         return std::nullopt;
     Event event = std::move(events_.front());
     events_.pop_front();

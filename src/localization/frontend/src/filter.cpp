@@ -5,6 +5,8 @@
 #include "zlio/filter.hpp"
 
 #include <Eigen/Cholesky>
+#include <Eigen/Eigenvalues>
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <stdexcept>
@@ -14,7 +16,7 @@
 namespace zlio {
 
 namespace {
-/// 白化完整先验并求解六维位姿观测，保留全部状态相关项。
+/// 白化完整先验并求解六维位姿观测，保留全部状态相关项；对强退化自由度施加温和谱阻尼以平滑退回 IMU 先验。
 class PoseObservationSystem {
 public:
     /// 检查观测块结构并建立平方根系统，不适用时交由通用求解路径处理。
@@ -28,9 +30,47 @@ public:
             return;
         root_ = prior.matrixL();
         const Mat6 pose_root = root_.topLeftCorner<6, 6>();
-        const Mat6 system = Mat6::Identity() + pose_root.transpose() *
-                                                   observation.information.topLeftCorner<6, 6>() *
-                                                   pose_root;
+        const Mat6 whitened_info =
+            0.5 * (pose_root.transpose() * observation.information.topLeftCorner<6, 6>() * pose_root +
+                   (pose_root.transpose() * observation.information.topLeftCorner<6, 6>() * pose_root)
+                       .transpose());
+        if (!whitened_info.allFinite())
+            return;
+
+        // Mild 6-DOF degeneracy damping in dimensionless prior-whitened coordinates:
+        // When FOV is severely occluded (e.g. 90% blocked by a single flat wall), weakly observed
+        // eigenmodes (lambda_k / lambda_max < 0.005) are smoothly attenuated so unobserved axes
+        // fall back cleanly to the IMU prior instead of amplifying grazing-ray noise.
+        Mat6 damped_info = whitened_info;
+        damping_proj_ = Mat6::Identity();
+        damped_ = false;
+        Eigen::SelfAdjointEigenSolver<Mat6> es(whitened_info);
+        if (es.info() == Eigen::Success) {
+            const Eigen::Matrix<double, 6, 1> evals = es.eigenvalues();
+            const double lmax = evals.maxCoeff();
+            constexpr double kDegeneracyRatio = 0.005;
+            if (lmax > 1e-6) {
+                Eigen::Matrix<double, 6, 1> scales = Eigen::Matrix<double, 6, 1>::Ones();
+                Eigen::Matrix<double, 6, 1> clamped_evals;
+                for (int k = 0; k < 6; ++k) {
+                    const double ev = std::max(0.0, evals(k));
+                    const double ratio = ev / lmax;
+                    if (ratio < kDegeneracyRatio) {
+                        const double t = ratio / kDegeneracyRatio;
+                        scales(k) = t * t;
+                        damped_ = true;
+                    }
+                    clamped_evals(k) = ev * scales(k);
+                }
+                if (damped_) {
+                    const Mat6 V = es.eigenvectors();
+                    damped_info = V * clamped_evals.asDiagonal() * V.transpose();
+                    damping_proj_ = V * scales.asDiagonal() * V.transpose();
+                }
+            }
+        }
+
+        const Mat6 system = Mat6::Identity() + 0.5 * (damped_info + damped_info.transpose());
         if (!system.allFinite())
             return;
         factor_.compute(system);
@@ -40,11 +80,12 @@ public:
     bool valid() const { return valid_; }
     /// 在给定先验局部均值附近回代完整十五维增量。
     Vec15 increment(const Linearization& observation, const Vec15& mean) const {
-        return mean -
-               root_.leftCols<6>() *
-                   factor_.solve(root_.topLeftCorner<6, 6>().transpose() *
-                                 (observation.gradient.head<6>() +
-                                  observation.information.topLeftCorner<6, 6>() * mean.head<6>()));
+        Vec6 rhs = root_.topLeftCorner<6, 6>().transpose() *
+                   (observation.gradient.head<6>() +
+                    observation.information.topLeftCorner<6, 6>() * mean.head<6>());
+        if (damped_)
+            rhs = damping_proj_ * rhs;
+        return mean - root_.leftCols<6>() * factor_.solve(rhs);
     }
     /// 更新先验平方根的前六列，再经完整误差重置形成后验协方差。
     Mat15 covariance(const Mat15& reset) const {
@@ -58,7 +99,9 @@ public:
 
 private:
     Mat15 root_;
+    Mat6 damping_proj_ = Mat6::Identity();
     Eigen::LLT<Mat6> factor_;
+    bool damped_ = false;
     bool valid_ = false;
 };
 }  // namespace

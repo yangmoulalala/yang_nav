@@ -83,6 +83,19 @@ public:
         return parameter.as_bool();
     }
 
+    /// 读取可选布尔参数（缺失时返回默认值，且登记为已消费参数）。
+    bool optionalBoolean(const std::string& name, bool fallback) {
+        consumed_.insert(name);
+        if (!node_.has_parameter(name))
+            return fallback;
+        const auto parameter = node_.get_parameter(name);
+        if (parameter.get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET)
+            return fallback;
+        if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_BOOL)
+            throw typeError(parameter, "bool");
+        return parameter.as_bool();
+    }
+
     /// 读取字符串参数。
     std::string text(const std::string& name) {
         const auto parameter = require(name);

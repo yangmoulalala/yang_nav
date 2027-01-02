@@ -9,12 +9,15 @@
 #include <tf2_ros/transform_listener.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <geometry_msgs/msg/twist.hpp>
 #ifdef ZLIO_HAS_LIVOX_MSG
 #include <livox_ros_driver2/msg/custom_msg.hpp>
 #endif
+#include <localization_interfaces/msg/chassis_command.hpp>
 #include <localization_interfaces/msg/frontend_frame.hpp>
 #include <localization_interfaces/msg/frontend_odometry.hpp>
 #include <localization_interfaces/msg/frontend_session.hpp>
@@ -64,6 +67,10 @@ private:
     void checkLidarFrame(const std::string& frame_id);
     /// 建立后验、预测和会话发布接口。
     void setupPublishers();
+    /// 订阅外部底盘速度命令（/chassis/command 及回退 /cmd_vel），供激光黑屏有界航位推算使用。
+    void setupCommandSubscriptions();
+    /// 读取新鲜（<=0.25s）的云台系指令速度；无新鲜指令返回 false。
+    bool latestCommandedGimbalVel(double& vx_gimbal, double& vy_gimbal) const;
     /// 为当前代次建立串行传感器回调。
     void setupSubscriptions();
     /// 建立当前会话的完成通知、传感器订阅和估计线程。
@@ -74,7 +81,8 @@ private:
     void setupServices();
     /// 关闭旧输入并在完整停止边界切换估计会话。
     void reset(const localization_interfaces::srv::ResetFrontend::Request& request,
-               localization_interfaces::srv::ResetFrontend::Response& response);
+               localization_interfaces::srv::ResetFrontend::Response& response,
+               bool allow_interrupted_warm = false);
     /// 接收 IMU，推进独立预测器并保存估计输入。
     void onImu(sensor_msgs::msg::Imu::ConstSharedPtr message);
     /// 解码 PointCloud2 并转交输入队列。
@@ -94,13 +102,15 @@ private:
     /// 在串行 ROS 回调内发布故障，并重新初始化或协调可恢复的输入中断。
     void recoverInput();
     /// 将完整后验交给独立预测器。
-    void commit(const Estimate& estimate);
+    void commit(const Estimate& estimate, bool lidar_updated = true);
     /// 收集已就绪的观测结果并发布后验帧。
     void collect(bool flush = false);
     /// 顺序消费传感器事件并汇合停止状态。
     void work();
     /// 发布高频里程计、会话身份和坐标变换。
-    void publish(const Estimate& estimate, const Vec3& angular_velocity);
+    void publish(const Estimate& estimate, const Vec3& angular_velocity,
+                 double lidar_age_s = 0.0,
+                 TrackingState tracking_state = TrackingState::Tracking);
     /// 发布当前前端进程身份和代次。
     void publishSession();
 
@@ -145,13 +155,23 @@ private:
     double imu_acceleration_scale_ = 0;
     double max_valid_speed_mps_ = 5.0;
     double max_single_step_jump_m_ = 0.40;
+    double max_input_gap_s_ = 0.15;
     Vec3 last_valid_pos_ = Vec3::Zero();
     Time last_valid_time_ = 0;
     bool has_last_valid_pos_ = false;
     int consecutive_work_faults_ = 0;
+    int consecutive_warm_recoveries_ = 0;
+    std::chrono::steady_clock::time_point last_warm_recovery_steady_{};
     std::uint64_t epoch_ = 0, sequence_ = 0;
     localization_interfaces::ResetTransactionCache reset_cache_;
     std::mutex prediction_mutex_;
+    mutable std::mutex cmd_vel_mutex_;
+    double cmd_vx_gimbal_ = 0.0, cmd_vy_gimbal_ = 0.0;
+    std::chrono::steady_clock::time_point last_chassis_cmd_steady_{};
+    bool has_chassis_cmd_ = false;
+    double fallback_vx_gimbal_ = 0.0, fallback_vy_gimbal_ = 0.0;
+    std::chrono::steady_clock::time_point last_cmd_vel_steady_{};
+    bool has_cmd_vel_ = false;
     std::thread worker_;
     std::promise<void> finished_;
     std::shared_future<void> finished_future_;
@@ -161,6 +181,8 @@ private:
 #ifdef ZLIO_HAS_LIVOX_MSG
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr livox_sub_;
 #endif
+    rclcpp::Subscription<localization_interfaces::msg::ChassisCommand>::SharedPtr chassis_cmd_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_, posterior_pub_;
     rclcpp::Publisher<localization_interfaces::msg::FrontendFrame>::SharedPtr frame_pub_;
     rclcpp::Publisher<localization_interfaces::msg::FrontendOdometry>::SharedPtr prediction_pub_;

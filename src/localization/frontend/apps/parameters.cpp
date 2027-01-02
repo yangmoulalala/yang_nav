@@ -186,6 +186,11 @@ void readTransport(ParameterReader& reader, NodeParameters& parameters) {
     if (!std::isfinite(parameters.guard_max_single_step_jump_m) ||
         parameters.guard_max_single_step_jump_m <= 0)
         throw std::invalid_argument("guard.max_single_step_jump_m must be finite and positive");
+    parameters.guard_max_input_gap_s = reader.optionalReal("guard.max_input_gap_s", 0.15);
+    if (!std::isfinite(parameters.guard_max_input_gap_s) || parameters.guard_max_input_gap_s <= 0)
+        throw std::invalid_argument("guard.max_input_gap_s must be finite and positive");
+    parameters.guard_enable_ray_clearing =
+        reader.optionalBoolean("guard.enable_ray_clearing", true);
 }
 
 }  // namespace

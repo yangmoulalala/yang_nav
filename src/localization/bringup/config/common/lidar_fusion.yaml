@@ -21,5 +21,7 @@ lidar_merge:
     output_frame: mid360_link
     # 剔除距离小于该值的点（车体自身回波），m。
     min_range: 0.3
+    # 剔除距离大于该值的超距杂点（与 hardware.yaml 保持一致，绝不做高度裁剪），m。
+    max_range: 40.0
     # 双雷达近似时间同步允许的最大时间差，s。
     sync_slop: 0.05

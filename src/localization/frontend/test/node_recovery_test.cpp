@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <localization_interfaces/msg/chassis_command.hpp>
 #include <localization_interfaces/msg/frontend_odometry.hpp>
 #include <localization_interfaces/msg/frontend_session.hpp>
 #include <localization_interfaces/srv/reset_frontend.hpp>
@@ -814,4 +815,143 @@ TEST(OdometryNodeRecoveryTest, MultiResultFirstInitializedBatchChecksChronologic
     const auto& last_p = frames.back().odometry.pose.pose.position;
     const double batch_span = std::hypot(last_p.x - first_p.x, last_p.y - first_p.y);
     EXPECT_GT(batch_span, 0.40) << "Test batch must span > max_single_step_jump_m (0.40m)";
+}
+
+TEST(OdometryNodeRecoveryTest, LidarBlackoutUsesBoundedKinematicDeadReckoningAndWarmResumesOnReturn) {
+    RclcppGuard guard;
+    const std::string yaml = writeFrontendTestYaml("zlio_blackout_bounded_test.yaml", false);
+    TempYamlCleanup yaml_cleanup{yaml};
+
+    StaticExtrinsicBroadcaster static_tf;
+    rclcpp::executors::SingleThreadedExecutor tf_exec;
+    tf_exec.add_node(static_tf.node());
+    std::atomic<bool> stop_tf{false};
+    std::thread tf_thread([&] {
+        while (!stop_tf.load()) {
+            tf_exec.spin_some();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
+    rclcpp::NodeOptions opts;
+    opts.arguments({"--ros-args", "--params-file", yaml});
+    auto zlio_node = std::make_shared<zlio::ros::OdometryNode>(opts);
+    stop_tf.store(true);
+    tf_thread.join();
+
+    auto tester = std::make_shared<rclcpp::Node>("zlio_blackout_tester");
+    std::vector<localization_interfaces::msg::FrontendSession> sessions;
+    std::vector<localization_interfaces::msg::FrontendOdometry> preds;
+    auto session_sub = tester->create_subscription<localization_interfaces::msg::FrontendSession>(
+        "frontend/session", rclcpp::QoS(10).reliable().transient_local(),
+        [&](const localization_interfaces::msg::FrontendSession::SharedPtr m) { sessions.push_back(*m); });
+    auto pred_sub = tester->create_subscription<localization_interfaces::msg::FrontendOdometry>(
+        "frontend/odometry", 500,
+        [&](const localization_interfaces::msg::FrontendOdometry::SharedPtr m) { preds.push_back(*m); });
+    auto imu_pub = tester->create_publisher<sensor_msgs::msg::Imu>(
+        "imu", rclcpp::SensorDataQoS().keep_last(1000));
+    auto cloud_pub = tester->create_publisher<sensor_msgs::msg::PointCloud2>(
+        "lidar", rclcpp::SensorDataQoS().keep_last(100));
+    auto chassis_cmd_pub = tester->create_publisher<localization_interfaces::msg::ChassisCommand>(
+        "/chassis/command", 20);
+
+    rclcpp::executors::SingleThreadedExecutor exec;
+    exec.add_node(zlio_node);
+    exec.add_node(tester);
+
+    auto pump = [&](int ms) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < end) {
+            exec.spin_some();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+
+    const auto disc_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < disc_end &&
+           (imu_pub->get_subscription_count() == 0 || cloud_pub->get_subscription_count() == 0 ||
+            chassis_cmd_pub->get_subscription_count() == 0 || pred_sub->get_publisher_count() == 0)) {
+        pump(10);
+    }
+    ASSERT_GT(imu_pub->get_subscription_count(), 0U);
+    ASSERT_GT(chassis_cmd_pub->get_subscription_count(), 0U);
+
+    // 1. Initialize ZLIO cleanly at epoch 0
+    std::int64_t t_ns = 1000000000LL;
+    const auto room_pts = makeRoomBoxPoints(40000000U);
+    for (int frame = 0; frame < 8; ++frame) {
+        for (int k = 0; k < 20; ++k) {
+            imu_pub->publish(makeImu(t_ns));
+            t_ns += 5000000LL;
+            exec.spin_some();
+        }
+        cloud_pub->publish(makeCloud(t_ns - 60000000LL, room_pts));
+        pump(25);
+    }
+    pump(150);
+    ASSERT_FALSE(preds.empty());
+    EXPECT_EQ(preds.back().epoch, 0U);
+    EXPECT_EQ(preds.back().tracking_state, 0U);
+    EXPECT_LT(preds.back().lidar_age_s, 0.15f);
+
+    // 2. Simulate 2.2s LiDAR blackout while raw IMU has a +2.5 m/s^2 lateral bias AND
+    //    /chassis/command asks for vx_gimbal = 1.8 m/s (must be capped <= 0.85 m/s in blackout!).
+    bool saw_coasting = false;
+    bool saw_blackout = false;
+    double max_blackout_vx = 0.0;
+    preds.clear();
+    for (int step = 0; step < 220; ++step) {
+        if (step % 5 == 0) {
+            localization_interfaces::msg::ChassisCommand cmd;
+            cmd.vx_gimbal = 1.8f;
+            cmd.vy_gimbal = 0.0f;
+            chassis_cmd_pub->publish(cmd);
+        }
+        // 100Hz IMU (10ms steps) with huge +2.5 m/s^2 lateral bias that would double-integrate to >6m!
+        imu_pub->publish(makeImu(t_ns, 0.0, 2.5, 9.81));
+        t_ns += 10000000LL;
+        exec.spin_some();
+        if (step % 20 == 19)
+            pump(10);
+    }
+    pump(80);
+
+    ASSERT_FALSE(preds.empty());
+    for (const auto& p : preds) {
+        if (p.tracking_state == 1U) saw_coasting = true;
+        if (p.tracking_state == 2U) {
+            saw_blackout = true;
+            max_blackout_vx = std::max(max_blackout_vx, std::abs(p.odometry.twist.twist.linear.x));
+        }
+    }
+    EXPECT_TRUE(saw_coasting) << "Expected COASTING_DEGRADED (tracking_state=1) during 0.15..1.5s gap";
+    EXPECT_TRUE(saw_blackout) << "Expected LIDAR_BLACKOUT (tracking_state=2) beyond 1.5s gap";
+    EXPECT_GT(preds.back().lidar_age_s, 1.8f);
+    // Zero quadratic accelerometer runaway in Y despite +2.5 m/s^2 lateral accel for 2.2s!
+    EXPECT_LT(std::abs(preds.back().odometry.pose.pose.position.y), 0.60)
+        << "Raw accelerometer double-integrated during LiDAR blackout!";
+    // Blackout speed clamped <= 0.85 m/s (allow small transient while ramping down from coasting)!
+    EXPECT_LE(std::abs(preds.back().odometry.twist.twist.linear.x), 0.90);
+    EXPECT_GT(preds.back().odometry.pose.pose.position.x, 0.50)
+        << "Bounded kinematic dead-reckoning should integrate fresh /chassis/command velocity";
+    EXPECT_EQ(preds.back().epoch, 0U) << "LiDAR blackout must NOT trigger epoch reset/cold restart!";
+
+    // 3. LiDAR returns after 2.2s blackout -> fast-forward + warm-resume back to TRACKING (state=0) at epoch 0!
+    preds.clear();
+    for (int frame = 0; frame < 5; ++frame) {
+        for (int k = 0; k < 20; ++k) {
+            imu_pub->publish(makeImu(t_ns));
+            t_ns += 5000000LL;
+            exec.spin_some();
+        }
+        cloud_pub->publish(makeCloud(t_ns - 60000000LL, room_pts));
+        pump(35);
+    }
+    pump(150);
+    ASSERT_FALSE(preds.empty());
+    EXPECT_EQ(preds.back().epoch, 0U) << "Warm resume after LiDAR blackout must keep epoch 0 (no cold restart)!";
+    EXPECT_EQ(preds.back().tracking_state, 0U) << "Must return to TRACKING (0) once LiDAR resumes!";
+    EXPECT_LT(preds.back().lidar_age_s, 0.15f);
+    ASSERT_FALSE(sessions.empty());
+    EXPECT_FALSE(sessions.back().failed);
 }

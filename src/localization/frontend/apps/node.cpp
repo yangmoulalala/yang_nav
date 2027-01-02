@@ -61,6 +61,7 @@ OdometryNode::OdometryNode(const rclcpp::NodeOptions& options)
     queue_ = std::move(prepared.queue);
     decoder_ = std::make_unique<PointCloudDecoder>(cloud_format_);
     setupPublishers();
+    setupCommandSubscriptions();
     setupServices();
     recovery_timer_ = create_wall_timer(std::chrono::milliseconds(50), [this] { recoverInput(); });
     publishSession();
@@ -122,6 +123,7 @@ void OdometryNode::loadParameters() {
     coordinated_reset_ = parameters.coordinated_reset;
     max_valid_speed_mps_ = parameters.guard_max_valid_speed_mps;
     max_single_step_jump_m_ = parameters.guard_max_single_step_jump_m;
+    max_input_gap_s_ = parameters.guard_max_input_gap_s;
     // TF 监听器随节点存活：启动外参与运行中 imu ← base 查询共用。
     // 不要在函数内临时创建带 spin_thread 的监听器：其析构在后台线程尚未开始 spin 时
     // 会丢失 cancel 并永久阻塞 join（rclcpp executor 竞态），节点卡在启动阶段。
@@ -189,6 +191,52 @@ void OdometryNode::setupPublishers() {
         "frontend/session", rclcpp::QoS(1).transient_local());
     if (publish_tf_)
         broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+}
+
+/// 订阅云台系底盘指令（/chassis/command 主用，/cmd_vel 回退），用于激光黑屏有界航位推算。
+void OdometryNode::setupCommandSubscriptions() {
+    chassis_cmd_sub_ = create_subscription<localization_interfaces::msg::ChassisCommand>(
+        "/chassis/command", rclcpp::QoS(20),
+        [this](localization_interfaces::msg::ChassisCommand::ConstSharedPtr message) {
+            if (!std::isfinite(message->vx_gimbal) || !std::isfinite(message->vy_gimbal))
+                return;
+            std::lock_guard<std::mutex> lock(cmd_vel_mutex_);
+            cmd_vx_gimbal_ = message->pause_tx ? 0.0 : static_cast<double>(message->vx_gimbal);
+            cmd_vy_gimbal_ = message->pause_tx ? 0.0 : static_cast<double>(message->vy_gimbal);
+            last_chassis_cmd_steady_ = std::chrono::steady_clock::now();
+            has_chassis_cmd_ = true;
+        });
+    cmd_vel_sub_ = create_subscription<geometry_msgs::msg::Twist>(
+        "/cmd_vel", rclcpp::QoS(20),
+        [this](geometry_msgs::msg::Twist::ConstSharedPtr message) {
+            if (!std::isfinite(message->linear.x) || !std::isfinite(message->linear.y))
+                return;
+            std::lock_guard<std::mutex> lock(cmd_vel_mutex_);
+            fallback_vx_gimbal_ = message->linear.x;
+            fallback_vy_gimbal_ = message->linear.y;
+            last_cmd_vel_steady_ = std::chrono::steady_clock::now();
+            has_cmd_vel_ = true;
+        });
+}
+
+/// 返回新鲜（<=0.25s）的云台系控制速度；优先使用 /chassis/command，其次回退 /cmd_vel。
+bool OdometryNode::latestCommandedGimbalVel(double& vx_gimbal, double& vy_gimbal) const {
+    constexpr double kFreshTimeoutS = 0.25;
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(cmd_vel_mutex_);
+    if (has_chassis_cmd_ &&
+        std::chrono::duration<double>(now - last_chassis_cmd_steady_).count() <= kFreshTimeoutS) {
+        vx_gimbal = cmd_vx_gimbal_;
+        vy_gimbal = cmd_vy_gimbal_;
+        return true;
+    }
+    if (has_cmd_vel_ &&
+        std::chrono::duration<double>(now - last_cmd_vel_steady_).count() <= kFreshTimeoutS) {
+        vx_gimbal = fallback_vx_gimbal_;
+        vy_gimbal = fallback_vy_gimbal_;
+        return true;
+    }
+    return false;
 }
 
 /// 先按 stamp 查询（插值），失败时取最新变换；最新变换过旧则沿用上一次有效值。
@@ -359,13 +407,55 @@ void OdometryNode::onImu(sensor_msgs::msg::Imu::ConstSharedPtr message) {
                    imu_acceleration_scale_ * Vec3(message->linear_acceleration.x,
                                                   message->linear_acceleration.y,
                                                   message->linear_acceleration.z)};
-        std::optional<Estimate> output;
+        Pose imu_base;
+        bool have_imu_base = (base_frame_ == frames_.body);
+        if (!have_imu_base)
+            have_imu_base = imuFromBase(message->header.stamp, imu_base);
+        double cmd_vx = 0.0, cmd_vy = 0.0;
+        const bool has_cmd = latestCommandedGimbalVel(cmd_vx, cmd_vy);
+
+        std::optional<PredictionOutput> output;
         {
             std::lock_guard<std::mutex> lock(prediction_mutex_);
-            output = predictor_->addImu(sample);
+            KinematicPrior prior;
+            prior.max_speed_mps = max_valid_speed_mps_;
+            prior.blackout_max_speed_mps = 0.85;
+            prior.coast_start_s = max_input_gap_s_;
+            prior.blackout_start_s = 1.50;
+            if (predictor_->initialized() && has_cmd) {
+                const State& cur = predictor_->state();
+                const double age_est = std::max(0.0, seconds(sample.time - predictor_->lastLidarTime()));
+                if (age_est > max_input_gap_s_) {
+                    const Mat3 R_world_imu = cur.pose.rotation.toRotationMatrix();
+                    const Mat3 R_world_gimbal =
+                        have_imu_base ? (R_world_imu * imu_base.rotation.toRotationMatrix()) : R_world_imu;
+                    const double gimbal_yaw = std::atan2(R_world_gimbal(1, 0), R_world_gimbal(0, 0));
+                    const double cap = (age_est > prior.blackout_start_s)
+                                           ? prior.blackout_max_speed_mps
+                                           : prior.max_speed_mps;
+                    const double cmd_speed = std::hypot(cmd_vx, cmd_vy);
+                    if (cmd_speed > cap && cmd_speed > 1e-6) {
+                        cmd_vx *= (cap / cmd_speed);
+                        cmd_vy *= (cap / cmd_speed);
+                    }
+                    const Vec3 v_body_world(std::cos(gimbal_yaw) * cmd_vx - std::sin(gimbal_yaw) * cmd_vy,
+                                            std::sin(gimbal_yaw) * cmd_vx + std::cos(gimbal_yaw) * cmd_vy,
+                                            0.0);
+                    Vec3 lever_vel_world = Vec3::Zero();
+                    if (have_imu_base && imu_base.position.squaredNorm() > 1e-12) {
+                        const Vec3 omega_imu = sample.angular_velocity - cur.gyro_bias;
+                        lever_vel_world = R_world_imu * omega_imu.cross(imu_base.position);
+                    }
+                    prior.velocity_world = v_body_world - lever_vel_world;
+                    prior.lever_arm_margin_mps = lever_vel_world.head<2>().norm();
+                    prior.valid = true;
+                }
+            }
+            output = predictor_->addImuWithPrior(sample, prior);
         }
         if (output)
-            publish(*output, sample.angular_velocity);
+            publish(output->estimate, sample.angular_velocity, output->lidar_age_s,
+                    output->tracking_state);
         queue_->push(sample);
     } catch (const InputDiscontinuity& error) {
         interruptInput(std::string("IMU input interrupted: ") + error.what());
@@ -458,9 +548,9 @@ void OdometryNode::fail(const std::string& reason) {
     RCLCPP_ERROR(get_logger(), "%s", reason.c_str());
 }
 
-/// 取消旧输入并合并重复中断，由串行恢复回调等待所有准入退出。
+/// 取消旧输入并合并重复中断，由串行恢复回调等待所有准入退出（与永久失败 State::Failed 解耦）。
 void OdometryNode::interruptInput(const std::string& reason) {
-    queue_->close(InputQueue::CloseMode::Cancel);
+    queue_->close(InputQueue::CloseMode::Interrupt);
     if (allow_input_restart_ && !pending_input_restart_.exchange(true))
         RCLCPP_WARN(get_logger(), "%s", reason.c_str());
 }
@@ -478,7 +568,7 @@ void OdometryNode::recoverInput() {
     if (!pending_input_restart_ || !allow_input_restart_)
         return;
     try {
-        closeInput(InputQueue::CloseMode::Cancel);
+        closeInput(InputQueue::CloseMode::Interrupt);
         pending_input_restart_ = false;
         const bool force_cold = pending_cold_restart_.exchange(false, std::memory_order_acq_rel);
         if (!allow_input_restart_)
@@ -494,6 +584,7 @@ void OdometryNode::recoverInput() {
             if (epoch_ == std::numeric_limits<std::uint64_t>::max())
                 throw std::overflow_error("front-end epoch exhausted during physical-fuse cold restart");
             ++epoch_;
+            consecutive_warm_recoveries_ = 0;
             RCLCPP_WARN(get_logger(),
                         "Physical fuse tripped; executing clean cold re-init (epoch %lu) to purge "
                         "diverged IMU biases/attitude/covariance",
@@ -504,13 +595,24 @@ void OdometryNode::recoverInput() {
         } else {
             if (epoch_ == std::numeric_limits<std::uint64_t>::max())
                 throw std::overflow_error("front-end epoch exhausted during input recovery");
+            const auto now = std::chrono::steady_clock::now();
+            if (consecutive_warm_recoveries_ > 0 &&
+                std::chrono::duration<double>(now - last_warm_recovery_steady_).count() > 1.0) {
+                consecutive_warm_recoveries_ = 0;
+            }
+            const bool allow_warm = (consecutive_warm_recoveries_ < 2);
             localization_interfaces::srv::ResetFrontend::Request request;
             request.requester_instance_id = reset_cache_.frontendInstanceId();
             request.target_epoch = epoch_ + 1;
             request.transaction_id = request.target_epoch;
             localization_interfaces::srv::ResetFrontend::Response response;
-            reset(request, response);
-            if (response.outcome != response.COMPLETED) {
+            reset(request, response, /*allow_interrupted_warm=*/allow_warm);
+            if (response.outcome == response.COMPLETED && response.has_boundary) {
+                ++consecutive_warm_recoveries_;
+                last_warm_recovery_steady_ = now;
+            } else if (response.outcome == response.COMPLETED) {
+                consecutive_warm_recoveries_ = 0;
+            } else {
                 if (epoch_ == std::numeric_limits<std::uint64_t>::max())
                     throw std::overflow_error(
                         "front-end epoch exhausted during fallback cold re-init");
@@ -521,6 +623,7 @@ void OdometryNode::recoverInput() {
                             static_cast<unsigned>(response.outcome), response.message.c_str(),
                             static_cast<unsigned long>(next_epoch));
                 epoch_ = next_epoch;
+                consecutive_warm_recoveries_ = 0;
                 installColdInput(prepareInput());
                 startInput();
                 publishSession();
@@ -534,6 +637,7 @@ void OdometryNode::recoverInput() {
             if (epoch_ == std::numeric_limits<std::uint64_t>::max())
                 throw std::overflow_error("front-end epoch exhausted during cold restart");
             ++epoch_;
+            consecutive_warm_recoveries_ = 0;
             installColdInput(prepareInput());
             startInput();
             publishSession();
@@ -544,9 +648,9 @@ void OdometryNode::recoverInput() {
 }
 
 /// 将最新后验提交给实时输出预测器。
-void OdometryNode::commit(const Estimate& estimate) {
+void OdometryNode::commit(const Estimate& estimate, bool lidar_updated) {
     std::lock_guard<std::mutex> lock(prediction_mutex_);
-    if (!predictor_->correct(estimate, odometry_->gravity()))
+    if (!predictor_->correct(estimate, odometry_->gravity(), lidar_updated))
         throw std::runtime_error("posterior commit time did not advance");
 }
 
@@ -567,7 +671,13 @@ void OdometryNode::collect(bool flush) {
     std::optional<Estimate> initial_estimate;
     if (need_initial_commit)
         initial_estimate = odometry_->estimate();
-    const auto results = odometry_->processAvailable(flush);
+    std::optional<State> kinematic_hint;
+    {
+        std::lock_guard<std::mutex> lock(prediction_mutex_);
+        if (predictor_->initialized() && predictor_->trackingState() != TrackingState::Tracking)
+            kinematic_hint = predictor_->state();
+    }
+    const auto results = odometry_->processAvailable(flush, kinematic_hint);
 
     auto checkPhysicalFuse = [&](const Estimate& est, const Vec3& prev_pos, Time prev_time,
                                  bool has_prev) -> bool {
@@ -624,7 +734,8 @@ void OdometryNode::collect(bool flush) {
     if (initial_estimate || !results.empty()) {
         const Estimate& commit_est =
             results.empty() ? *initial_estimate : results.back().estimate;
-        commit(commit_est);
+        const bool lidar_updated = results.empty() ? true : results.back().lidar_updated;
+        commit(commit_est, lidar_updated);
         has_posterior_ = true;
         consecutive_work_faults_ = 0;
         last_valid_pos_ = prev_pos;
@@ -665,10 +776,10 @@ void OdometryNode::work() {
                 odometry_->addScan(std::move(std::get<Scan>(*event)));
             collect();
         }
-        if (!queue_->failed())
+        if (!queue_->failed() && !queue_->interrupted())
             collect(true);
         // 等待启动或尚无数据时，正常停止不属于初始化失败。
-        if (!queue_->failed() && received_input && !odometry_->initialized())
+        if (!queue_->failed() && !queue_->interrupted() && received_input && !odometry_->initialized())
             fail("initialization incomplete: " + odometry_->initializationStatus().reason);
     } catch (const InputDiscontinuity& error) {
         interruptInput(std::string("odometry input interrupted: ") + error.what());
@@ -685,7 +796,8 @@ void OdometryNode::work() {
 }
 
 /// 发布主里程计及对应坐标变换。
-void OdometryNode::publish(const Estimate& estimate, const Vec3& angular_velocity) {
+void OdometryNode::publish(const Estimate& estimate, const Vec3& angular_velocity,
+                           double lidar_age_s, TrackingState tracking_state) {
     const auto odometry = makeOdometryMessage(estimate, angular_velocity, frames_,
                                               config_.noise.gyro_sample_variance);
     std::optional<geometry_msgs::msg::TransformStamped> transform;
@@ -732,6 +844,8 @@ void OdometryNode::publish(const Estimate& estimate, const Vec3& angular_velocit
     pred_msg->instance_id = reset_cache_.frontendInstanceId();
     pred_msg->epoch = epoch_;
     pred_msg->odometry = odometry;
+    pred_msg->lidar_age_s = static_cast<float>(std::max(0.0, lidar_age_s));
+    pred_msg->tracking_state = static_cast<std::uint8_t>(tracking_state);
     prediction_pub_->publish(std::move(pred_msg));
 }
 
@@ -752,7 +866,8 @@ void OdometryNode::publishSession() {
 
 /// 执行幂等重置；先构造替代对象，再关闭旧准入、清空队列并切换代次。
 void OdometryNode::reset(const localization_interfaces::srv::ResetFrontend::Request& request,
-                         localization_interfaces::srv::ResetFrontend::Response& response) {
+                         localization_interfaces::srv::ResetFrontend::Response& response,
+                         bool allow_interrupted_warm) {
     using Cache = localization_interfaces::ResetTransactionCache;
     using Response = localization_interfaces::srv::ResetFrontend::Response;
     if (reset_cache_.begin(request, &response) != Cache::BeginResult::Execute)
@@ -767,14 +882,17 @@ void OdometryNode::reset(const localization_interfaces::srv::ResetFrontend::Requ
         auto prepared = prepareInput();
         const bool stopped =
             finished_future_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        const bool recoverable_interrupt = allow_interrupted_warm && queue_->interrupted();
         touched = true;
         closeInput(InputQueue::CloseMode::Drain);
         const Estimate previous = odometry_->estimate();
         const std::uint64_t source_epoch = epoch_;
         Response result;
         result.outcome = Response::COMPLETED;
-        // 停止或失败期间没有完整输入；仅为持续运行且双方历史完整的会话保留运动状态。
-        const bool warm = reset_mode_ == "warm" && !stopped && !queue_->failed() &&
+        // 永久失败或已外部停止的会话必须冷启动；持续运行或可恢复自主中断且双方历史完整时保留运动状态。
+        const bool can_preserve_session =
+            (!stopped && !queue_->failed() && !queue_->interrupted()) || recoverable_interrupt;
+        const bool warm = reset_mode_ == "warm" && can_preserve_session && !queue_->failed() &&
                           predictor_->canReset(previous.state.time) && odometry_->resetWarm();
         if (warm) {
             predictor_->reset(odometry_->estimate(), odometry_->gravity());
