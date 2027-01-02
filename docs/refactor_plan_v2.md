@@ -64,12 +64,15 @@
    - 具备**强抗漂移与抗施工误差能力**（允许 30~60cm 定位漂移或洞口微偏仍安全居中通过，且物理上绝不在洞内提前抬头卡顶）。
 
 ## 1.6 上下位机通信契约需求
-- **下行（上位机 → 下位机，50Hz 随 `/cmd_vel` 透传，帧头 `0xA3`，24 字节）**：显式旋转/变形模式 `yaw_mode`（`0=FREE_SPIN`、`1=NAV_WR`、`2=TUNNEL_DUCK`）、`gimbal_nav` 云台水平正前系期望平移速度 `(vx, vy)`、**底盘（`base_link`）旋转角速度 `wr`**（rad/s，**仅控底盘、不控云台**）、当前己方视角自身坐标 `(self_x, self_y)`；由 STM32 在本地 1kHz 中断内结合编码器零延迟投影至四轮。
+- **ROS 原子主通道 + 兼容只读镜像**：
+  - 上位机内部 `sentry_nav_core ↔ chassis_comm` 统一采用**原子单话题**：下行 `/chassis/command`（`localization_interfaces/msg/ChassisCommand`，50 Hz，单条原子帧打包 `stamp, seq, yaw_mode, vx_gimbal, vy_gimbal, wr_chassis, self_x, self_y, pause_tx`）与上行 `/chassis/uplink`（`localization_interfaces/msg/McuUplink`，200 Hz，单条原子帧打包 `stamp, seq, goal_valid, fold_state, yaw_enc_rad, goal_x, goal_y`），从根源消除多话题竞态与 `goal_valid` 闪烁劫持；
+  - 旧散列话题（`/cmd_vel`、`/chassis/yaw_mode`、`/chassis/pause_tx`、`/chassis/big_yaw`、`/chassis/fold_state`、`/chassis/goal_valid`、`/nav/goal_xy`）保留为只读兼容镜像供 WebUI / 录包工具使用（旧下行仅在无新鲜 `/chassis/command` 超过 `0.25 s` 时作回退）。
+- **下行（上位机 → 下位机，50Hz 随 `/chassis/command` 透传，帧头 `0xA3`，24 字节）**：显式旋转/变形模式 `yaw_mode`（`0=FREE_SPIN`、`1=NAV_WR`、`2=TUNNEL_DUCK`）、`gimbal_nav` 云台水平正前系期望平移速度 `(vx, vy)`、**底盘（`base_link`）旋转角速度 `wr`**（rad/s，**仅控底盘、不控云台**）、当前己方视角自身坐标 `(self_x, self_y)`；由 STM32 在本地 1kHz 中断内结合编码器零延迟投影至四轮。
   - `yaw_mode == 0 (WIRE_FREE_SPIN)`：常规高度，下位机自行自由小陀螺；
-  - `yaw_mode == 1 (WIRE_NAV_WR)`：常规高度，下位机停自由小陀螺，底盘严格按 `wr` 旋转（即使 `wr == 0`，用于 `SLOPE` 上坡 90° 对齐）；
+  - `yaw_mode == 1 (WIRE_NAV_WR)`：常规高度，下位机停自由小陀螺，底盘严格按 `wr` 旋转（即使 `wr == 0`，用于 `SLOPE` / 近墙 / 窄廊道 90° 对齐及锁车主动刹停）；
   - `yaw_mode == 2 (WIRE_TUNNEL_DUCK)`：下位机同时执行停小陀螺 + 机械压低至 240mm，底盘旋转听从 `wr`（不控制云台）。
 - **上行（下位机 → 上位机，200Hz，帧头 `0xA4`，17 字节）**：目标有效标志 `goal_valid`（u8）+ 车体折叠五态 `fold_state`（u8：`0=UNFOLDED, 1=FOLDING, 2=FOLDED, 3=UNFOLDING, 4=FAULT`）+ 实测底盘 `+X` 到云台 `+X` 编码器夹角 `yaw_enc`（rad，CCW 为正）+ 己方视角目标点 `(goal_x, goal_y)`。
-- **唯一停发条件**：仅当 Web 开启急停操控锁（`/chassis/pause_tx == true`）或进程退出时，上位机停发下行帧触发下位机 500 ms 离线看门狗保护；定位/雷达超时或 `fold_state == FAULT` 时持续下发显式零速 `(0, 0, 0)` 保持心跳在线。
+- **`set_lock(true)` 先主动刹停后停发契约**：Web 开启急停操控锁时，导航引擎先连续 **`0.30 s`** 下发显式零速 `(0, 0, 0)` 主动刹车帧（洞内保持 `yaw_mode = 2 (TUNNEL_DUCK)` 防卡顶，洞外切 `yaw_mode = 1 (NAV_WR)` 令平移与小陀螺同步刹零），**满 `0.30 s` 后再置位 `pause_tx = true` 停发下行帧**，触发真车 `rmpp` STM32 500 ms 离线看门狗保护，彻底消除直接断发导致的 `0.96–1.1 m` 滑行失控；定位/雷达超时或 `fold_state == FAULT` 时持续下发显式零速 `(0, 0, 0)` 保持心跳在线。
 
 ## 1.7 WebUI 与可观测性需求
 1. 放弃旧零散运行界面，重构为**单端口响应式 5 页调试台（兼容 PC 与手机端）**，顶部提供「操控锁」、自动录包开关、RMUL/RMUC 仿真场地选择与 Gazebo/真车启停控制。
@@ -137,12 +140,13 @@
 - **核心目的**：以 C++20 实现低抖动、自动重连、仿真/实车同构的底盘接口，将小陀螺坐标旋转留给 STM32 本地 1kHz 硬件中断（误差仅 `0.07°`），同时为真车协议留出极简替换边界。
 
 ### 实施方案
-1. **协议与抽象层分离（`chassis_comm` v2）**：
-   - `protocol_v2.hpp/cpp`：小端二进制帧 + `CRC16/MODBUS` + 逐字节滑动同步 + 拒收 `NaN/Inf`；
+1. **协议、原子 IPC 与串口鲁棒层（`chassis_comm` v2）**：
+   - **原子 ROS 话题为主、旧话题只读镜像**：主订阅 `/chassis/command`（`ChassisCommand`，50 Hz）单回调原子更新 `(yaw_mode, vx, vy, wr, self_x, self_y, pause_tx)` 并立即透传 `0xA3`；主发布 `/chassis/uplink`（`McuUplink`，200 Hz）；旧话题（`/cmd_vel`、`/chassis/yaw_mode`、`/chassis/pause_tx`、`/chassis/big_yaw`、`/chassis/fold_state`、`/chassis/goal_valid`、`/nav/goal_xy`）保留为只读兼容镜像（旧下行仅在无新鲜 `/chassis/command` `> 0.25 s` 时接管）。
+   - `protocol_v2.hpp/cpp`：小端二进制帧 + `CRC16/MODBUS` + **`O(N)` 有界 `UplinkParser`**（`4096 B` 缓冲上限、`512 B` 延迟紧缩阈值；对 **CRC 通过但字段越界或含 `NaN/Inf`** 的异常帧仅步进 **1 字节** 重同步，确保不漏吞嵌套其中的合法 `0xA4` 帧）：
      - **上行帧 `A4`（200Hz，17 字节）**：`SOF(0xA4)` + `goal_valid: u8` + `fold_state: u8 (0..4)` + `yaw_enc: f32`（底盘 `+X` 到 `gimbal_nav +X`，CCW 为正）+ `goal_x: f32` + `goal_y: f32` + `CRC16`；
-     - **下行帧 `A3`（50Hz 事件驱动随 `/cmd_vel` 透传，24 字节）**：`SOF(0xA3)` + `yaw_mode: u8 (0=FREE_SPIN / 1=NAV_WR / 2=TUNNEL_DUCK)` + `vx: f32`、`vy: f32`（`gimbal_nav` 系）+ `wr: f32`（rad/s）+ `self_x: f32`、`self_y: f32` + `CRC16`；
-   - `transport` 层：支持 `SimTransport`（直连仿真）、`PtyTransport`（自动化测试）与 `SerialCdcTransport`（真车 STM32H723 USB-CDC，断线按 `reconnect_interval_s` 自动重连）；
-   - **看门狗停转机制**：收到急停操控锁（`/chassis/pause_tx == true`）时立即暂停写入下行帧，触发 STM32 500 ms 离线保护；定位/雷达超时或 `fold_state == FAULT` 时持续发显式零速保持心跳在线。
+     - **下行帧 `A3`（50Hz 事件驱动随 `/chassis/command` 透传，24 字节）**：`SOF(0xA3)` + `yaw_mode: u8 (0=FREE_SPIN / 1=NAV_WR / 2=TUNNEL_DUCK)` + `vx: f32`、`vy: f32`（`gimbal_nav` 系）+ `wr: f32`（rad/s）+ `self_x: f32`、`self_y: f32` + `CRC16`；
+   - `transport` 与 I/O 保护：支持 `SimTransport`、`PtyTransport` 与 `SerialCdcTransport`（真车 STM32H723 USB-CDC，断线按 `reconnect_interval_s` 自动重连）；下行实现**非阻塞部分写入重试（partial-write retry）**——遇到短写或 `EAGAIN/EINTR` 时经 `poll(POLLOUT, 2 ms)` 最多重试 3 次补发剩余字节而不误关串口，仅在致命 I/O 错误或连续 10 次写入卡死后关闭重连；上行 200 Hz 轮询单拍批量排空突发缓冲（至多 `32 × 256 B`）并保留 `goal_valid` 边沿翻转合并发布；兼容旧固件 `RmppV1` 时以单调 `steady_clock` 每拍步进一次合成折叠态（绝不随突发帧数加速）。
+   - **`set_lock(true)` 0.30 s 先主动刹停再停发**：收到 Web 急停操控锁时，导航层先连续 `0.30 s` 发送显式 `(0, 0, 0)` 主动刹车帧（洞内保持 `TUNNEL_DUCK`、洞外切 `NAV_WR` 刹停平移与小陀螺），随后才置位 `pause_tx = true` 暂停下行帧，精准对齐真车 `rmpp` STM32 500 ms 离线看门狗并消除 `0.96–1.1 m` 惯性滑行；定位/雷达超时或 `fold_state == FAULT` 时持续发显式零速保持心跳在线。
 2. **`sentry_gazebo` 适配**：
    - 物理插件改为接收 `gimbal_nav (vx, vy) + wr + yaw_mode`：当 `yaw_mode == 0` 时模拟 120 RPM 自由小陀螺并在插件内部高频投影四轮；当 `yaw_mode == 1` 或 `2` 时切换底盘按 `wr` 闭环旋转（`yaw_mode == 2` 时同步模拟压低高度变化）；持续 200Hz 回传真实 `yaw_enc`（`/chassis/big_yaw`）。
 3. **真车协议对接 TODO（写入 `docs/mcu_protocol_todo.md`）**：
@@ -152,22 +156,33 @@
 
 ---
 
-## 2.3 定位前端加固（ZLIO 全高输入与抗干扰保护）
+## 2.3 定位前端加固（`lidar_fusion` 清洁输入 + ZLIO 全高抗干扰与黑屏有界航位推算）
 
 ### 目的与解决的问题
 - **解决什么问题**：
-  1. 真实赛场日志中出现 `148×` `zlio: insufficient valid cross-frame planes` 与 `7×` `IMU sampling gap exceeds maximum interval`；
+  1. 真实赛场日志中出现 `148×` `zlio: insufficient valid cross-frame planes`、`7×` `IMU sampling gap exceeds maximum interval` 与偏心小陀螺冷初始化固化假零偏/世界倾角；
   2. 场地低空仅占 4~6% 点云，一旦被敌车围堵极易失配，必须靠体育馆高空大平面撑住短时里程计；
-  3. 赛前人员在车旁站立会被永久焊进前端体素平面图。
-- **核心目的**：确保 ZLIO 成为永远平滑、绝不崩溃、绝不归零的高频里程计基石。
+  3. 激光短时遮挡/黑屏时若直接放任加速度二次积分会瞬间飞车，而旧实现缺少雷达级噪点过滤、双雷达对称故障接管及 `guard.*` 完整接线。
+- **核心目的**：在绝不裁剪全高结构的前提下，从雷达合流到 ESKF 滤波建立全链路防退化、防写毒图、黑屏有界可控的里程计基石。
 
 ### 实施方案
-1. **输入严禁过滤**：`lidar_fusion`（单 MID-360 或 MID-360 + L2）合并后的 **100% 原始全高点云** 直接喂入 ZLIO，充分利用体育馆 85% 天花板桁架与墙面提供刚性 6-DOF 约束。
-2. **初始化放宽与 `InputDiscontinuity` 软衔接**：
-   - 适当放宽初始化最小平面数与最弱方向特征支撑门槛，避免空旷区反复初始化；
-   - 外层包裹异常/断流捕获：当出现偶发 `>100ms` 丢包、时间戳毛刺或数值异常时，**锁定异常前一帧的最后有效全局位姿作为新锚点**，原地自动执行 `resetWarm()` 软重置衔接，绝不退出进程或将坐标清零。
-3. **物理速度熔断**：若单帧估计线速度 `> 5.0 m/s` 或单步位移跳变 `> 0.4 m`（如剧烈撞击致 IMU 瞬时饱和），丢弃该次观测更新并执行速度阻尼暖重置，杜绝位姿飞车。
-4. **仅按射线穿透清理动态体素**：绝不按时间盲删老静态墙（避免跨半场返回后漂移）；仅当实时激光射线**明确穿过某体素并击中其后方更远表面**时，削弱并清理被穿透体素（人或敌车走开秒消），辅以高水位总容量 LRU 保护。
+1. **`lidar_fusion` 原始全高清洁合流与双雷达对称看门狗（`lidar_fusion/merge_node.py`）**：
+   - **严禁高度/ROI 裁剪**：100% 保留体育馆高空桁架与全高墙面供 ZLIO 6-DOF 约束，仅按 `config/hardware.yaml` 同步 `min_range` 与 `max_range`（默认 `40.0 m`）；
+   - **Livox `tag` 硬件噪点过滤与孤立飞点剔除**：依据 MID-360 `tag` 位域仅保留置信回波（bits 4..5 为 `0x00 | 0x10`）且无空间飞点标记（bits 2..3 为 `0x00`）的点；进一步通过 `filter_isolated_flying_points` 剔除相对相邻点（`±1` 及交织通道 4 步长 `±4`）发生剧烈测距跳变且在原位与半格偏移 `0.50 m` 3D 体素格中均完全孤立的飞点（不误删稀疏真墙），并对偏离扫描中位数 `> 2 s` 的异常点时间戳截断，防止 `uint32 offset_time` 溢出；
+   - **双雷达对称降级看门狗**：双雷达模式（MID-360 + L2）同时挂接主/副看门狗（`_FALLBACK_TIMEOUT_S = 0.5 s`）——任意一路断流超时，存活一路立即单独接管输出 `/lidar/points`；当主雷达仍存活仅暂未对齐 `sync_slop` 时由主看门狗独占输出，避免两路时间戳交错。
+2. **激光黑屏有界航位推算（`prediction.cpp` / `frontend/apps/node.cpp`）**：
+   - `OutputPredictor` 实时跟踪 `lidar_age_s` 并在 `FrontendOdometry` 上发布 `lidar_age_s` 与 `tracking_state`：
+     - `≤ 0.15 s`：`TRACKING (0)`（常规激光-惯性紧耦合）；
+     - `0.15..1.5 s`：`COASTING_DEGRADED (1)`（陀螺姿态 + 衰减运动学速度先验）；
+     - `> 1.5 s`：`LIDAR_BLACKOUT (2)`（**限速 `≤ 0.85 m/s` 的有界运动学航位推算**，结合陀螺积分姿态与衰减后的 `/chassis/command`〔回退 `/cmd_vel`〕平移速度先验推进位姿，**严禁无界加速度计二次积分**）。
+3. **空窗快进衔接（`fastForwardAcrossGap`）与真正 `resetWarm()`（`odometry.cpp`）**：
+   - 激光断流 `> 0.25 s` 恢复时，`fastForwardAcrossGap` 仅用陀螺积分跨窗保持准确倾角与航向、采纳有界运动学提示位姿/速度并膨胀不确定度，彻底避免加速度二次积分发散或冷重启黑屏；若空窗 `> 0.60 s` 则自动清空已过时的局部 `VoxelMap`，保留已标定重力与 IMU 零偏，首帧回归扫描立即重播种子图供后端无缝重定位；
+   - 物理速度/跳变熔断（`> 5.0 m/s` 或单步跳变 `> 0.40 m`）触发真正 `resetWarm()`：保留已标定重力对齐与 IMU 零偏、重建新 odom 规范并将失控速度（`> 4.0 m/s`）清零/钳位，彻底杜绝把飞车速度拷贝进下一代次。
+4. **门控写图、6-DOF 谱阻尼与滑窗冷初始化护栏（`odometry.cpp` / `filter.cpp` / `initialization.cpp`）**：
+   - **门控 `VoxelMap::insert()`**：仅当 `update.accepted && matches >= 20`（或暖重置/黑屏恢复后的空图首帧建种）才允许写入局部体素地图，严禁失配/严重遮挡帧污染地图；
+   - **6-DOF 谱退化阻尼**：`PoseObservationSystem` 在无量纲先验白化坐标系下对 6×6 观测信息矩阵做特征值分解，对强退化模态（`lambda_k / lambda_max < 0.005`）施加平滑二次谱衰减（`t²`），使被严重遮挡的方向自动退回 IMU 先验而不放大掠射噪声；
+   - **滑窗冷初始化与零偏/倾角护栏**：初始化未通过时改为增量滑窗重试（不再整窗清空 20 帧拉长黑屏），并在接收前强制校验 `|b_g| ≤ 0.15 rad/s`、`|Δb_a| ≤ 0.80 m/s²`、`|v_init| ≤ 4.5 m/s` 与重力倾角漂移 `≤ 10°`，防止偏心高速小陀螺将假零偏或世界系倾角焊入初始地图；
+   - **全量 `zlio_guard` 配置接线**：`navigation.launch.py` 将 `config/navigation.yaml` 中的 `guard.max_valid_speed_mps`、`guard.max_single_step_jump_m`、`guard.max_input_gap_s` 与 `guard.enable_ray_clearing` 完整透传至 ZLIO，保持“仅按射线穿透清理动态体素、绝不按时间盲删静态墙”原则。
 
 ---
 
@@ -181,25 +196,28 @@
 - **核心目的**：用 **~800~1200 行透明纯 C++（`Eigen3 + nanoflann + OpenMP`）** 重写永不冻死定位后端，实现“低空对称带通匹配 + Partial-Rank 防退化软拉回 + 运行即建图断电安全落盘”。
 
 ### 实施方案
-1. **三个正交布尔开关**（取代僵硬模式分支）：
-   - `use_prior_terrain_map` / `match_on_startup` / `continuous_match_correction`，完整覆盖纯 LIO 兜底、纯 LIO + 先验地形、仅开局匹配、全时软拉回 4 种组合。
-2. **CAD 先验点云包生成器（`tools/cad_map/cad_map_builder.py`）**：
-   - 直接读取官方 `.step / .stl` 按己方视角场地坐标表面均匀采样（体素 `0.05 m`），截取场内静态几何 `z ∈ [0.05, 1.20] m`，直接输出标准先验点云与 kd-tree 索引（秒级生成、零 SLAM 漂移）。
-3. **仅在匹配阶段执行的因果拼帧 + 高度带通裁剪 + 单调发布时序**：
-   - 用 ZLIO 短时高精度相对里程计拼接最近 `0.3 ~ 0.4 s`（3~4 帧）去畸变点云解决 MID-360 单帧花瓣稀疏问题（超窗自动截断最新子集，彻底消灭旧累积限制拒收 Bug）；
-   - `LocalizerNode` 启动时读取 `arena.terrain_file`（`PNAVTRN2`）获取各处 `z_ground(x, y)`，以 `z_ground + gimbal_height_m` 初始化/锚定 `map_z`（修复 RMUC 出生点地面 `0.30 m` 误锚至 `0.05 m` 导致 `-0.30 m` 高度偏移的问题）；先验点云与实时匹配同时采用**按当地地形高程动态缩放的上下带通 `[z_ground + match_z_min_m, z_ground + match_z_max_m]`** 并在多高程平台表面按邻域一致性剔除已知地面点（彻底避免 `0.30 m` / `0.75 m` / `> 1.25 m` 等平台地面混入低空 ICP，且不再设置硬编码 `1.25 m` 上限）；`auto_map` 独立按真实最高/最低可通行地形包络配置并在入体素前单独剔除已确认平台地面，防止高台地板污染保存的墙体地图；
-   - **严格单调时间戳发布、代次保护与时钟重置恢复**：`LocalizerNode::publishPoseAndTf` 先校验 `instance_id`、`epoch` 与时间戳，**在消费 `pending_epoch_reanchor_` 或更新 `T_map_odom_` / 缓存位姿前**拒绝旧代次与同代次乱序旧帧（保证同代次 `FrontendFrame` 不回写 200Hz TF/odom），同时在检测到新前端实例（`instance_id` 变化）或仿真/录包回放时钟大幅倒退（`> 0.5 s`）时显式重置时间戳水位与累积窗口以防发布卡死，并在 `applyMapBodyPose` 中以匹配帧对应 `T_odom_body` 为参考锚定 `T_map_odom_`；
-   - 经 IMU 重力整平后，**仅保留 `z_field ∈ [match_z_min_m, match_z_max_m]`（模板默认 `0.08 ~ 0.50 m`，RMUC 可按需放宽至 `1.00 m`）且在场地水平包络内的点**参与匹配，高空天花板绝不计入内点分母。
-4. **无“失败锁死”的开局/手动匹配**：
-   - 以 `spawn_pose_self`（或 Web 鼠标点击粗位置）为中心、半径 `match_search_radius_m`（默认 `2.5 m`，物理排除对面 180° 对称半场）做多航向粗搜索 + 双分辨率 Huber 点到面 ICP；
-   - **永不报错锁死**：总是返回最优位姿、内点率、RMSE、与初值偏差、**绿/黄/红置信度警示灯**及**三色 2D 叠图数据（灰先验点 + 绿内点 + 红离群点）**，供操作手在 Web 拍板「采用 / 拖曳微调 / 放弃切纯 LIO」。
-5. **Partial-Rank 退化方向截断的后台软拉回**：
-   - 开启 `continuous_match_correction` 时，后台 1~2Hz 执行局部双分辨率点到面 ICP；
-   - 对 6×6 信息矩阵（Hessian）做特征值分解，将低于阈值的退化方向修正量置零（防止沿长直围挡行驶时顺墙瞎滑）；
-   - 单步修正限幅（平移 `≤ 0.03 m`、旋转 `≤ 1.5°`）平滑注入 `T_map_odom`；**遮挡或失配时直接静默跳过，绝不冻结位姿、绝不进入 `LOST`！** 过洞期间（`pause_match_update == true`）主动暂停写入修正防微跳。
+1. **四个正交布尔开关**（取代僵硬模式分支）：
+   - `use_prior_terrain_map` / `match_on_startup` / `continuous_match_correction` / `mid_match_relocalization`（默认 `true`，完全解耦可随时热切），完整覆盖纯 LIO 兜底、纯 LIO + 先验地形、仅开局匹配、全时软拉回与局中自动全局重定位组合。
+2. **赛场故障可运行健康契约（`/localization/health`）与开局不罢工降级**：
+   - 以 25 Hz（及 `health_mode` / `map_epoch` 跳变时即时）发布 `/localization/health`（`localization_interfaces/msg/LocalizationHealth`），暴露 `odom_instance_id`、`odom_epoch`、`map_epoch`、`health_mode`（`MODE_LOCKED=0`、`MODE_STARTUP_UNLOC=1`、`MODE_DEGRADED_LIO=2`、`MODE_COASTING_IMU=3`、`MODE_LIDAR_BLACKOUT=4`、`MODE_FRONTEND_FAILED=5`）、`locked`、`diverged`、`lidar_age_s`、`inlier_ratio`、`rmse_m` 与 `recommended_max_vel_mps`；
+   - **开局不罢工降级**：若开局匹配超过 `2.0 s` 仍未锁定 `GREEN`，自动发布 `MODE_STARTUP_UNLOC`（`locked=false, recommended_max_vel_mps=1.4`），放行下游按 `spawn_pose_self + LIO` 安全起跑，同时后台每 `2.0 s` 持续重试匹配直至锁定切入 `MODE_LOCKED`；
+   - **雷达黑屏优雅限速**：随 ZLIO `lidar_age_s` 平滑进入 `MODE_COASTING_IMU`（`0.15..1.5 s`，推荐 `1.2 m/s`）与 `MODE_LIDAR_BLACKOUT`（`> 1.5 s`，推荐 `0.8 m/s`），绝不冻结 TF 或进入 `LOST`。
+3. **CAD 先验点云包生成器（`tools/cad_map/cad_map_builder.py`）与多高程对称带通**：
+   - 直接读取官方 `.step / .stl / .blend` 按己方视角场地坐标表面均匀采样，输出标准先验点云与 2.5D `terrain.bin`（`PNAVTRN2`）；
+   - `TerrainElevation` 加载 `terrain.bin` 时预计算 O(1) 局部高程带与地面掩码：`localBandAt` 通过多源 BFS 让厚墙与外围挡继承最近可通行地面高程；`isConfirmedFloorPoint` 采用可通行邻域包络剔除平地/斜坡地面（修复墙脚与坡边 `9.4%..30.4%` 地面点漏滤，同时在 `OBSTACLE` / `HARD_FORBIDDEN (9)` 及陡坎处保持保守）；`groundZAt` 仅查可通行格网、永不回退到障碍物顶高；
+   - 仅在匹配阶段对因果拼帧点云（`accum_window_s = 0.35 s`，超窗截断最新帧）执行与先验严格对称的逐点局部带通 `[z_ground + match_z_min_m, z_ground + match_z_max_m]`（模板默认 `0.08 ~ 0.50 m`，RMUC 可放宽至 `1.00 m`），高空天花板绝不计入内点分母；
+   - **严格单调发布、代次保护与时钟重置恢复**：独立 `MutuallyExclusive` 回调组 200 Hz 转发 `/frontend/odometry`（绝不被 10 Hz 点云或后台 ICP 阻塞）；ZLIO 代次切换按 4-DOF（yaw + 平移）无缝重锚并将 Z 锚回局部地形地面高程 + `gimbal_height_m`，同图 `reload_map` 自动重锚坏 Z，时钟回退 `> 0.5 s` 自动重置水位。
+4. **原则化 `LowBandMatcher`、自旋安全 `apply_pose` 与隔离 `pending_candidate_`**：
+   - **Spatial + Yaw NMS 粗搜 + 2 线程 OpenMP 上限**：在 `search_radius_m`（默认 `2.5 m`）内粗搜后经空间（`≥ 0.70 m`）+ 航向（`≥ 25°`）NMS 保留前 10 个独立局部峰；OpenMP 严格限 2 线程避免抢占 50 Hz MPPI；
+   - **Schur 解耦水平 3×3 Partial-Rank + 置信域限幅**：双分辨率 Huber 点到面 ICP 先对 Z 自由度做 Schur 消元，仅在纯粹水平 3×3 `(x, y, yaw)` 子系统执行 Partial-Rank 退化截断（根除 Z 先验权重拉高最大特征值误截断水平约束的问题），并对单种子施加平移/航向置信域限幅；
+   - **收紧绿灯门槛与歧义裁决**：`good_inlier_ratio = 0.72`、`good_rmse_m = 0.050`（且要求 `inlier_count >= 35 && !degenerate_truncated`）；引入尺度感知多峰歧义检查与提示先验平局裁决，且 `summary` 始终在最终降级裁决之后格式化输出，杜绝文本与灯色自相矛盾；
+   - **操作手交互与状态隔离**：手动匹配尊重前端拖拽航向（带 `"yaw"` 时默认 `full_yaw_sweep = false`），自动应用严格门控 `offset_from_hint_m <= search_radius_m + 0.60 m`；`apply_pose` 省略 `"yaw"` 时原子保留小陀螺实时旋转航向；`pending_candidate_` 独立封存自身 `T_odom_body_ref` 绝不被 2 Hz 软拉回覆写（根除 `apply_candidate` 瞬移隐患）；异步匹配请求忙时排队而非静默丢弃；永不报错锁死，始终输出红黄绿灯与三色 2D 叠图数据。
+5. **Partial-Rank 后台温和软拉回与加固局中全局重定位（`MidMatchRelocalizer`）**：
+   - 开启 `continuous_match_correction` 时，后台 2 Hz 执行局部点到面 ICP（水平 3×3 Partial-Rank 截断 + 单步限幅平移 `≤ 0.03 m`、旋转 `≤ 1.5°`、地形参考 Z `≤ 0.02 m`），微小修正（`< 0.05 m`）不递增 `map_epoch`，遮挡或失配静默跳过；过洞（`/nav/pause_match_update == true`）主动暂停；
+   - **`mid_match_relocalization: true`（默认开启）**：独立纯策略状态机，对 `offset > 0.50 m` 的局中大跳变强制执行 **2-of-2 时序一致性门控**（相邻两帧经里程计递推一致于 `0.30 m / 12°`，或满足超高置信单帧快速通道 `inlier ≥ 85%, rmse ≤ 4.5 cm, inliers ≥ 60, offset ≤ 3.0 m`），OpenMP 同样限 2 线程；在 **ZLIO 代次重置或雷达黑屏恢复瞬间** 自动武装全局重定位（黑屏恢复搜索半径按黑屏时长动态缩放 `clamp(1.5 + 1.2 × dur, 2.5, 5.5) m`），单帧弱 `YELLOW` 不清除挂起触发。
 6. **运行即建图（双路低空 + 全 3D 含地面）+ 非官方自定义场地闭环 + 半场 180° 拼全场**：
    - 后台同时以 10 s 原子落盘 `logs/<时间戳>/auto_map/prior_low.pcd`（低空墙体，专供 ICP 匹配）与 `map_full.pcd`（`z ∈ [-0.30, 1.80] m` 含地面、墙体与 250mm 模拟洞顶，供非官方自定义场地地形标注与一键平地地形生成）；
-   - 关闭 `use_prior_terrain_map`（纯建图/无先验直跑）时，自动解除官方先验 ROI 裁剪与官方地形高程 Z 锚定，支持全象限自由扫图与热切换；无先验直跑时 `LocalCostmap` 自动将墙体记忆由 `0.8 s` 延长至 `no_prior_obstacle_ttl_s = 6.0 s`（动态障碍仍由 3D 射线穿透秒消）；
+   - 关闭 `use_prior_terrain_map`（纯建图/无先验直跑）时，自动解除官方先验 ROI 裁剪与官方地形高程 Z 锚定，支持全象限自由扫图与热切换；无先验直跑时 `LocalCostmap` 自动延长静态墙体记忆（基线 `no_prior_obstacle_ttl_s = 6.0 s`，持续命中墙体延至 `18.0 s`，动态障碍仍由 3D 射线穿透秒消）；
    - 提供 Web 一键「自动生成平地地形（同时生成可二次编辑的 `auto_terrain.surf.npz` 与 `terrain.bin`）」以及一键「半场 180° 拼全场」。
 
 ---
@@ -230,69 +248,79 @@
 
 本包是本次重构的核心，彻底替代 Nav2，单进程 50Hz 确定性运行。
 
-### 2.6.1 顶层唯一显式迟滞状态机（`< 200` 行主循环）
-- **解决什么问题**：杜绝旧系统行为树与底层插件互相套娃造成的暗箱死锁；同时满足过洞升降、上坡对齐必须具备物理迟滞锁存并在 Web 实时可视化的要求。
+### 2.6.1 顶层唯一显式迟滞状态机、`NavEngine` 与 `NavNode` 并发隔离
+- **解决什么问题**：杜绝旧系统行为树与底层插件互相套娃造成的暗箱死锁；消除 200 Hz 里程计、10 Hz 大点云、50 Hz 控制、10 Hz 遥测与管理命令间的线程阻塞；分离“单洞被堵”与“折叠机构全局失效”。
 - **状态定义**：顶层仅维护 3 个显式通行态：
   - `FREE_CRUISE`：正常地形，底盘 yaw 权归下位机（`wr=0, yaw_mode=0`，2-DOF 平移 MPPI）；
   - `TUNNEL_DUCK`：进入独立缩头触发框（`tunnel_duck_margin_m = 0.45 m`）或路径前瞻 `≥ 0.75 m` 命中（`yaw_mode=2`，3-DOF MPPI 仅以 `wr` 控制底盘 90° 对齐，不控云台，穿洞暂停后台匹配微跳，避免路过隧道旁误缩头）；
-  - `SLOPE_ALIGN`：沿路径前瞻 `≥ 0.85 m` 命中或进入 `SLOPE` 区域，或命中**双侧受限窄廊道**（对向实墙净宽 `< 2 × (R_circ + 0.04 m)`，排除单侧墙与外凸拐角，按廊道内直线段实时刷新轴向角）（`yaw_mode=1`，3-DOF MPPI 仅以 `wr` 控制底盘 90° 对称边走边对齐，不缩头、不控云台；平地台阶/飞坡/起伏区本身不启此状态）。
-- **状态转换与滞回**：
-  - `FREE_CRUISE → TUNNEL_DUCK`：机器人进入 `tunnel_duck_margin_m`（默认 `0.45 m`）缩头框或路径前瞻 `≥ 0.75 m` 进入缩头框即刻置位，全程不停顿；
-  - `TUNNEL_DUCK → FREE_CRUISE / SLOPE_ALIGN`：采用**乐观退出策略**（规避实车底盘自遮挡导致头顶检测误锁）——不再准备进洞且整车轮廓离开隧道缩头框 + `tunnel_exit_hysteresis_m`（默认 `0.25 m`）空间迟滞持续确认时间（`≤ 0.25 s`）即抬头；雷达头顶回波计数（`overhead_hits`）保留为诊断遥测；
-  - **过洞超时回退与换路保护（`TUNNEL_RETREAT`）**：在正常导航（非锁控、非里程计超时、非到点保持）下累计单次连续 `TUNNEL_DUCK` 耗时；若超过 `passage.tunnel_timeout_s`（默认 `15.0 s`）仍未通过，判定本次过洞失败——若车身仍在洞内/缩头区内，进入 `TUNNEL_RETREAT` 并**保持压低与 3-DOF 对齐**倒退至进洞前安全洞外点（若原入口亦被堵死超过 `tunnel_retreat_timeout_s = 8.0 s` 则 BFS 切换其他连通洞外安全出口）；一旦整车完全离开隧道缩头框 + 退出迟滞（或超时时本身即在洞外前瞻区），通过 `TerrainGrid` 连通分量提取**仅对当前失败隧道**写入 `TacticalBitMask` 临时软代价层（`tunnel_ban_duration_s = 30.0 s`、`tunnel_ban_cost = 60.0`，绝不误伤场内其他隧道且远低于静态实墙 `5000.0`），重置重规划防抖冷却并立即由 Always-Plan A* 规划另一条替代路线，随后立刻安全抬头恢复 `FREE_CRUISE / SLOPE_ALIGN`；
-  - `FREE_CRUISE ↔ SLOPE_ALIGN`：沿路径前瞻 `≥ 0.85 m` 命中 `SLOPE` 或双侧窄廊道提前进入边走边对齐；退出带 `slope_exit_hysteresis_m`（`0.30 m`）空间与前瞻滞回（窄廊道宽度退出滞回至 `R_circ + 0.08 m`），离开后清除旧锚点，防止跨区域残留轴向角与边界抖动。
-- **状态遥测**：每帧发布结构化 `/nav/status_json`（当前通行态、定位态、规划/导航状态 `IDLE/NAVIGATING/HOLDING_GOAL/TUNNEL_RETREAT/ESCAPE_STUCK/EMERGENCY_LOCKED` 及 `tunnel_duck_elapsed_s/tunnel_retreating/tunnel_timeout_count`、未动/降级精确原因与数值）供 WebUI 10Hz 绘制实时状态机图。
+  - `SLOPE_ALIGN`：沿路径前瞻 `≥ 0.85 m` 命中或进入 `SLOPE` 区域、命中**双侧受限窄廊道**（对向实墙净宽 `< 2 × (R_circ + 0.04 m)`）或**近墙受限区（净空 `< 0.51 m`，弥合 `FREE_CRUISE` `R_circ + 0.09 m = 0.51 m` 安全边际与窄廊道间的 3-DOF 死区）**（`yaw_mode=1`，3-DOF MPPI 仅以 `wr` 控制底盘 90° 对称边走边对齐，不缩头、不控云台；平地台阶/飞坡/起伏区本身不启此状态）。
+- **状态转换、滞回与故障分级降级**：
+  - `FREE_CRUISE → TUNNEL_DUCK`：机器人进入 `tunnel_duck_margin_m`（默认 `0.45 m`）墙体感知测地缩头框或路径前瞻 `≥ 0.75 m` 进入即刻置位，全程不停顿；
+  - `TUNNEL_DUCK → FREE_CRUISE / SLOPE_ALIGN`：采用**乐观退出策略**（规避实车底盘自遮挡导致头顶检测误锁）——不再准备进洞且整车单次测地膨胀轮廓离开真实 `TERRAIN_TUNNEL` 洞体 `≥ R_circ + tunnel_exit_hysteresis_m`（`≈ 0.67 m`）持续确认时间（`≤ 0.25 s`）即抬头；雷达头顶回波计数（`overhead_hits`）保留为诊断遥测；
+  - **局部单洞阻塞与全局折叠机构失效严格分离**：
+    - **局部单洞超时（`TUNNEL_RETREAT`）**：单次连续 `TUNNEL_DUCK` 超过 `passage.tunnel_timeout_s`（默认 `15.0 s`）判定该洞受阻——若仍在洞内则保持压低与 3-DOF 对齐倒退回洞外安全点（入口亦被堵超过 `tunnel_retreat_timeout_s = 8.0 s` 则 BFS 切其他洞外安全出口）；完全离洞后通过 `TerrainGrid` 测地连通分量**仅封禁该单条隧道**（`tunnel_ban_duration_s = 30.0 s`、`tunnel_ban_cost = 60.0`），立刻抬头由 A* 改道；
+    - **全局折叠机构降级（`fold_capability_degraded`）**：在洞口外 `WAITING_FOLD` 连续等待超过 `fold_wait_timeout_s = 3.5 s`，或安全离开门楣（`≥ R_circ + 0.10 m`）时持续收到 MCU `fold_state == 4 (FAULT)` 超过 `min(fold_fault_reroute_s, 0.85 s)`（适配真车 `rmpp` `1.0 s` `FAULT` 脉冲窗口）或在 `15.0 s` 内出现 `≥ 2` 次独立 `FAULT` 脉冲，则判定折叠机构全局降级——经 `collectAllTunnelPoints` 临时软封禁**全场所有矮洞**（`45.0 s`，代价 `120.0`）并立即退出 `TUNNEL_DUCK` 改走开放/斜坡通道，冷却期满且 MCU 恢复健康 `UNFOLDED` 时自动复原；
+  - **流式目标保活与离屏阻塞记忆**：连续微调目标流（streaming goal）时保留 MPPI 动量、卡滞看门狗与重规划节奏而不误清空；每次触发 `REROUTED_BLOCKED` 时将首处阻塞坐标写入 `TacticalBitMask` 临时瓶颈软封禁（`dyn_bottleneck_*`，半径 `0.75 m`、代价 `75.0`、TTL `10.0 s`），防止绕开出雷达视场后遗忘阻塞立刻折返，当机器人抵近可见范围（`≤ 5.5 m`）确认该处已空出时立即早清并触发重规划；
+  - `FREE_CRUISE ↔ SLOPE_ALIGN`：沿路径前瞻 `≥ 0.85 m` 命中 `SLOPE`、双侧窄廊道或 `< 0.51 m` 近墙区平滑切入 3-DOF 对齐；退出带 `slope_exit_hysteresis_m`（`0.30 m`）空间与 `slope_exit_confirm_s`（`0.45 s`）驻留滞回，防止单格雷达抖动。
+- **`NavNode` 四隔离回调组、逐点点云运动去畸变与零嵌套锁纪律**：
+  - 在 `component_container_mt` 内拆分 **4 个独立 `MutuallyExclusive` 回调组**（`control_cb_group_` 50 Hz 控制、`cloud_cb_group_` 10 Hz 点云摄入、`admin_cb_group_` 重载/命令管理、`telemetry_cb_group_` 10 Hz 遥测与代价图发布）+ 默认超轻量回调组（200 Hz odom、`/localization/health`、`/chassis/uplink`、TF）；`mtx_`、`engine_mtx_` 与 `telemetry_mtx_` 严格禁止嵌套加锁，遥测线程通过 `LocalCostmap::makeSnapshot()` 零阻塞读取快照；
+  - **`onCloud` 逐点 `offset_time` 运动去畸变（`~50 µs/帧`）**：维护独立小锁保护的 200 Hz `OdomPoseHistory`（512 帧连续 `lio_odom -> gimbal_nav` 位姿环，隔离 2 Hz `T_map_odom` 软拉回并识别 `odom_epoch`/运动学跳变），在 `cloud_cb_group_` 内无锁按 `1 ms` 分桶做精确外参共轭 SE(3) 变换至扫描末位姿 `t_ref`（支持 `UINT32/INT32/FLOAT32/FLOAT64` 时间字段，缺省/全零/异常/跳变自动安全回退刚体），彻底根除 `2.5–4.1 rad/s` 小陀螺导致的 `25–63 cm` 墙体与洞口门楣拉花幽灵障碍并降低约 `100 ms` 感知延迟。
+- **状态遥测**：每帧经原子 `/chassis/command` 下发控制，并 10 Hz 发布结构化 `/nav/status_json`（通行态、定位健康、导航态 `IDLE/NAVIGATING/HOLDING_GOAL/WAITING_FOLD/FOLD_FAULT/TUNNEL_RETREAT/ESCAPE_STUCK/EMERGENCY_LOCKED`、折叠降级与刹车标志、未动/降级精确原因）供 WebUI 实时绘制状态机图。
 
-### 2.6.2 2.5D 地形查表、动态障碍层与先验融合
-- **解决什么问题**：解决旧系统“雷达偏心把自家车角当敌车”、“斜坡被当成障碍墙”、“人走后鬼影不消”、“30cm 定位漂移造成先验墙与真实墙重影夹死通道”。
+### 2.6.2 `TerrainGrid` 墙体感知测地场与 `LocalCostmap` 分层实时感知
+- **解决什么问题**：解决旧系统“平行隧道跨墙误触发/双重膨胀”、“CAD 接缝 2.5 cm 单格坑洞”、“52.4 MB 固定 odom 栅格超 L3 缓存”、“全图重算 EDT 耗时长”、“雷达偏心把自家车角当敌车”、“人走后鬼影不消”与“30 cm 定位漂移双墙夹死”。
 - **实施方案**：
-  1. **车身矩形自遮挡剔除**：按当前底盘真实朝向 $\psi_{\text{base}} = \psi_{\text{gimbal}} - \theta_{\text{enc}}$，剔除落在车身外扩矩形框（如 `0.66m × 0.66m`）内的自遮挡点（避免偏心安装的 MID-360 将 `0.48m` 处的自家后车角当贴身敌车）。
-  2. **2.5D 漂移免疫相对地面高度滤除**：以实时传感器底平面 `local_floor_z = sensor_map.z() - gimbal_height_m` 为基准，对已知可通行地形叠加先验相对高差 `z_cad_pt - z_cad_robot` 计算 $z_{\text{rel}} = z_{\text{map}} - z_g$（自动抵消 ZLIO 垂直方向漂移；注意 7v7 场地中 `STEP_L1` 等台阶地形需纳入高度补偿以避免被误判为动态障碍）。
-  3. **统一低空障碍高度上限（四步过洞核心之一）**：
-     - 常态与缩头默认统一为 `z_rel ∈ [0.06, 0.21] m`（`normal_obs_z_max_m = duck_obs_z_max_m = 0.21 m`，支持 WebUI 实时调节）：**250mm 洞顶自动透明，6~21cm 真实左右洞壁与敌车底盘完整保留**。
-  4. **odom 系连续动态缓存 + 真实雷达光心 2.5D 坡度补偿 3D 射线清理**：在 `odom` 系维护 `64m × 64m`（`0.05m` 格）连续动态障碍缓存，每格带时间戳老化 `obstacle_ttl_s = 0.8 s` 并经过 2-hit / 8-邻域 / 时序飞点滤波；`NavNode` 透传雷达光心在 `gimbal_nav` 下的精确偏移 `sensor_origin_in_gimbal`，每帧以真实雷达光心为起点沿 3D 激光射线（`0.65 × res` 步进；动态占据清理至 `dist - 1.5 × res`，先验假墙穿透标记至 `dist - 0.75 × res` 以覆盖 8~12cm 微漂移）按先验 2.5D 地形高程补偿计算相对地面高度，仅当射线穿过障碍带时才清理中途占据格（消除光心偏移误差，下坡/上坡不漏清、高射线不误删低矮障碍），再投影融合到 `map` 系代价图。
-  5. **近场局部窄廊道漂移覆盖与全局静态先验严格解耦 + 软禁行 + 乐观未知**：
-     - **全局/局部职责严格解耦与分级实体先验穿透覆盖**：`LocalCostmap` 维护不可变的先验静态障碍层 `static_base_occ_`、静态 ESDF `static_signed_esdf_` 与硬安全层 `hard_safety_occ_ / hard_safety_esdf_`；官方竞赛模式（`perception.allow_free_prior_ray_clear: false`）下，`AlwaysPlanAStar` 始终强制遵守 `static_base_occ_`，绝不因单帧近场射线擦除而穿过禁行区、墙体或高台悬崖；自建场地实测（`custom_map_test` 或 WebUI 开启 `allow_free_prior_ray_clear: true`）时，仅对**非外边界、非裸悬崖、且高程明显高出周边平地（`≥ +0.08 m`，从而严格保护平地手画虚拟禁区）的实体先验障碍**，在近场 `3.0 m` 内被障碍带 3D 射线连续 `≥ 3` 帧且 `≥ 0.40 s` 穿透确认后，临时为局部 MPPI 与全局 A\* 释放通行（保持 `4.0 s`，一旦重新扫到障碍回波 1 帧内立即恢复）；隧道触发区内 2.5cm→5cm 降采样要求至少 2/4 子格为墙体，防止斜墙边角将 0.80m 洞口人为挤窄 5~10cm；
-     - **局部 MPPI 近场漂移抗夹死**：在 3-DOF 窄通道/过洞模式（`TUNNEL_DUCK` 与 `SLOPE_ALIGN`）下车周 `3.0 m` 内，对隧道触发区内构成 `0.50~1.25 m` 隧道/斜坡/引道（含 `STEP_L1` 引道）窄廊道的实体加高侧壁、窄廊道入口 `0.50~0.95 m` 实体侧壁表层、距洞体 `0.35 m` 内的实体加高洞口门柱（严格排除无高出上层地面的裸高差悬崖与非廊道高台边沿）或无地势悬崖的平地洞口墙体（`0.55 m` 内），当 3D 穿透射线确认无实墙时擦除局部 `static_occ_` / `signed_esdf_` 偏移重影，仅供 `OmniMPPI` 扫掠正方形防双墙夹死与峡谷自居中；动态移动障碍物聚类在启用先验图时自动过滤质心距不可变静态墙 `< 0.22 m` 的贴墙漂移伪影（根除漂移墙边被误判为高速迎面敌车）；
-     - `3.0 m` 外保留先验静态拓扑防止钻 U 型死胡同；
-     - `NO_GO` 高台赋予高软代价（平时绕行，被撞上去绝不报错并自动滑回平地）；
-     - **场内内部未知与场地外边界/裸落差硬安全解耦**：启用先验地形图时，`LocalCostmap` 从场外填充区与网格外沿对连通 `TERRAIN_UNKNOWN` 洪泛识别为**场外边界**，连同外沿 `0.80 m` 围挡与 `TERRAIN_FLAT` 间 `≥ 0.16 m` 无人为过渡的垂直落差/裸悬崖一起构建独立不可擦除的 `hard_safety_esdf_`（明确排除可攀爬的 `STEP_L1/STEP_L2`、`SLOPE/FLY_SLOPE` 与软禁行的 `STEP_HIGH`）；`sampleEsdf` 将场内采样值与精确场地矩形有符号距离取 `min`，确保跨边沿与四角全程连续且保守单调递减；场内孤立未知岛与无先验模式仍保持乐观可通行代价，绝不拒航。
+  1. **`TerrainGrid` 预计算可通行测地 Dijkstra 与 CAD 接缝去坑洞**：
+     - 加载 `terrain.bin`（或 `rebuildTunnel*`）时单次预计算**仅穿过可通行格网的有界测地 Dijkstra 场**（`tunnel_geo_dist_`、`tunnel_comp_id_`、`tunnel_axis_rad_`、`slope_geo_dist_`、`slope_axis_rad_`，复用 O(1) 戳记暂存零每帧堆分配），从根源一次性根除 5 类平行隧道跨墙/双重膨胀缺陷（触发/缩头框跨隔墙串扰、`bodyCompletelyOutsideTunnel` 二次叠加膨胀、连通分量提取串洞、`tunnelOutwardDir` 指向隔墙、坡洞复合区 `dir_rad_` 覆盖）；
+     - `loadBin` 内置 **1 像素（`2.5 cm`，`≤ 0.04 m`）CAD 三角接缝坑洞去噪器**，自动修复平地甲板上的孤立单格高程尖坑。
+  2. **车身矩形自遮挡剔除与 2.5D 漂移免疫相对地面高度滤除**：
+     - 按真实底盘朝向 $\psi_{\text{base}} = \psi_{\text{gimbal}} - \theta_{\text{enc}}$ 剔除车身外扩矩形框内自遮挡点，结合帧级地面残差自校准与 3D 可通行表面椭球静态减除（不减除实体墙与敌车），并按 `local_floor_z` 与先验相对高差计算 $z_{\text{rel}}$；
+     - **洞内独立障碍上限 `duck_obs_z_max_m`**：常规开阔区 `normal_obs_z_max_m = 0.45 m` 完整识别敌车车体，矮洞/缩头区独立使用 `duck_obs_z_max_m = 0.21 m`（互不覆盖、均可热调），保证 250 mm 洞顶自动透明且 6~21 cm 真实洞壁与洞内敌车留存。
+  3. **不可变 `StaticLayerCache` + 1.6 MB 环形 odom 缓存 + Q8 Log-Odds 与对称 6.0 m 3D 射线清理**：
+     - 静态先验层封装于共享不可变 `std::shared_ptr<StaticLayerCache>`，配合 `LocalCostmap::makeSnapshot()` 仅拷贝可查询地图层（跳过环形缓冲与暂存），实现 O(1) 无阻塞快照；
+     - 在 `odom` 系用 **`1.6 MB`（`320×320 × 16 B`）`16×16 m` 环形滚动缓冲** 取代旧 `52.4 MB`（`64×64 m`）固定大数组，常驻 CPU L3 缓存；每格维护 **Q8 Log-Odds**（`int16_t ∈ [-1024, +2048]`）、持续命中计数（无先验持续墙体自动延寿至 `18.0 s`）与 **对称 `6.0 m` 真实光心 3D 射线清理**（与 `6.0 m` 动态插入半径严格对称，消除远环鬼影）；
+     - **显式 `odom_epoch` / `map_epoch` 跳变冲刷**：区分前端 ZLIO odom 重置与后端离散地图重定位，分别精准冲刷/重映射动态层而绝不残留错位重影；
+     - **odom 系 2D 恒速卡尔曼滤波（CV-KF）多目标移动障碍物跟踪**：在连续 odom 系跟踪移动敌车位置与速度矢量，启用先验时过滤贴近不可变静态墙（`< 0.22 m`）的漂移伪影。
+  4. **局部 ROI 转置 2D 双重有符号 EDT（`~1.5 ms` @ RMUC `564×304`）**：
+     - 对动态变化区域采用缓存友好的**局部 ROI 转置 2D Felzenszwalb 双重有符号欧氏距离变换**，在 RMUC `564×304` 栅格上将单次更新稳定控制在 `~1.5 ms` 内，动态层未变化时直接命中缓存跳过重算。
+  5. **高度校验分级先验穿透清理与硬安全层解耦**：
+     - 默认 **`allow_free_prior_ray_clear: false`**（官方竞赛 CAD 模式下 `AlwaysPlanAStar` 始终严守不可变 `static_base_occ_`，绝不误穿墙体、高台悬崖或规则禁区）；自建场地开启时仅允许对**非外边界、非 `HARD_FORBIDDEN`、非裸悬崖且高出周边地面 `≥ +0.08 m` 的实体先验障碍**，经**高度校验（CAD 校准射线 Z 穿透障碍高度带）**连续多帧确认后临时释放（保持 `4.0 s`，复扫 1 帧恢复）；
+     - 近场 3-DOF 窄廊道/洞口偏移重影擦除仅作用于局部 `signed_esdf_` 供 `OmniMPPI` 居中防夹死；`TERRAIN_HARD_FORBIDDEN (9)`、场外边界与无过渡裸落差独立构成永不可擦除的 `hard_safety_occ_ / hard_safety_esdf_`，场内孤立未知与无先验模式保持乐观可通行。
 
-### 2.6.3 Always-Plan A* 全局规划与持续状态流伺服
-- **解决什么问题**：根除旧 Nav2 `14,636×` 未知拒航、`1,401×` Abort、起点占障瘫痪、敌车故意堵路顶死不换路、到点被撞离不回位。
-- **实施方案（5~10Hz 增量重规划，RMUL `< 2 ms`）**：
-  1. **持续伺服与撞离回归**：50Hz 主循环永远追踪最新 `(goal_x, goal_y)`，目标位移 `> 0.05 m` 时 `NavEngine` 与 `AlwaysPlanAStar` 同步触发重规划、释放到点锁存并刷新全局路径终点；距离 `≤ 0.15 m` 输出零平移速度（保持小陀螺）；被敌车撞离 `> 0.25 m` 自动无缝重启规划拉回。
-  2. **敌车故意堵路自动换路与跨走廊防振荡**：动态占据格在全局代价图中叠加高通行惩罚；若当前主路径前方被动态障碍连续阻塞 `> 0.3 s`（`block_confirm_s`），立即切换至替代走廊并标记 `REROUTED_BLOCKED`；对于未触发阻塞确认但空间偏离 `≥ 1.5 m`（`distinct_route_deviation_m`）的跨走廊切线，除需满足 `15%` 代价滞回阈值外，还须沿车体当前位置之后的有效剩余轨迹连续持续优于当前路径 `≥ 0.6 s`（`distinct_reroute_confirm_s`）才允许切换，且每次跨走廊切线后施加主路径承诺冷却期（`reroute_cooldown_s = 4.0 s`，同目标下重复切线逐级加倍至最高 `4×`，若新路径本身被连续阻塞仍立即豁免换路；时间回拨/回放循环时自动清零冷却与切换计数；以上参数均可在 `config/navigation.default.yaml` 的 `planner` 段配置），根除窄廊道边缘动态代价抖动与 TTL 老化引发的往返振荡；若全图通路均被彻底封死，退化为“忽略动态障碍规划”，贴近缺口伺机通过，**永不 Abort**。
-  3. **起点在障碍内两级兜底**：
-     - 一级：不拒绝起点！在障碍内部按静态 ESDF 梯度赋予“向外走代价递减”的势能，规划最短脱困段接入正常路；
-     - 二级：若起点深陷大块障碍无有效梯度，直接生成朝向最近自由格（或直接朝向目标方向）的直线冲出路径，低速冲出障碍区后切回正常规划。
-  4. **目标点被占/在障碍内**：绝不将目标向外投影偏移，始终直接规划指向原始 `goal_xy`（标记 `GOAL_IN_OBSTACLE_RAM`），并在近距离允许贴近顶推压迫，敌车离开即刻占点。
+### 2.6.3 Always-Plan 分层全局 A* 与 O(1) `TacticalBitMask`
+- **解决什么问题**：根除旧 Nav2 未知拒航、Abort、大图搜索截断、跨走廊代价比较失真、目标落入硬禁区/图外与敌车堵路死顶。
+- **实施方案（5~10 Hz 增量重规划，RMUC `< 2 ms`）**：
+  1. **对齐廊道感知严格单调 `CostView` + 墙面掩码规划 ESDF + 2× 粗到细双层分层搜索**：
+     - `StaticLayerCache` 启动预计算 `aligned_corridor_mask`（`tunnel_mask ∪ slope 0.35 m 测地邻域 ∪ 静态四轴双侧窄廊道`），`LocalCostmap::CostView` 区分对齐通道平滑居中代价与开阔区平衡旋转代价（`spin_w = 4.5`），保证全段 `C⁰` 连续严格单调非增，避免 1 m 窄坡/引道被错误折算成十余米绕路；常规与规划侧 ESDF 基于墙面掩码后的 `dyn_occ_` 构建（并对 `aligned_corridor_mask` 抑制 `esdf_s < 0.18 m` 贴墙擦碰），消除隐形贴墙噪点挤压窄道与误触发 `GOAL_IN_OBSTACLE_RAM`；
+     - 静态图 `0.025 m → 0.05 m` 降采样严守 `TERRAIN_HARD_FORBIDDEN` `≥ 1/4` 不泄漏，对斜坡与静态窄廊道普通障碍采用 `≥ 2/4` 避免窄道过度腐蚀；`AlwaysPlanAStar` 采用 **2×2 粗网格拓扑搜索 → 走廊掩码精细 A* → 全图加权兜底救援（含针对混合动态/窄墙粗格可疑大绕路的有界投机精细核验）** 三级架构与 O(1) 代次戳记复用缓冲，在 **RMUC V1.1.0 全场 2,550 组起终点对上实现 0.00% 截断**、593 组 RMUC + 755 组 RMUL 随机点对 **0 次异常大绕路** 且单次均值 `< 4 ms`。
+  2. **严格硬安全不可穿越与 OOB/`HARD_FORBIDDEN` 目标投影 + 合法地面目标直冲压迫**：
+     - 严禁规划穿过 `hard_safety_occ_`（`TERRAIN_HARD_FORBIDDEN` / 场外围挡 / 裸悬崖）；若目标落于图外（OOB）或 `HARD_FORBIDDEN` 内，经 `projectGoalFromHardSafety` 投影至最近合法可达点并置 `hard_safety_projected`；
+     - 若目标位于合法可通行地面但被敌车占据或落入常规软障碍内，**绝不向外投影**，直接指向原始 `goal_xy`（标记 `GOAL_IN_OBSTACLE_RAM`）并近距离贴近压迫，敌车让出即刻占点；起点在障碍内保持 ESDF 梯度脱困 + 直线冲出两级兜底，**永不 Abort**。
+  3. **单调守卫后处理路径代价比较与非对称大绕路恢复**：
+     - 原始路径统一经 ESDF 安全 Douglas-Peucker 化简 + 弹性带/B-Spline 光滑（窄道 `d < R_circ + 0.06` 收紧内切余量并附加 `≤ +2%` 代价/安全带单调回退守卫）+ `0.10 m` 等距重采样后，**统一使用后处理平滑路径计算 `evaluatePathCost`** 进行 15% 滞回比较（彻底消除原始折线与已平滑现役路径代价口径不一的抖动偏差）；
+     - 路径前方被动态障碍连续阻塞 `> 0.30 s`（`block_confirm_s`）立即切换替代走廊（`REROUTED_BLOCKED`）并由 `NavEngine` 写 10 s 瓶颈软封禁；未堵死跨走廊换线（偏离 `≥ 1.5 m`）需连续占优 `≥ 0.60 s` 且受 `4.0 s` 承诺冷却约束；当绕行解除出现明显更短且无阻通路（`len_cand < 0.70 * len_active` 且缩短 `≥ 10 m`、代价 `< 0.75 * cost_active`）时豁免振荡冷却并避免 `REROUTED_BLOCKED` 推高振荡计次，实现瞬时堵路清除后立刻切回最短路；`TacticalBitMask` 版本变更自动触发重评；全路封死时退化忽略动态障碍伺机绕行。
+  4. **O(1) 缓存代价脏盒 `TacticalBitMask`**：
+     - 可自动扩展超 64 层的多层定时软禁区掩码，按每层脏包围盒与联合包围盒增量更新连续 `cached_cost_`，为 A* 提供 **O(1)** 单格代价查询；内置 `handleClockRewind` 在仿真/录包时钟回拨时重基准剩余 TTL 并保护永久层，防止封禁被意外拉长或清空。
 
 ### 2.6.4 扫掠正方形连续 ESDF + 50Hz 独立 C++ Omni-MPPI（2-DOF / 3-DOF 自适应）
-- **解决什么问题**：解决旧 Nav2 MPPI 壳子卡死/拒发、大包络圆无法进窄洞、云台高速自瞄转头抢占平移加速度、纯势场在多敌车动态博弈时震荡。
+- **解决什么问题**：解决旧 Nav2 MPPI 壳子卡死/拒发、大包络圆无法进窄洞、云台高速自瞄转头抢占平移加速度、50 Hz 控制步与 20 Hz 推演步长错位、爬坡重力倒溜以及横穿快速敌车时抢行撞车。
 - **实施方案**：
-  1. **精确实时 2D ESDF**：每周期对融合后的局部栅格执行 $O(N)$ Felzenszwalb 欧氏距离变换，单次耗时 `< 0.5 ms`，获得任意浮点坐标的精确距离 $d(x,y)$ 与梯度 $\nabla d(x,y)$。
-  2. **短制动窗扫掠正方形包络**：
-     - 车体半宽 $b = 0.297\text{ m}$，外接圆半径 $R = 0.420\text{ m}$；在制动窗 $\Delta t_{\text{brake}} = 0.25\text{ s}$ 内由实测自旋角速度 $\omega_{\text{spin}}$ 计算扫掠角 $\Delta\phi = \min(\pi/2, |\omega_{\text{spin}}|\Delta t_{\text{brake}})$：
-     - 自由小陀螺时（$\Delta\phi = \pi/2$）：自动等价于半径 `0.42 m` 圆查车心 ESDF，杜绝边角甩出抽墙；
-     - 停旋对齐时（$\Delta\phi \to 0$）：平滑收缩为真实朝向 $\psi_{\text{base}}$ 的 `0.594×0.594 m` 正方形，采用 **20 个重叠圆盘（平齐边界零凸出）** 查 ESDF $\min_k (d(p_k) - r_k)$，单边留足 `10 cm` 裕量过 `0.80 m` 洞。
-  3. **50Hz 独立 Omni-MPPI 核心（单核 `< 2.5 ms`）**：
-     - **世界固定系积分、物理速度观测恢复与防反锁制动**：全部 20 步（`T = 1.0 s, dt = 0.05 s`）轨迹推演与加减速限幅均在静止 `map` 系下进行，直至发串口前最后一刻按最新 $\psi_{\text{gimbal}}$ 旋回 `gimbal_nav` 系 `(vx, vy)`，杜绝云台转头吃光加速度额度；`vel_est_` 对合法物理量程内的速度采用速率受限平滑跟踪（顶墙静止或碰撞减速能在数拍内自然收敛回真实速度、绝不永久锁死旧指令），对非有限值或超物理极速（`> 1.1 × vmax`）的撞击畸变尖峰执行安全衰减；首步约束采用沿期望方向与正交方向的物理非对称制动——正交分量严格遵守 `max_acc*dt`（绝不产生整车横向突变），而逆向分量可连续平滑制动回零（不设突变阈值、亦不锁定反向驱动，被占障碍目标仍允许贴近顶推并受 `hard_safety_esdf_` 硬约束）。
-     - **2-DOF / 3-DOF 无缝自适应与坡洞复合提速**：
-       - `FREE_CRUISE`（无 yaw 权）：自动切 **2-DOF 模式**，仅采样 256 条 $(v_x, v_y)$ 序列，固定输出 `wr = 0`（收敛更快、前瞻绕车丝滑）；
-       - `TUNNEL_DUCK / SLOPE_ALIGN`（有 yaw 权）：无缝切 **3-DOF 模式**，联合采样 256 条 $(v_x, v_y, \omega_r)$ 序列；`TUNNEL_DUCK` 沿路径切向执行各向异性采样（保持轴向探索、适度收敛横向噪声），关闭洞内动态障碍预测避障（仅遵循窄洞地形约束），默认以 `1.8 m/s` 高速穿出（与 `slope_max_vel_mps` 一致），避免洞内拖沓或爬坡失速；
-     - **确定性种子轨迹保底**：每周期在 256 条随机样本外固定注入 1 条沿路径逐步前推 lookahead 的确定性 Pure-Pursuit（+ 3-DOF 时的 90° 对称 P-角速度）参考轨迹，数学上保证最坏情况下也永不退化无解且不会在 0.55m 处回拉减速；
-     - **综合软代价**：路径贴合 + **沿 A* 路径弧长测地剩余距离前瞻进度**（彻底避免 U 型发卡弯/隔墙场景下欧氏直线距跨墙拉偏进死胡同；`TUNNEL_DUCK` 下前瞻推进权重提至 `1.5×` 保证快速穿出）+ 扫掠正方形 ESDF **连续排斥**（`TUNNEL_DUCK` 下 `safe_margin = 0.045 m` 并允许 `3 cm` 轻微地形擦边软容忍，在 `cl ∈ [-0.030, +0.045] m` 区间仅以 `0.16 × weight_obstacle` 温和横向自居中、不设洞口刹车减速；`SLOPE_ALIGN` 下 `safe_margin = 0.055 m` 低于 `0.75~0.80 m` 窄廊道居中净空 `0.073~0.078 m`，避免入口形成排斥/防顶墙刹车势垒；`FREE_CRUISE` 下 `safe_margin = 0.09 m`；超出容限真撞墙时连续陡增排斥；`TUNNEL_DUCK` 期间同时关闭洞内动态障碍预测避障与 `TERRAIN_TUNNEL` 洞体内的全局动态重规划干扰）+ 加速度平滑 +（3-DOF 时）90° 四向对称最小转角代价：
-       $$\Delta\psi_{\text{sym}} = \frac{1}{4}\operatorname{atan2}\!\big(\sin 4(\theta_{\text{axis}} - \psi_{\text{base}}),\ \cos 4(\theta_{\text{axis}} - \psi_{\text{base}})\big) \in \left[-\frac{\pi}{4}, +\frac{\pi}{4}\right]$$
-       最大转角仅 `≤ 45°`（耗时 ~0.35s），进洞/进坡零停顿边走边对齐；洞内正方形四角受两侧真实洞壁 ESDF 峡谷对称斥力约束，**直接优化出回正 `wr` 将车身拧平居中滑出**。
-  4. **卡滞脱困看门狗（逐 tick 安全复核）**：非零目标距离下连续 `1.5 s` 实际位移 `< 0.05 m` 时，使用与 MPPI 一致的 `effectiveSpinSweepRad` 扫掠足迹（含 3-DOF 降旋残余自旋包络）基于 `hard_safety_esdf_` 挑选安全脱困方向——当起点已在硬碰撞内时要求全路径中间点 `hard_min` 亦严格改善而非仅终点改善；并在脱困脉冲期间逐 50Hz 控制步复核当前与前瞻中/末端点（`0.06s / 0.12s`）的常规/硬安全净空及脱困进展，一旦净空恶化或脱离卡点立即中止脉冲并当拍重规划重求解，杜绝开环盲脉冲。
+  1. **短制动窗扫掠正方形包络与前瞻 `spin_sweep` 衰减**：
+     - 车体半宽 $b = 0.297\text{ m}$，外接圆半径 $R = 0.420\text{ m}$；自由小陀螺时（$\Delta\phi = \pi/2$）查半径 `0.42 m` 圆；3-DOF 停旋对齐时采用 **20 圆盘平齐边界覆盖** 查 ESDF，并在前瞻时域内沿预测停旋过程平滑衰减 `spin_sweep_h[t]`，提前释放对齐后的窄洞净空而不提前虚刹。
+  2. **50Hz 独立 Omni-MPPI 核心（单核 `< 2.5 ms`）**：
+     - **解耦控制斜率锚点（`u_prev_cmd`）+ 真实 20 ms 分数热启动移位**：将第 0 步加速度斜率锚点 `u_prev_cmd` 与真实车体速度观测 `vel_est_` 解耦（防顶墙/爬坡积分饱和），热启动轨迹按真实控制周期比例 `control_dt_s / dt_s`（`20 ms / 50 ms`）精确分数移位，彻底消除 50 Hz 控制与 50 ms 推演步的相位错位；
+     - **斜坡扰动观测器（DOB：`vel_drag_est_`）**：在斜坡/坡洞复合段实时估计指令与实测速度缺口并限幅平滑融入种子与前瞻动力学，主动补偿上坡重力倒溜与摩擦阻力；
+     - **2-DOF / 3-DOF 自适应 + 确定性双种子保底**：`FREE_CRUISE` 自动 2-DOF（`wr = 0`），`TUNNEL_DUCK / SLOPE_ALIGN` 自动 3-DOF（`(vx, vy, wr)`，90° 四向对称转角 $\Delta\psi_{\text{sym}} \in [-\pi/4, +\pi/4]$，最大 `45°`）；在 256 条随机轨迹外固定注入确定性 Pure-Pursuit 与解析 **Cubic BVP 最优时间 Shot 种子轨迹** 并施加混合后安全护栏；
+     - **逐阶段测地推进、定向目标足迹 RAM 与快速横穿绕后偏好**：代价融合路径贴合 + **逐阶段（stage-wise）沿 A* 弧长测地进度** + 20 圆盘 ESDF 连续排斥 + `raw_goal_map` 定向目标足迹 RAM 掩码（仅精准放行被占合法目标的局部顶推，绝不放松 `hard_safety_esdf_`）+ **快速移动障碍物前锥绕后偏好（pass-behind）与 `t=0` 防双重计费** + 3-DOF 90° 对称对齐与通道轴向速度平滑。
+  3. **3-DOF 斜率受限 `ESCAPE_STUCK` 脱困看门狗（逐 tick 安全复核）**：
+     - 非零目标距离下连续 `1.5 s` 实际位移 `< 0.05 m` 时，使用与 MPPI 一致的 `effectiveSpinSweepRad` 足迹基于 `hard_safety_esdf_` 挑选脱困方向，脱困期间保持 **3-DOF 朝向对齐与加速度斜率平滑（slewed）**，并逐 50 Hz 控制步复核当前与前瞻中/末端点（`0.06 s / 0.12 s`）的常规/硬安全净空与脱困进展，净空恶化或脱困立即中止并当拍重规划。
 
 ### 2.6.5 四步纯物理过洞与门控闭环总结
-1. **外扩 `±0.45 m` 独立缩头触发框 + `±1.0 m` 走廊漂移擦除框 + `WAITING_FOLD` 进洞门控**：漂移 40~60cm 仍提前置 `yaw_mode=2 (TUNNEL_DUCK)` 缩头停旋，并在收到新鲜 `fold_state == 2 (FOLDED)` 后放行进洞；
-2. **统一低空障碍高度上限 `0.21 m`**：250mm 洞顶透明消失，6~21cm 真实洞壁与挡路敌车完整保留；
-3. **近场 `3.0 m` 实时点云 + 射线覆盖先验假墙（仅局部 MPPI 层）**：局部 ESDF 消除 20~40cm 漂移导致的双墙夹死，同时全局 A* 始终锁定不可变先验 `static_base_occ_`，绝不穿墙/穿禁行区；
-4. **3-DOF MPPI 20 圆盘平齐边界正方形查实时 ESDF 自拧平居中**；
-5. **门控 A**（穿洞暂停后台匹配写入防微跳）+ **乐观退出迟滞**（不再准备进洞且整车轮廓完全离开缩头框 + `0.25m` 迟滞持续确认后安全抬头，头顶回波保留作诊断监控；超时 `15s` 自动 `TUNNEL_RETREAT` 回退并封洞换路）。
+1. **墙体感知测地缩头触发框（`0.45 m`）+ 走廊漂移擦除框（`1.0 m`）+ `WAITING_FOLD` 进洞门控**：漂移 40~60 cm 仍提前置 `yaw_mode=2 (TUNNEL_DUCK)` 缩头停旋且绝不跨平行隔墙误触发，收到新鲜 `fold_state == 2 (FOLDED)` 后放行进洞；洞外等待超 `fold_wait_timeout_s = 3.5 s` 或持续/重复 `FOLD_FAULT` 触发全局折叠降级，绕走开放/斜坡通道；
+2. **洞内独立低空障碍上限 `duck_obs_z_max_m = 0.21 m`（与开阔区 `normal_obs_z_max_m = 0.45 m` 解耦）**：250 mm 洞顶透明消失，6~21 cm 真实洞壁与洞内敌车完整保留；
+3. **近场实时点云 + 高度校验 3D 射线覆盖先验假墙（仅局部 MPPI 层，默认 `allow_free_prior_ray_clear: false`）**：局部 ESDF 消除 20~40 cm 漂移导致的双墙夹死，同时全局 A* 始终锁定不可变先验 `static_base_occ_` 与 `hard_safety_occ_`，绝不穿墙/穿硬禁区；
+4. **3-DOF MPPI 20 圆盘平齐边界正方形（含前瞻 `spin_sweep` 衰减）查实时 ESDF 自拧平居中**；
+5. **门控 A**（穿洞暂停后台匹配写入防微跳）+ **单次测地膨胀乐观退出迟滞**（不再准备进洞且整车距真实 `TERRAIN_TUNNEL` 洞体 `≥ R_circ + 0.25 m` 持续确认后安全抬头，头顶回波保留作诊断监控；单洞超时 `15 s` 自动 `TUNNEL_RETREAT` 回退并仅封禁该单条隧道换路）。
 
 ---
 
