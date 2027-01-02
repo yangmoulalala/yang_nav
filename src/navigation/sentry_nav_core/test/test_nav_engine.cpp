@@ -1168,9 +1168,18 @@ TEST(NavEngineTest, EscapeStuckUsesFootprintClearanceAndRotatesAfterFailedAttemp
   }
   ASSERT_EQ(out1.nav_state, "ESCAPE_STUCK");
   const Eigen::Vector2f dir1 = Eigen::Vector2f(out1.vx_gimbal, out1.vy_gimbal).normalized();
-  const float spd1 = std::hypot(out1.vx_gimbal, out1.vy_gimbal);
+  const float tick0_spd1 = std::hypot(out1.vx_gimbal, out1.vy_gimbal);
+  // First tick respects physical slew-rate limit (4.0 m/s^2 * 0.02s = 0.08 m/s, zero 22 m/s^2 step spike)
+  EXPECT_NEAR(tick0_spd1, 0.08f, 0.02f);
   // Must pull out westward (-X) rather than jamming its NE corner diagonally (+Y) into the (3.30, 2.80) wall corner!
   EXPECT_LT(dir1.x(), -0.80f) << "First escape must pull back in -X, got dir=(" << dir1.x() << "," << dir1.y() << ")";
+  float spd1 = tick0_spd1;
+  for (int k = 0; k < 8; ++k) {
+    in.now_s += 0.02;
+    const NavStepOutput ramp = eng.step(in);
+    ASSERT_EQ(ramp.nav_state, "ESCAPE_STUCK");
+    spd1 = std::max(spd1, std::hypot(ramp.vx_gimbal, ramp.vy_gimbal));
+  }
   EXPECT_NEAR(spd1, 0.45f, 0.02f);
 
   // Keep robot physically pinned at the exact same spot until second ESCAPE_STUCK triggers
@@ -1185,7 +1194,13 @@ TEST(NavEngineTest, EscapeStuckUsesFootprintClearanceAndRotatesAfterFailedAttemp
   ASSERT_TRUE(left_first_escape);
   ASSERT_EQ(out2.nav_state, "ESCAPE_STUCK");
   const Eigen::Vector2f dir2 = Eigen::Vector2f(out2.vx_gimbal, out2.vy_gimbal).normalized();
-  const float spd2 = std::hypot(out2.vx_gimbal, out2.vy_gimbal);
+  float spd2 = std::hypot(out2.vx_gimbal, out2.vy_gimbal);
+  for (int k = 0; k < 10; ++k) {
+    in.now_s += 0.02;
+    const NavStepOutput ramp2 = eng.step(in);
+    if (ramp2.nav_state != "ESCAPE_STUCK") break;
+    spd2 = std::max(spd2, std::hypot(ramp2.vx_gimbal, ramp2.vy_gimbal));
+  }
   // Second escape must rotate away from the failed first direction and escalate speed!
   EXPECT_LT(dir1.dot(dir2), 0.77f) << "Failed escape direction must be rotated away! dir1=(" << dir1.x() << ","
                                    << dir1.y() << ") dir2=(" << dir2.x() << "," << dir2.y() << ")";
@@ -1316,6 +1331,8 @@ TEST(NavEngineTest, Rmuc222703Goal3HairpinTurnAndNarrowChuteEntryDoesNotTwistDia
 
   // Part B: +12cm Y drift at corridor mouth (15.85, 14.20) in SLOPE_ALIGN (prior to TUNNEL_DUCK):
   // Real walls sit at y=14.02 (south) and y=14.82 (north) while prior north wall sits at y=14.70.
+  // Target directly west through the north chute (12.80, 14.35) so parallel southern lane edits
+  // never mask north-chute SLOPE_ALIGN drift-override verification.
   NavEngine eng2;
   eng2.configure(cfg);
   ASSERT_TRUE(eng2.loadTerrainBin(terrain_bin, &err)) << err;
@@ -1325,7 +1342,7 @@ TEST(NavEngineTest, Rmuc222703Goal3HairpinTurnAndNarrowChuteEntryDoesNotTwistDia
   in2.T_odom_gimbal = pose2d(rx, ry, M_PI, z_r + 0.05f);
   in2.sensor_origin_in_gimbal = Eigen::Vector3f(0.056f, -0.164f, 0.137f);
   in2.has_goal = true;
-  in2.goal_xy = goal;
+  in2.goal_xy = Eigen::Vector2f(12.80f, 14.35f);
   in2.has_new_cloud = true;
   // Build drifted live walls (y=14.02 south, y=14.82 north along corridor x=13.4..15.32) in gimbal_nav frame (yaw=pi)
   for (float wx = 13.40f; wx <= 15.32f; wx += 0.02f) {
@@ -2359,6 +2376,13 @@ TEST(NavEngineTest, EscapeStuckMatchesResidualSpinFootprintAndChecksHardMinProgr
       if (esc_out.nav_state == "ESCAPE_STUCK") break;
     }
     ASSERT_EQ(esc_out.nav_state, "ESCAPE_STUCK");
+    // Tick 0 respects physical slew limit (-0.08 m/s southward), then ramps past -0.20 m/s within 4 ticks.
+    EXPECT_LT(esc_out.vy_gimbal, -0.05f);
+    for (int k = 0; k < 4; ++k) {
+      in.now_s += 0.02;
+      esc_out = eng.step(in);
+      ASSERT_EQ(esc_out.nav_state, "ESCAPE_STUCK");
+    }
     EXPECT_LT(esc_out.vy_gimbal, -0.2f)
         << "ESCAPE_STUCK must reject crossing through cliff where intermediate hard_min worsens and escape southward!";
 
@@ -3407,10 +3431,25 @@ TEST(NavEngineTest, EmergencyLockInsideTunnelPreservesTunnelDuckYawMode) {
   ASSERT_EQ(inside.passage_mode, PassageMode::TUNNEL_DUCK);
   ASSERT_EQ(inside.yaw_mode, YAW_TUNNEL_DUCK);
 
+  // Decision A3: first 0.30s actively brakes with explicit (0,0,0) + YAW_TUNNEL_DUCK (pause_tx_for_lock == false),
+  // then switches to pause_tx_for_lock == true while still preserving YAW_TUNNEL_DUCK!
   in.now_s = 1.02;
   in.emergency_locked = true;
+  const NavStepOutput braking = eng.step(in);
+  EXPECT_EQ(braking.nav_state, "EMERGENCY_LOCKED");
+  EXPECT_TRUE(braking.lock_braking_active);
+  EXPECT_FALSE(braking.pause_tx_for_lock);
+  EXPECT_EQ(braking.passage_mode, PassageMode::TUNNEL_DUCK);
+  EXPECT_EQ(braking.yaw_mode, YAW_TUNNEL_DUCK)
+      << "Emergency lock braking inside tunnel must NEVER revert yaw_mode to YAW_FREE_SPIN!";
+  EXPECT_FLOAT_EQ(braking.vx_gimbal, 0.0f);
+  EXPECT_FLOAT_EQ(braking.vy_gimbal, 0.0f);
+  EXPECT_FLOAT_EQ(braking.wr_radps, 0.0f);
+
+  in.now_s = 1.34;
   const NavStepOutput locked = eng.step(in);
   EXPECT_EQ(locked.nav_state, "EMERGENCY_LOCKED");
+  EXPECT_FALSE(locked.lock_braking_active);
   EXPECT_TRUE(locked.pause_tx_for_lock);
   EXPECT_EQ(locked.passage_mode, PassageMode::TUNNEL_DUCK);
   EXPECT_EQ(locked.yaw_mode, YAW_TUNNEL_DUCK)
@@ -3839,4 +3878,872 @@ TEST(NavEngineTest, RmucLongHairpinUturnNeverTruncatesIntoDeadEndAndStaysWithin5
   for (const auto& pt : res.path) max_x = std::max(max_x, pt.x());
   EXPECT_GT(max_x, 13.2f) << "Hairpin U-turn path must round east end of dividing wall (x > 13.2m)!";
   EXPECT_LT(ms, 15.0) << "560x300 RMUC hairpin U-turn plan exceeded budget: " << ms << "ms";
+}
+
+// 3D Traversable Static Surface Subtraction:
+// 1. Fortress 18-deg ramps + flat top + arched ground under 12cm XY drift + 5cm Z drift => ZERO false dyn_occ!
+// 2. Enemy robot standing ON TOP of the fortress AND a real physical wall are BOTH cleanly detected!
+TEST(NavEngineTest, Fortress3DSurfaceSubtractionZeroFalseObstaclesAndDetectsEnemyOnTop) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  cfg.costmap.normal_obs_z_max_m = 0.45f;
+  cfg.costmap.duck_obs_z_max_m = 0.21f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(200, 160, 0.05f, 0.0f, 0.0f);
+  // Build arched floor + square-pyramidal fortress centered at (5.0, 4.0):
+  //   - Flat top [4.4, 5.6] x [3.4, 4.6] at z = 0.45m
+  //   - Four 18-deg smooth ramps (width 1.0m) rising from z = 0.12m to 0.45m
+  auto trueFortressZ = [](float x, float y) -> float {
+    const float dx = std::max(0.0f, std::abs(x - 5.0f) - 0.60f);
+    const float dy = std::max(0.0f, std::abs(y - 4.0f) - 0.60f);
+    const float d = std::max(dx, dy);
+    if (d <= 0.0f) return 0.45f;
+    if (d < 1.0f) return 0.45f - 0.33f * d;
+    return 0.12f;
+  };
+  for (int r = 0; r < 160; ++r) {
+    const float y = (r + 0.5f) * 0.05f;
+    for (int c = 0; c < 200; ++c) {
+      const float x = (c + 0.5f) * 0.05f;
+      const float z = trueFortressZ(x, y);
+      const float dx = std::max(0.0f, std::abs(x - 5.0f) - 0.60f);
+      const float dy = std::max(0.0f, std::abs(y - 4.0f) - 0.60f);
+      const float d = std::max(dx, dy);
+      const TerrainLabel lab = (d > 0.0f && d < 1.0f) ? TERRAIN_SLOPE : TERRAIN_FLAT;
+      tg.setRect(x - 0.02f, y - 0.02f, x + 0.02f, y + 0.02f, lab, z, 1e6f, 0.0f);
+    }
+  }
+
+  // Robot stands near the west ramp foot at (2.8, 4.0), with +10cm XY localization drift & +5cm ZLIO Z bias!
+  const Eigen::Vector3f sensor_map(2.80f, 4.00f, 0.12f + 0.05f + 0.05f);
+  std::vector<Eigen::Vector3f> scan;
+  // Dense ground + fortress surface points shifted by +10cm X, +4cm Y, +5cm Z (simulating SLAM drift + Z bias!)
+  for (float x = 1.5f; x <= 6.8f; x += 0.08f) {
+    for (float y = 2.0f; y <= 6.0f; y += 0.08f) {
+      const float z_true = trueFortressZ(x, y);
+      const Eigen::Vector3f pm(x + 0.10f, y + 0.04f, z_true + 0.05f);
+      scan.push_back(pm - sensor_map);
+    }
+  }
+
+  const Eigen::Isometry3d T_og = pose2d(sensor_map.x(), sensor_map.y(), 0.0, sensor_map.z());
+  eng.costmap().update(1.0, Eigen::Isometry3d::Identity(), T_og, 0.0, scan, &tg, true, false, true);
+
+  // Verify ZERO false dynamic obstacles anywhere on the fortress ramps or flat top!
+  int false_fortress_cells = 0;
+  for (float x = 3.2f; x <= 6.8f; x += 0.05f) {
+    for (float y = 2.2f; y <= 5.8f; y += 0.05f) {
+      int c = 0, r = 0;
+      if (eng.costmap().worldToCell(x, y, c, r) && eng.costmap().isCellDynamicOccupied(c, r)) {
+        ++false_fortress_cells;
+      }
+    }
+  }
+  EXPECT_EQ(false_fortress_cells, 0) << "Fortress surface under 10cm XY + 5cm Z drift produced false dynamic obstacles!";
+
+  // Now inject an enemy robot standing ON TOP of the fortress at (5.0, 4.0), height 0.25m above fortress top (z=0.70m)
+  for (float dx = -0.10f; dx <= 0.10f; dx += 0.05f) {
+    for (float dy = -0.10f; dy <= 0.10f; dy += 0.05f) {
+      const Eigen::Vector3f enemy_pm(5.0f + dx, 4.0f + dy, 0.45f + 0.25f + 0.05f);
+      scan.push_back(enemy_pm - sensor_map);
+    }
+  }
+  eng.costmap().update(1.1, Eigen::Isometry3d::Identity(), T_og, 0.0, scan, &tg, true, false, true);
+  int ec = 0, er = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(5.0f, 4.0f, ec, er));
+  EXPECT_TRUE(eng.costmap().isCellDynamicOccupied(ec, er))
+      << "Enemy robot standing on top of the fortress MUST be detected!";
+}
+
+// Explicit TERRAIN_HARD_FORBIDDEN (steps, cliffs, wave roads, rule zones) is NEVER cleared by LiDAR rays,
+// while physical TERRAIN_OBSTACLE walls ARE cleared when penetrated by 3D obstacle-band rays!
+TEST(NavEngineTest, HardForbiddenNeverRayClearedWhilePhysicalWallClears) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  cfg.costmap.normal_obs_z_max_m = 0.45f;
+  cfg.costmap.allow_free_prior_ray_clear = true;
+  cfg.costmap.prior_clear_confirm_s = 0.20f;
+  cfg.costmap.prior_clear_hold_s = 4.0f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(200, 160, 0.05f, 0.0f, 0.0f);
+  // (A) Physical moved wall box: TERRAIN_OBSTACLE at z=0.45m -> MUST clear on sustained ray penetration
+  tg.setRect(3.20f, 4.80f, 3.80f, 5.40f, TERRAIN_OBSTACLE, 0.45f, 0.0f, 0.0f);
+  // (B) Hard-forbidden step/wave zone: TERRAIN_HARD_FORBIDDEN at z=0.22m -> NEVER cleared even with elevated z!
+  tg.setRect(3.20f, 2.60f, 3.80f, 3.20f, TERRAIN_HARD_FORBIDDEN, 0.22f, 0.0f, 0.0f);
+
+  double t = 1.0;
+  for (int i = 0; i < 6; ++i) {
+    t += 0.08;
+    NavStepInput in;
+    in.now_s = t;
+    in.T_odom_gimbal = pose2d(2.0, 4.0, 0.0, 0.05);
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(6.0f, 4.0f);
+    in.has_new_cloud = true;
+    // Shoot obstacle-band rays (z=0.14m -> dz=0.09m) from (2.0, 4.0) out to x=5.8, y in [1.0, 7.0]
+    // so rays cleanly penetrate BOTH Box (A) at (3.50, 5.10) and Hard-Forbidden (B) at (3.50, 2.90)
+    for (float y = 1.0f; y <= 7.0f; y += 0.08f) {
+      in.cloud_in_gimbal.emplace_back(3.8f, y - 4.0f, 0.09f);
+    }
+    eng.step(in);
+  }
+
+  int ca = 0, ra = 0, cb = 0, rb = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(3.50f, 5.10f, ca, ra));
+  ASSERT_TRUE(eng.costmap().worldToCell(3.50f, 2.90f, cb, rb));
+  EXPECT_FALSE(eng.costmap().isCellOccupied(ca, ra, false))
+      << "Physical TERRAIN_OBSTACLE penetrated by rays must clear for MPPI!";
+  EXPECT_FALSE(eng.costmap().isCellStaticBaseOccupied(ca, ra))
+      << "Physical TERRAIN_OBSTACLE penetrated by rays must clear for global A*!";
+  EXPECT_TRUE(eng.costmap().isCellHardSafetyOccupied(cb, rb))
+      << "TERRAIN_HARD_FORBIDDEN must be in hard_safety_occ_!";
+  EXPECT_TRUE(eng.costmap().isCellOccupied(cb, rb, false))
+      << "TERRAIN_HARD_FORBIDDEN must NEVER be cleared by rays!";
+  EXPECT_TRUE(eng.costmap().isCellStaticBaseOccupied(cb, rb))
+      << "TERRAIN_HARD_FORBIDDEN must NEVER be cleared for global A*!";
+}
+
+// Climbing a fortress ramp enforces SLOPE_ALIGN (yaw_mode=1); holding goal on top of the flat fortress
+// center immediately resumes FREE_CRUISE (yaw_mode=0) so the sentry spins freely!
+TEST(NavEngineTest, FortressHoldingResumesFreeSpinWhileRampStaysAligned) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.slope_exit_hysteresis_m = 0.35f;
+  cfg.slope_exit_confirm_s = 0.50f;
+  eng.configure(cfg);
+
+  auto& tg = eng.terrain();
+  tg.createSynthetic(200, 160, 0.05f, 0.0f, 0.0f);
+  // Fortress west ramp [3.5, 4.4] x [3.0, 5.0] -> flat center [4.4, 5.6] x [3.0, 5.0]
+  tg.setRect(3.5f, 3.0f, 4.4f, 5.0f, TERRAIN_SLOPE, 0.25f, 1e6f, 0.0f);
+  tg.setRect(4.4f, 3.0f, 5.6f, 5.0f, TERRAIN_FLAT, 0.45f, 1e6f, 0.0f);
+
+  // 1. On the ramp heading to fortress center (4.65, 4.0) -> must be SLOPE_ALIGN (yaw_mode=1)
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(4.0, 4.0, 0.0, 0.30);
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(4.65f, 4.0f);
+  in.has_new_cloud = false;
+  const NavStepOutput on_ramp = eng.step(in);
+  EXPECT_EQ(on_ramp.passage_mode, PassageMode::SLOPE_ALIGN);
+  EXPECT_EQ(on_ramp.yaw_mode, YAW_NAV_WR);
+
+  // 2. Arrive at flat center (4.65, 4.0) — still only 0.25m (< slope_exit_hysteresis_m=0.35m) from ramp edge!
+  //    Holding goal on TERRAIN_FLAT must immediately resume FREE_CRUISE (yaw_mode=0)!
+  in.now_s = 1.02;
+  in.T_odom_gimbal = pose2d(4.65, 4.0, 0.0, 0.50);
+  const NavStepOutput hold_top = eng.step(in);
+  EXPECT_EQ(hold_top.nav_state, "HOLDING_GOAL");
+  EXPECT_EQ(hold_top.passage_mode, PassageMode::FREE_CRUISE);
+  EXPECT_EQ(hold_top.yaw_mode, YAW_FREE_SPIN);
+}
+
+// No-prior mode 2.5D coarse slope filter: smooth 18-deg ramp connected to robot floor is NOT flagged
+// as an obstacle, while a vertical box on the floor IS flagged!
+TEST(NavEngineTest, NoPriorSmoothRampNotFlaggedWhileVerticalBoxDetected) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.use_prior_terrain_map = false;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  cfg.costmap.normal_obs_z_max_m = 0.45f;
+  eng.configure(cfg);
+
+  const Eigen::Vector3f sensor(2.0f, 4.0f, 0.05f);
+  std::vector<Eigen::Vector3f> scan;
+  // Flat floor x in [1.0, 3.0], y in [2.5, 5.5] at z = 0.00m
+  for (float x = 1.0f; x <= 3.0f; x += 0.06f) {
+    for (float y = 2.5f; y <= 5.5f; y += 0.06f) {
+      scan.push_back(Eigen::Vector3f(x, y, 0.0f) - sensor);
+    }
+  }
+  // Smooth 18-deg ramp x in [3.0, 4.2], y in [3.2, 4.8] rising z = 0.00 -> 0.39m
+  for (float x = 3.05f; x <= 4.2f; x += 0.06f) {
+    const float z = 0.325f * (x - 3.0f);
+    for (float y = 3.2f; y <= 4.8f; y += 0.06f) {
+      scan.push_back(Eigen::Vector3f(x, y, z) - sensor);
+    }
+  }
+  // Vertical obstacle box at x in [2.6, 2.9], y in [2.6, 2.9], z = 0.00..0.32m
+  for (float x = 2.6f; x <= 2.9f; x += 0.05f) {
+    for (float y = 2.6f; y <= 2.9f; y += 0.05f) {
+      for (float z = 0.10f; z <= 0.32f; z += 0.05f) {
+        scan.push_back(Eigen::Vector3f(x, y, z) - sensor);
+      }
+    }
+  }
+
+  const Eigen::Isometry3d T_og = pose2d(sensor.x(), sensor.y(), 0.0, sensor.z());
+  eng.costmap().update(1.0, Eigen::Isometry3d::Identity(), T_og, 0.0, scan, nullptr, false, false, true);
+
+  int rc = 0, rr = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(3.75f, 4.0f, rc, rr));
+  EXPECT_FALSE(eng.costmap().isCellDynamicOccupied(rc, rr))
+      << "Smooth 18-deg ramp in no-prior mode must NOT be flagged as an obstacle!";
+
+  int bc = 0, br = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(2.75f, 2.75f, bc, br));
+  EXPECT_TRUE(eng.costmap().isCellDynamicOccupied(bc, br))
+      << "Vertical box on floor in no-prior mode MUST be detected as an obstacle!";
+}
+
+// Open-space stationary startup with static-friction deadband (vel_map stays 0):
+// MPPI command must ramp cleanly above 0.45 m/s within 4 ticks (never trapped at 0.20 m/s!).
+TEST(NavEngineTest, MppiOpenSpaceStartupBreaksStaticFrictionDeadband) {
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 8.0f;
+  cfg.costmap.arena_length_m = 10.0f;
+  cfg.costmap.arena_width_m = 8.0f;
+  eng.configure(cfg);
+  eng.terrain().createSynthetic(200, 160, 0.05f, 0.0f, 0.0f);
+
+  NavStepInput in;
+  in.T_odom_gimbal = pose2d(2.0, 4.0, 0.0, 0.05);
+  in.vel_map = Eigen::Vector2f::Zero();  // Chassis held by static friction
+  in.has_goal = true;
+  in.goal_xy = Eigen::Vector2f(7.5f, 4.0f);
+  in.has_new_cloud = false;
+
+  float peak_vx = 0.0f;
+  for (int i = 0; i < 6; ++i) {
+    in.now_s = 1.0 + i * 0.02;
+    const NavStepOutput out = eng.step(in);
+    peak_vx = std::max(peak_vx, out.vx_gimbal);
+  }
+  EXPECT_GT(peak_vx, 0.50f) << "Open-space startup trapped in 0.20 m/s static-friction deadband!";
+  EXPECT_LE(peak_vx, 0.95f) << "Startup lead cap should stay bounded below runaway windup!";
+}
+
+// Regression (B1 + B14): RMUC2027_V1.1.0_terrain full-arena reachability into notorious Red NW / Blue SE
+// pockets + single-pixel CAD seam pothole healing.
+TEST(NavEngineTest, RmucV110FullArenaPocketsCompleteAndPotholesHealed) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.1.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC V1.1.0 terrain.bin not present at " << terrain_bin;
+  }
+  TerrainGrid tg;
+  std::string err;
+  ASSERT_TRUE(tg.loadBin(terrain_bin, &err)) << err;
+
+  // B14: The 3 isolated 2.5cm CAD triangle-seam potholes on FLAT decks must be healed on loadBin
+  EXPECT_GT(tg.groundZAt(15.713f, 2.388f), 0.35f);
+  EXPECT_GT(tg.groundZAt(16.213f, 3.138f), 0.35f);
+  EXPECT_GT(tg.groundZAt(10.988f, 10.638f), 0.35f);
+
+  CostmapConfig ccfg;
+  ccfg.arena_length_m = 28.2f;
+  ccfg.arena_width_m = 15.2f;
+  ccfg.gimbal_height_m = 0.05f;
+  LocalCostmap cm;
+  cm.configure(ccfg);
+  cm.update(0.0, Eigen::Isometry3d::Identity(), Eigen::Isometry3d::Identity(), 0.0, {}, &tg, true, false, false);
+
+  AlwaysPlanAStar planner;
+  const std::vector<std::pair<Eigen::Vector2f, Eigen::Vector2f>> hard_pairs = {
+      {{1.8f, 1.5f}, {6.2f, 12.1f}},
+      {{24.5f, 12.0f}, {6.2f, 12.1f}},
+      {{2.5f, 3.0f}, {22.6f, 2.3f}},
+      {{15.0f, 13.3f}, {21.8f, 1.5f}},
+      {{22.6f, 2.3f}, {5.6f, 12.3f}},
+  };
+  for (const auto& [s, g] : hard_pairs) {
+    planner.resetRerouteState();
+    const PlanResult r = planner.plan(s, g, cm, 1.0, &tg);
+    EXPECT_TRUE(r.reached_goal) << "Pair (" << s.x() << "," << s.y() << ")->(" << g.x() << "," << g.y() << ") truncated!";
+    EXPECT_EQ(r.status, "OK");
+    ASSERT_FALSE(r.path.empty());
+    EXPECT_LT((r.path.back() - g).norm(), 0.25f);
+    for (const auto& pt : r.path) {
+      int c = 0, row = 0;
+      if (cm.worldToCell(pt.x(), pt.y(), c, row)) {
+        EXPECT_FALSE(cm.isCellHardSafetyOccupied(c, row));
+      }
+    }
+  }
+}
+
+// Regression (B18): RMUC V1.1.0 parallel tunnels T5/T6 geodesic isolation — exiting T5 into adjacent lane
+// (15.10, 13.36) stands up cleanly (zero cross-wall double-dilation lock), and banning T5 never taints T6.
+TEST(NavEngineTest, RmucV110ParallelTunnelsT5T6GeodesicIsolation) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.1.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC V1.1.0 terrain.bin not present at " << terrain_bin;
+  }
+  TerrainGrid tg;
+  std::string err;
+  ASSERT_TRUE(tg.loadBin(terrain_bin, &err)) << err;
+  tg.rebuildTunnelTrigger(1.0f);
+  tg.rebuildTunnelDuck(0.45f);
+
+  // T5 exit at (15.10, 13.36) is 1.91m past T5 lintel and across the 0.175m dividing wall from T6!
+  EXPECT_FALSE(tg.inTunnelDuck(15.10f, 13.36f));
+  EXPECT_TRUE(tg.bodyCompletelyOutsideTunnel(15.10f, 13.36f, 0.67f));
+  // Even directly opposite T6 across the dividing wall on T5's east lane (14.10, 13.33), geodesic distance
+  // from T5 is ~0.91m > 0.67m and MUST NOT bleed across the 0.175m wall from T6!
+  EXPECT_GT(tg.tunnelGeoDistance(14.10f, 13.33f), 0.70f);
+  EXPECT_TRUE(tg.bodyCompletelyOutsideTunnel(14.10f, 13.33f, 0.67f));
+
+  // Banning T5 component must NOT stamp cells inside T6's passable lane (13.98, 14.30)
+  std::vector<Eigen::Vector2f> t5_pts;
+  ASSERT_TRUE(tg.collectTunnelComponentPoints(13.02f, 13.33f, 1.0f, 0.45f, t5_pts));
+  ASSERT_FALSE(t5_pts.empty());
+  for (const auto& pt : t5_pts) {
+    EXPECT_FALSE(pt.x() > 13.75f && pt.x() < 14.20f && pt.y() > 13.90f && pt.y() < 14.70f)
+        << "T5 component ban bled across dividing wall into T6 at (" << pt.x() << "," << pt.y() << ")!";
+  }
+}
+
+// Regression (B2 + B7 + B10 + B12): 0.80m flat chute standstill breakaway, near-wall 3-DOF arrival,
+// OOB goal projection to HOLDING_GOAL, and global fold-actuator failure banning all tunnels.
+TEST(NavEngineTest, CompetitionArchitectureChuteBreakawayNearWallOobAndGlobalFoldFail) {
+  // 1. 0.80m flat chute standstill breakaway (start_cl <= 0.103m < 0.12m) -> must break 0.20 m/s lock!
+  {
+    NavEngine eng;
+    NavEngineConfig cfg;
+    cfg.arena_length_m = 10.0f;
+    cfg.arena_width_m = 6.0f;
+    cfg.costmap.arena_length_m = 10.0f;
+    cfg.costmap.arena_width_m = 6.0f;
+    eng.configure(cfg);
+    eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+    eng.terrain().setRect(3.0f, 0.0f, 7.0f, 2.60f, TERRAIN_OBSTACLE);
+    eng.terrain().setRect(3.0f, 3.40f, 7.0f, 6.0f, TERRAIN_OBSTACLE);
+    eng.terrain().setRect(4.5f, 2.60f, 5.5f, 3.40f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+    eng.terrain().rebuildTunnelTrigger(1.0f);
+    eng.terrain().rebuildTunnelDuck(0.45f);
+
+    NavStepInput in;
+    in.T_odom_gimbal = pose2d(3.8, 3.0, 0.0);
+    in.vel_map = Eigen::Vector2f::Zero();
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(8.5f, 3.0f);
+    in.has_fold_state = true;
+    in.fold_state = FOLD_FOLDED;
+    in.has_new_cloud = false;
+    float peak_vx = 0.0f;
+    for (int i = 0; i < 15; ++i) {
+      in.now_s = 1.0 + i * 0.02;
+      const NavStepOutput out = eng.step(in);
+      peak_vx = std::max(peak_vx, out.vx_gimbal);
+    }
+    EXPECT_GT(peak_vx, 0.90f) << "0.80m flat chute standstill deadlocked below 0.90 m/s!";
+  }
+
+  // 2. OOB goal (-4, -4) projects cleanly to legal arena boundary and reaches HOLDING_GOAL without ESCAPE_STUCK
+  {
+    NavEngine eng;
+    NavEngineConfig cfg;
+    cfg.arena_length_m = 10.0f;
+    cfg.arena_width_m = 6.0f;
+    cfg.costmap.arena_length_m = 10.0f;
+    cfg.costmap.arena_width_m = 6.0f;
+    eng.configure(cfg);
+    eng.terrain().createSynthetic(200, 120, 0.05f, 0.0f, 0.0f);
+
+    Eigen::Vector2f pos(2.0f, 2.0f);
+    Eigen::Vector2f vel(0.0f, 0.0f);
+    NavStepInput in;
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(-4.0f, -4.0f);
+    in.has_new_cloud = false;
+    bool held = false;
+    for (int i = 0; i < 300; ++i) {
+      in.now_s = 1.0 + i * 0.02;
+      in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0);
+      in.vel_map = vel;
+      const NavStepOutput out = eng.step(in);
+      EXPECT_TRUE(out.plan.hard_safety_projected);
+      EXPECT_FALSE(out.plan.goal_in_obstacle);
+      if (out.nav_state == "HOLDING_GOAL") {
+        held = true;
+        break;
+      }
+      vel = Eigen::Vector2f(out.vx_gimbal, out.vy_gimbal);
+      pos += vel * 0.02f;
+    }
+    EXPECT_TRUE(held) << "OOB goal (-4,-4) must project to legal boundary and settle in HOLDING_GOAL!";
+  }
+
+  // 3. Global fold-actuator degradation: WAITING_FOLD stuck in FOLDING for >= fold_wait_timeout_s (3.5s)
+  //    globally degrades fold capability, bans ALL tunnels, and switches to open bypass route!
+  {
+    NavEngine eng;
+    NavEngineConfig cfg;
+    cfg.arena_length_m = 12.0f;
+    cfg.arena_width_m = 8.0f;
+    cfg.costmap.arena_length_m = 12.0f;
+    cfg.costmap.arena_width_m = 8.0f;
+    cfg.require_fold_feedback = true;
+    cfg.fold_wait_timeout_s = 2.0f;
+    eng.configure(cfg);
+    eng.terrain().createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);
+    // Dividing wall at x in [5.5, 6.5] with tunnel at y in [3.6, 4.4] and open bypass at y in [6.2, 7.6]
+    eng.terrain().setRect(5.5f, 0.0f, 6.5f, 3.6f, TERRAIN_OBSTACLE);
+    eng.terrain().setRect(5.5f, 4.4f, 6.5f, 6.2f, TERRAIN_OBSTACLE);
+    eng.terrain().setRect(5.5f, 3.6f, 6.5f, 4.4f, TERRAIN_TUNNEL, 0.0f, 0.25f, 0.0f);
+    eng.terrain().rebuildTunnelTrigger(1.0f);
+    eng.terrain().rebuildTunnelDuck(0.45f);
+
+    NavStepInput in;
+    in.T_odom_gimbal = pose2d(4.85, 4.0, 0.0);  // Inside WAITING_FOLD gate standoff
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(9.0f, 4.0f);
+    in.has_fold_state = true;
+    in.fold_state = FOLD_FOLDING;  // Jammed folding!
+    in.has_new_cloud = false;
+    bool degraded = false;
+    bool exited_duck = false;
+    for (int i = 0; i < 160; ++i) {
+      in.now_s = 1.0 + i * 0.02;
+      const NavStepOutput out = eng.step(in);
+      if (out.fold_capability_degraded) {
+        degraded = true;
+        if (out.passage_mode != PassageMode::TUNNEL_DUCK) {
+          exited_duck = true;
+          break;
+        }
+      }
+    }
+    EXPECT_TRUE(degraded) << "Jammed FOLDING must trigger fold_capability_degraded after fold_wait_timeout_s!";
+    EXPECT_TRUE(exited_duck) << "After global fold degradation outside lintel, must exit TUNNEL_DUCK and bypass!";
+  }
+}
+
+// Regression (B2 DOB + B9 streaming):
+// 1. Real 20-deg RMUC Red Fortress ramp under 3.35 m/s^2 gravity drag: DOB MPPI must break the receding-horizon
+//    equilibrium near d = 0.8-1.0m and climb all the way onto the flat fortress top (6.30, 7.60) in HOLDING_GOAL!
+// 2. 10Hz streaming Figure-8 target updates (delta ~ 0.12m < 0.60m): preserving warm_u_ & momentum tracks tightly!
+TEST(NavEngineTest, SlopeDisturbanceObserverClimbs20DegFortressAndTracks10HzFigure8) {
+  // 1. Closed-loop 20-deg gravity ramp climb on real RMUC V1.1.0 Red Fortress
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.1.0_terrain/terrain.bin";
+  if (std::filesystem::exists(terrain_bin)) {
+    NavEngine eng;
+    NavEngineConfig cfg;
+    cfg.arena_length_m = 28.2f;
+    cfg.arena_width_m = 15.2f;
+    cfg.costmap.arena_length_m = 28.2f;
+    cfg.costmap.arena_width_m = 15.2f;
+    cfg.costmap.gimbal_height_m = 0.05f;
+    eng.configure(cfg);
+    std::string err;
+    ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+    // Start at west ramp base (4.60, 7.60), climb uphill (+X) onto fortress center (6.30, 7.60)
+    Eigen::Vector2f pos(4.60f, 7.60f);
+    Eigen::Vector2f vel(0.0f, 0.0f);
+    float yaw_base = 0.0f;
+    bool reached_top = false;
+    NavStepInput in;
+    in.has_goal = true;
+    in.goal_xy = Eigen::Vector2f(6.30f, 7.60f);
+    in.has_new_cloud = false;
+    constexpr float kDt = 0.02f;
+    for (int i = 0; i < 400; ++i) {
+      in.now_s = 1.0 + i * kDt;
+      in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0, eng.terrain().groundZAt(pos.x(), pos.y()) + 0.05f);
+      in.yaw_enc_rad = -yaw_base;
+      in.vel_map = vel;
+      const NavStepOutput out = eng.step(in);
+      if (out.nav_state == "HOLDING_GOAL" && (pos - in.goal_xy).norm() <= 0.16f) {
+        reached_top = true;
+        break;
+      }
+      // Realistic wheel-PID + 20-deg ramp gravity drag model (when on TERRAIN_SLOPE, steady-state
+      // gravity eats ~0.55 m/s of velocity command along -X!)
+      const Eigen::Vector2f u_cmd(out.vx_gimbal, out.vy_gimbal);
+      const bool on_ramp = (eng.terrain().labelAt(pos.x(), pos.y()) == TERRAIN_SLOPE);
+      const Eigen::Vector2f grav_drag = on_ramp ? Eigen::Vector2f(-0.55f, 0.0f) : Eigen::Vector2f::Zero();
+      const Eigen::Vector2f v_target = u_cmd + grav_drag;
+      vel += std::clamp(kDt / 0.10f, 0.0f, 1.0f) * (v_target - vel);
+      pos += vel * kDt;
+      yaw_base += out.wr_radps * kDt;
+    }
+    EXPECT_TRUE(reached_top) << "DOB MPPI stalled on 20-deg Red Fortress ramp at (" << pos.x() << "," << pos.y()
+                             << ") d=" << (pos - in.goal_xy).norm();
+  }
+
+  // 2. 10Hz streaming Figure-8 tracking (preserving warm_u_ & momentum)
+  {
+    NavEngine eng;
+    NavEngineConfig cfg;
+    cfg.arena_length_m = 10.0f;
+    cfg.arena_width_m = 10.0f;
+    cfg.costmap.arena_length_m = 10.0f;
+    cfg.costmap.arena_width_m = 10.0f;
+    eng.configure(cfg);
+    eng.terrain().createSynthetic(200, 200, 0.05f, 0.0f, 0.0f);
+
+    Eigen::Vector2f pos(5.0f, 5.0f);
+    Eigen::Vector2f vel(0.0f, 0.0f);
+    NavStepInput in;
+    in.has_goal = true;
+    in.has_new_cloud = false;
+    double err_sum = 0.0;
+    int err_cnt = 0;
+    constexpr float kDt = 0.02f;
+    for (int i = 0; i < 400; ++i) {
+      const float tau = i * kDt;
+      // Update goal at 10Hz (every 5 ticks)
+      const float tau_q = std::floor(tau * 10.0f) * 0.1f;
+      in.goal_xy = Eigen::Vector2f(5.0f + 1.2f * std::sin(0.6f * tau_q), 5.0f + 1.0f * std::sin(1.2f * tau_q));
+      in.now_s = 1.0 + tau;
+      in.T_odom_gimbal = pose2d(pos.x(), pos.y(), 0.0);
+      in.vel_map = vel;
+      const NavStepOutput out = eng.step(in);
+      const Eigen::Vector2f u_cmd(out.vx_gimbal, out.vy_gimbal);
+      vel += 0.25f * (u_cmd - vel);
+      pos += vel * kDt;
+      if (tau >= 1.5f) {
+        err_sum += (pos - in.goal_xy).norm();
+        ++err_cnt;
+      }
+    }
+    const double mean_err = err_sum / std::max(1, err_cnt);
+    EXPECT_LT(mean_err, 0.70) << "10Hz streaming Figure-8 tracking lag too high: " << mean_err << "m";
+  }
+}
+
+// RC1: CostView::cellCost(d, aligned) must be strictly C^0 continuous & monotonically non-increasing
+// across d in [0.0, 2.0] for both aligned and open curves, and aligned_corridor_mask must cover
+// slope_3 / slope_30 / tunnel_5 chutes while NOT flagging open-field single walls.
+TEST(NavEngineTest, CostViewCellCostStrictlyMonotonicForAlignedAndOpen) {
+  // 1. Curve continuity, monotonicity, and target bands for aligned=true & aligned=false
+  {
+    LocalCostmap cm;
+    CostmapConfig cfg;
+    cfg.arena_length_m = 10.0f;
+    cfg.arena_width_m = 8.0f;
+    cm.configure(cfg);
+    const auto cv = cm.makeCostView(/*ignore_dynamic=*/false);
+
+    for (bool aligned : {true, false}) {
+      float prev_c = cv.cellCost(0.0f, aligned);
+      for (int i = 1; i <= 2000; ++i) {
+        const float d = static_cast<float>(i) * 0.001f;
+        const float c = cv.cellCost(d, aligned);
+        EXPECT_LE(c, prev_c + 1e-5f) << "Non-monotonic cellCost at d=" << d << " aligned=" << aligned;
+        // Steepest linear pinch slope is 120 / 0.297 = 404/m -> 0.404 per 0.001m step; any cliff jumps >> 0.5
+        EXPECT_LT(prev_c - c, 0.50f) << "Discontinuity/cliff in cellCost near d=" << d << " aligned=" << aligned;
+        prev_c = c;
+      }
+      EXPECT_NEAR(cv.cellCost(2.0f, aligned), 1.0f, 1e-5f);
+    }
+
+    for (int i = 0; i <= 200; ++i) {
+      const float d = static_cast<float>(i) * 0.01f;
+      EXPECT_LE(cv.cellCost(d, true), cv.cellCost(d, false) + 1e-5f)
+          << "Aligned cost should never exceed open cost at d=" << d;
+    }
+    // Aligned narrow-chute band (esdf = 0.35-0.42m): ~1.5-2.5 / m (not 17-29 / m!)
+    EXPECT_GE(cv.cellCost(0.42f, true), 1.4f);
+    EXPECT_LE(cv.cellCost(0.35f, true), 2.5f);
+    EXPECT_NEAR(cv.cellCost(0.375f, true), 1.91f, 0.15f);
+    // Open-field balanced SpinBand: keeps wall margin >= 0.50m while avoiding 17-29 / m cliff
+    EXPECT_GT(cv.cellCost(0.50f, false), 1.8f);
+    EXPECT_LT(cv.cellCost(0.375f, false), 5.0f);
+  }
+
+  // 2. Synthetic open room with a single south wall + a 0.85m two-sided narrow chute
+  {
+    TerrainGrid tg;
+    tg.createSynthetic(240, 160, 0.05f, 0.0f, 0.0f);  // 12m x 8m
+    tg.setRect(0.0f, 0.0f, 12.0f, 0.25f, TERRAIN_OBSTACLE);   // open-field single south wall
+    // 0.85m narrow chute at x in [5.0, 7.0], y in [4.0, 4.85]
+    tg.setRect(5.0f, 3.4f, 7.0f, 4.00f, TERRAIN_OBSTACLE);
+    tg.setRect(5.0f, 4.85f, 7.0f, 5.45f, TERRAIN_OBSTACLE);
+
+    LocalCostmap cm;
+    CostmapConfig cfg;
+    cfg.arena_length_m = 12.0f;
+    cfg.arena_width_m = 8.0f;
+    cm.configure(cfg);
+    cm.update(0.0, Eigen::Isometry3d::Identity(), pose2d(2.0, 2.0, 0.0), 0.0, {}, &tg, true, false, false);
+
+    int c = 0, r = 0;
+    // Open-field single wall (no opposite wall within 1.2m): MUST NOT be marked aligned
+    ASSERT_TRUE(cm.worldToCell(6.0f, 0.60f, c, r));
+    EXPECT_FALSE(cm.isCellAlignedCorridor(c, r)) << "Open-field single wall must NOT be in aligned_corridor_mask!";
+    ASSERT_TRUE(cm.worldToCell(6.0f, 0.45f, c, r));
+    EXPECT_FALSE(cm.isCellAlignedCorridor(c, r)) << "Open-field single wall edge must NOT be in aligned_corridor_mask!";
+
+    // Two-sided 0.85m narrow chute (center and edge): MUST be marked aligned
+    ASSERT_TRUE(cm.worldToCell(6.0f, 4.42f, c, r));
+    EXPECT_TRUE(cm.isCellAlignedCorridor(c, r)) << "Static 0.85m narrow chute center must be in aligned_corridor_mask!";
+    ASSERT_TRUE(cm.worldToCell(6.0f, 4.12f, c, r));
+    EXPECT_TRUE(cm.isCellAlignedCorridor(c, r)) << "Static 0.85m narrow chute wall-graze band must be in aligned_corridor_mask!";
+  }
+
+  // 3. Real RMUC V1.1.0 terrain: slope_3, slope_30, and tunnel_5 chutes covered; open-arena wall excluded
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.1.0_terrain/terrain.bin";
+  if (std::filesystem::exists(terrain_bin)) {
+    TerrainGrid tg;
+    std::string err;
+    ASSERT_TRUE(tg.loadBin(terrain_bin, &err)) << err;
+    tg.rebuildTunnelTrigger(1.0f);
+    tg.rebuildTunnelDuck(0.45f);
+
+    LocalCostmap cm;
+    CostmapConfig ccfg;
+    ccfg.arena_length_m = 28.2f;
+    ccfg.arena_width_m = 15.2f;
+    ccfg.gimbal_height_m = 0.05f;
+    cm.configure(ccfg);
+    cm.update(0.0, Eigen::Isometry3d::Identity(), pose2d(14.0, 7.5, 0.0), 0.0, {}, &tg, true, false, false);
+
+    const std::vector<std::pair<const char*, Eigen::Vector2f>> must_be_aligned = {
+        {"slope_3 west (tgeo>1m)", {13.50f, 1.40f}},
+        {"slope_3 mid", {13.76f, 1.40f}},
+        {"slope_30 east (tgeo>1m)", {14.50f, 13.33f}},
+        {"tunnel_5 narrow lane", {12.20f, 13.33f}},
+        {"tunnel_6 west chute (tgeo>2.5m)", {11.30f, 14.30f}},
+        {"tunnel_1 east chute (tgeo>1.3m)", {15.50f, 0.44f}},
+    };
+    for (const auto& [name, pt] : must_be_aligned) {
+      int c = 0, r = 0;
+      ASSERT_TRUE(cm.worldToCell(pt.x(), pt.y(), c, r)) << name;
+      EXPECT_TRUE(cm.isCellAlignedCorridor(c, r))
+          << name << " at (" << pt.x() << "," << pt.y() << ") must be in aligned_corridor_mask!";
+      EXPECT_LT(cm.cellTraversalCost(c, r, true), 3.0f)
+          << name << " aligned cost must stay low (<3.0/m), not 17-29/m!";
+    }
+
+    // Open-arena single wall (north wall at y=13.80 facing wide open arena south at (11.30, 13.33))
+    // and open mid-arena (6.0, 4.5) must stay !aligned (two-sided check rejects single walls!).
+    int c_open = 0, r_open = 0;
+    ASSERT_TRUE(cm.worldToCell(11.30f, 13.33f, c_open, r_open));
+    EXPECT_FALSE(cm.isCellAlignedCorridor(c_open, r_open))
+        << "Single wall facing open arena at (11.30, 13.33) must NOT be over-classified as aligned corridor!";
+    ASSERT_TRUE(cm.worldToCell(6.0f, 4.5f, c_open, r_open));
+    EXPECT_FALSE(cm.isCellAlignedCorridor(c_open, r_open));
+  }
+}
+
+// RC1 + RC2 + RC3 + RC4 regression for real RMUC G#13:
+// (16.471, 0.407) -> (16.959, 1.417) in SE elevated lane must:
+// 1. Keep SE y=1.0 drop wall 100% hard-safety sealed and take the ~10m short route (T1 -> S3 -> T2) on clean static;
+// 2. Stay on the ~10m route with status=OK (NO detour, NO false GOAL_IN_OBSTACLE_RAM) under 8-10cm wall grazes;
+// 3. Detour cleanly around a genuine center-tunnel obstacle blocking tunnel_2, and recover back to ~10m promptly
+//    once the transient blocker clears (no 10s-16s irreversible detour lock-in!).
+TEST(NavEngineTest, G13_SE_ElevatedLaneUsesShortRouteEvenWithWallGrazesAndRecoversFromTransientBlock) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.1.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << terrain_bin;
+  }
+
+  auto pathLength = [](const std::vector<Eigen::Vector2f>& p) -> float {
+    float len = 0.0f;
+    for (size_t i = 0; i + 1 < p.size(); ++i) len += (p[i + 1] - p[i]).norm();
+    return len;
+  };
+
+  NavEngine eng;
+  NavEngineConfig cfg;
+  cfg.arena_length_m = 28.2f;
+  cfg.arena_width_m = 15.2f;
+  cfg.costmap.arena_length_m = 28.2f;
+  cfg.costmap.arena_width_m = 15.2f;
+  cfg.costmap.gimbal_height_m = 0.05f;
+  cfg.costmap.normal_obs_z_max_m = 0.45f;
+  cfg.costmap.duck_obs_z_max_m = 0.21f;
+  cfg.costmap.obstacle_ttl_s = 0.8f;
+  eng.configure(cfg);
+  std::string err;
+  ASSERT_TRUE(eng.loadTerrainBin(terrain_bin, &err)) << err;
+
+  const Eigen::Vector2f start_xy(16.471f, 0.407f);
+  const Eigen::Vector2f goal_xy(16.959f, 1.417f);
+  const float z_start = eng.terrain().groundZAt(start_xy.x(), start_xy.y(), 0.318f);
+
+  // 1. Clean static map -> ~10m route via T1 -> S3 -> T2, zero hard-safety crossings
+  NavStepInput in;
+  in.now_s = 1.0;
+  in.T_odom_gimbal = pose2d(start_xy.x(), start_xy.y(), 0.0, z_start + 0.05f);
+  in.has_goal = true;
+  in.goal_xy = goal_xy;
+  in.has_new_cloud = false;
+  const NavStepOutput out_clean = eng.step(in);
+
+  ASSERT_TRUE(out_clean.plan.reached_goal);
+  EXPECT_EQ(out_clean.plan.status, "OK");
+  EXPECT_FALSE(out_clean.plan.goal_in_obstacle);
+  const float len_clean = pathLength(out_clean.plan.path);
+  EXPECT_GT(len_clean, 8.5f) << "SE y=1.0 drop wall must stay sealed (direct 1.1m jump is illegal)!";
+  EXPECT_LT(len_clean, 12.0f) << "Clean G#13 must take ~10m short route via T1->S3->T2, got " << len_clean << "m!";
+  for (const auto& pt : out_clean.plan.path) {
+    int c = 0, r = 0;
+    if (eng.costmap().worldToCell(pt.x(), pt.y(), c, r)) {
+      EXPECT_FALSE(eng.costmap().isCellHardSafetyOccupied(c, r));
+    }
+  }
+
+  // 2. Inject 8-10cm wall-grazing returns near goal (y=1.11 vs wall y=1.025) & slope_3 (y=1.73 vs wall y=1.825):
+  //    must NOT trigger false GOAL_IN_OBSTACLE_RAM and must NOT flip to 32m north detour!
+  const float z_goal = eng.terrain().groundZAt(goal_xy.x(), goal_xy.y(), 0.144f);
+  std::vector<Eigen::Vector3f> graze_cloud;
+  for (float wx = 16.55f; wx <= 17.35f; wx += 0.05f) {
+    const float dz = (z_goal + 0.14f) - (z_start + 0.05f);
+    for (int rep = 0; rep < 3; ++rep) {
+      graze_cloud.emplace_back(wx - start_xy.x(), 1.11f - start_xy.y(), dz);
+    }
+  }
+  for (float wx = 13.20f; wx <= 14.00f; wx += 0.05f) {
+    const float z_s = eng.terrain().groundZAt(wx, 1.40f, 0.25f);
+    const float dz = (z_s + 0.14f) - (z_start + 0.05f);
+    for (int rep = 0; rep < 3; ++rep) {
+      graze_cloud.emplace_back(wx - start_xy.x(), 1.73f - start_xy.y(), dz);
+    }
+  }
+  NavStepOutput out_graze;
+  for (int k = 0; k < 4; ++k) {
+    in.now_s = 1.2 + k * 0.2;
+    in.cloud_in_gimbal = graze_cloud;
+    in.has_new_cloud = true;
+    out_graze = eng.step(in);
+  }
+  EXPECT_EQ(out_graze.plan.status, "OK")
+      << "8-10cm wall grazes near goal/slope_3 must NOT trigger false GOAL_IN_OBSTACLE_RAM or detour!";
+  EXPECT_FALSE(out_graze.plan.goal_in_obstacle);
+  EXPECT_GE(eng.costmap().planningSignedDistance(goal_xy.x(), goal_xy.y(), false), 0.30f);
+  EXPECT_LT(pathLength(out_graze.plan.path), 12.0f)
+      << "8-10cm wall grazes must NOT flip G#13 onto the 32.7m north detour!";
+
+  // 3. Inject a real enemy obstacle blocking tunnel_2 center (14.90, 1.41) -> must detect & detour cleanly,
+  //    then clear the blocker -> must recover back to ~10m promptly (not locked out for 10-16s!).
+  const float z_t2 = eng.terrain().groundZAt(14.90f, 1.41f, 0.145f);
+  std::vector<Eigen::Vector3f> t2_block_cloud;
+  for (float wx = 14.70f; wx <= 15.10f; wx += 0.05f) {
+    for (float wy = 1.28f; wy <= 1.54f; wy += 0.05f) {
+      const float dz = (z_t2 + 0.14f) - (z_start + 0.05f);
+      for (int rep = 0; rep < 3; ++rep) {
+        t2_block_cloud.emplace_back(wx - start_xy.x(), wy - start_xy.y(), dz);
+      }
+    }
+  }
+  bool detoured_on_real_block = false;
+  double t_cur = 2.0;
+  for (int k = 0; k < 5; ++k) {
+    t_cur += 0.2;
+    in.now_s = t_cur;
+    in.cloud_in_gimbal = t2_block_cloud;
+    in.has_new_cloud = true;
+    const NavStepOutput out_blk = eng.step(in);
+    if (pathLength(out_blk.plan.path) > 20.0f) {
+      detoured_on_real_block = true;
+    }
+  }
+  int ct2 = 0, rt2 = 0;
+  ASSERT_TRUE(eng.costmap().worldToCell(14.90f, 1.41f, ct2, rt2));
+  EXPECT_TRUE(eng.costmap().isCellDynamicOccupied(ct2, rt2))
+      << "Genuine mid-corridor obstacle in tunnel_2 (esdf_s >= 0.18m) MUST still be detected!";
+  ASSERT_TRUE(detoured_on_real_block)
+      << "Real obstacle blocking tunnel_2 must trigger clean detour around north arena!";
+
+  // Clear obstacle and advance up to 3.0s (well below old 10s bottleneck ban & 16s cooldown!)
+  bool recovered_short = false;
+  float recovered_len = 999.0f;
+  for (int k = 0; k < 15; ++k) {
+    t_cur += 0.2;
+    in.now_s = t_cur;
+    in.cloud_in_gimbal.clear();
+    in.has_new_cloud = false;
+    const NavStepOutput out_rec = eng.step(in);
+    const float l = pathLength(out_rec.plan.path);
+    if (l < 12.0f && out_rec.plan.reached_goal) {
+      recovered_short = true;
+      recovered_len = l;
+      break;
+    }
+  }
+  EXPECT_TRUE(recovered_short)
+      << "After transient tunnel_2 blocker clears, G#13 must recover back to ~10m short route within 3.0s! "
+      << "last_len=" << recovered_len;
+}
+
+// RC1 + RC4 regression for real RMUC G#17 (clean static map, zero dynamic obstacles):
+// (7.80, 13.33) -> (2.503, 7.122) must exit NW pocket via T6 and take the ~23-25m route through
+// slope_30 + T5 (NEVER the 32.6m south arena loop via T3!), while keeping the NW pocket wall sealed.
+TEST(NavEngineTest, G17_NW_PocketTakesShortTunnel5RouteNotSouthArenaLoop) {
+  const std::string terrain_bin = "maps/rmuc/RMUC2027_V1.1.0_terrain/terrain.bin";
+  if (!std::filesystem::exists(terrain_bin)) {
+    GTEST_SKIP() << "RMUC terrain.bin not present at " << terrain_bin;
+  }
+
+  auto pathLength = [](const std::vector<Eigen::Vector2f>& p) -> float {
+    float len = 0.0f;
+    for (size_t i = 0; i + 1 < p.size(); ++i) len += (p[i + 1] - p[i]).norm();
+    return len;
+  };
+
+  TerrainGrid tg;
+  std::string err;
+  ASSERT_TRUE(tg.loadBin(terrain_bin, &err)) << err;
+  tg.rebuildTunnelTrigger(1.0f);
+  tg.rebuildTunnelDuck(0.45f);
+
+  LocalCostmap cm;
+  CostmapConfig ccfg;
+  ccfg.arena_length_m = 28.2f;
+  ccfg.arena_width_m = 15.2f;
+  ccfg.gimbal_height_m = 0.05f;
+  cm.configure(ccfg);
+  cm.update(0.0, Eigen::Isometry3d::Identity(), pose2d(7.80, 13.33, 0.0), 0.0, {}, &tg, true, false, false);
+
+  AlwaysPlanAStar planner;
+  const Eigen::Vector2f start_xy(7.80f, 13.33f);
+  const Eigen::Vector2f raw_goal_xy(2.503f, 7.122f);
+
+  // 1. Raw G#17 goal (projects out of western raised platform onto legal arena floor)
+  const PlanResult res = planner.plan(start_xy, raw_goal_xy, cm, 1.0, &tg);
+  ASSERT_TRUE(res.reached_goal);
+  EXPECT_TRUE(res.hard_safety_projected);
+  EXPECT_FALSE(res.goal_in_obstacle);
+  const float len = pathLength(res.path);
+  EXPECT_GT(len, 20.0f) << "NW pocket south/west drop walls must remain sealed (no illegal leak)!";
+  EXPECT_LT(len, 26.5f) << "G#17 must take ~23-25m route via T6->slope_30+T5, NOT 32.6m south loop! got=" << len;
+
+  float min_y = 1e9f;
+  float max_x = -1e9f;
+  for (const auto& pt : res.path) {
+    min_y = std::min(min_y, pt.y());
+    max_x = std::max(max_x, pt.x());
+    int c = 0, r = 0;
+    if (cm.worldToCell(pt.x(), pt.y(), c, r)) {
+      EXPECT_FALSE(cm.isCellHardSafetyOccupied(c, r));
+      EXPECT_FALSE(cm.isCellStaticBaseOccupied(c, r));
+    }
+  }
+  EXPECT_GT(max_x, 13.5f) << "NW pocket legal exit must go east through tunnel_6!";
+  EXPECT_GT(min_y, 6.0f) << "G#17 must NOT loop south across arena via tunnel_3 (min_y=" << min_y << ")!";
+
+  // 2. Direct projected goal (3.750, 7.125)
+  planner.resetRerouteState();
+  const PlanResult res_proj = planner.plan(start_xy, Eigen::Vector2f(3.750f, 7.125f), cm, 2.0, &tg);
+  ASSERT_TRUE(res_proj.reached_goal);
+  EXPECT_EQ(res_proj.status, "OK");
+  const float len_proj = pathLength(res_proj.path);
+  EXPECT_LT(len_proj, 26.5f) << "G#17 projected goal must also take ~23-25m T6->slope_30+T5 route, got=" << len_proj;
 }

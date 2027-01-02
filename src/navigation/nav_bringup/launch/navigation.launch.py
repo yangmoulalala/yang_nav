@@ -16,6 +16,7 @@ UDP stream and STM32H723 USB-CDC serial port:
 """
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -221,25 +222,38 @@ def _build_launch(context):
         raw_min_r = (hw_dict.get('lidar') or {}).get('min_range_m')
         if raw_min_r is not None:
             val = float(raw_min_r)
-            if 0.2 <= val <= 0.5:
+            if math.isfinite(val) and 0.2 <= val <= 0.5:
                 lidar_min_range = val
     except (TypeError, ValueError):
         pass
+    lidar_max_range = None
+    try:
+        raw_max_r = (hw_dict.get('lidar') or {}).get('max_range_m')
+        if raw_max_r is not None:
+            val = float(raw_max_r)
+            min_floor = lidar_min_range if lidar_min_range is not None else 0.5
+            if math.isfinite(val) and val > min_floor and val <= 200.0:
+                lidar_max_range = val
+    except (TypeError, ValueError):
+        pass
 
-    zlio_guard_params: dict[str, float] = {}
+    zlio_guard_params: dict[str, float | bool] = {}
     guard_cfg = nav_dict.get('zlio_guard') or {}
     if isinstance(guard_cfg, dict):
         for yaml_key, param_key in (
             ('max_valid_speed_mps', 'guard.max_valid_speed_mps'),
             ('max_single_step_jump_m', 'guard.max_single_step_jump_m'),
+            ('max_input_gap_s', 'guard.max_input_gap_s'),
         ):
             if yaml_key in guard_cfg:
                 try:
                     val = float(guard_cfg[yaml_key])
-                    if val > 0.0:
+                    if math.isfinite(val) and val > 0.0:
                         zlio_guard_params[param_key] = val
                 except (TypeError, ValueError):
                     pass
+        if 'enable_ray_clearing' in guard_cfg and isinstance(guard_cfg['enable_ray_clearing'], bool):
+            zlio_guard_params['guard.enable_ray_clearing'] = guard_cfg['enable_ray_clearing']
 
     launch_lidar = LaunchConfiguration('launch_lidar').perform(context).strip().lower() in ('1', 'true', 'yes')
     session_dir = LaunchConfiguration('session_dir').perform(context)
@@ -286,6 +300,14 @@ def _build_launch(context):
         lidar_min_range=lidar_min_range,
     )
     fusion_params = str(Path(param_bundle.name) / 'lidar_fusion.yaml')
+    if lidar_max_range is not None:
+        fusion_path = Path(fusion_params)
+        fusion_cfg = yaml.safe_load(fusion_path.read_text(encoding='utf-8')) or {}
+        ros_params = fusion_cfg.setdefault('lidar_merge', {}).setdefault('ros__parameters', {})
+        min_r_cfg = float(ros_params.get('min_range', 0.3))
+        if lidar_max_range > min_r_cfg:
+            ros_params['max_range'] = float(lidar_max_range)
+            fusion_path.write_text(yaml.safe_dump(fusion_cfg, sort_keys=False), encoding='utf-8')
     frontend_params = str(Path(param_bundle.name) / 'frontend.yaml')
 
     _, default_seg_s = _read_logging_defaults(workspace)
@@ -437,7 +459,7 @@ def _build_launch(context):
         ]
         if lidar == 'dual' and replay_need_fusion and '/unilidar/cloud' in replay_topics:
             allow_topics.append('/unilidar/cloud')
-        for fb_topic in ('/chassis/big_yaw', '/chassis/fold_state', '/chassis/goal_valid'):
+        for fb_topic in ('/chassis/uplink', '/chassis/big_yaw', '/chassis/fold_state', '/chassis/goal_valid'):
             if fb_topic in replay_topics:
                 allow_topics.append(fb_topic)
         play_cmd = [
@@ -460,8 +482,9 @@ def _build_launch(context):
                 'bash', '-lc',
                 f'mkdir -p {shlex.quote(session_dir)} && exec ros2 bag record {sim_flag}-s mcap '
                 f'--storage-preset-profile zstd_fast -d {default_seg_s} -o {shlex.quote(session_dir + "/bag")} '
-                '--topics /lidar/points /livox/imu /localization/odometry '
+                '--topics /lidar/points /livox/imu /localization/odometry /localization/health '
                 '/localization/status_json /nav/status_json /nav/path /cmd_vel '
+                '/chassis/command /chassis/uplink '
                 '/chassis/yaw_mode /chassis/big_yaw /chassis/fold_state /chassis/goal_valid /chassis/status_json /tf /tf_static',
             ],
             output='screen',

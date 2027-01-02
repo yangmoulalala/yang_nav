@@ -2,7 +2,11 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "sentry_nav_core/tactical_mask.hpp"
@@ -18,11 +22,13 @@ struct CostmapConfig {
   float chassis_width_m = 0.594f;
   float self_filter_margin_m = 0.04f;
   float obstacle_ttl_s = 0.8f;
-  float no_prior_obstacle_ttl_s = 6.0f;  // Longer wall memory in no-prior mode (still ray-cleared immediately!)
-  float near_override_radius_m = 3.0f;
+  float no_prior_obstacle_ttl_s = 6.0f;    // Base wall memory in no-prior mode (still ray-cleared immediately!)
+  float no_prior_sustained_ttl_s = 18.0f;  // Extended memory for sustained static walls (>=4 hits) in no-prior mode
+  float near_override_radius_m = 3.0f;     // Prior static wall drift-override / ray-clearing radius
+  float dynamic_ray_clear_radius_m = 6.0f; // Symmetric with 6.0m dynamic insert radius (eliminates ghost annulus!)
   // Tiered physical prior-obstacle ray-clearing (OFF by default for official CAD races; ON in custom_map_test):
   // Only raised physical prior obstacles (not outer perimeter, not bare cliffs, not flat virtual no-go zones)
-  // may be temporarily cleared after sustained multi-frame 3D obstacle-band ray penetration without hits.
+  // may be temporarily cleared after sustained multi-frame height-verified 3D ray penetration without hits.
   bool allow_free_prior_ray_clear = false;
   float prior_clear_confirm_s = 0.40f;
   float prior_clear_hold_s = 4.0f;
@@ -49,24 +55,35 @@ struct MovingObstacle {
 };
 
 /// Fused map-frame grid with:
-/// - odom-consistent dynamic obstacle aging + 3D height-checked ray clearing (fix #17 & #19)
-/// - static layer caching + spurious flying-point noise filter + moving cluster velocity tracking
-/// - true Signed ESDF via dual O(N) Felzenszwalb EDT (fix #20)
-/// - flush-edge overlapping disk cover for square footprint (fix #06)
+/// - Immutable StaticLayerCache shared via std::shared_ptr for O(1) snapshots
+/// - L3-resident 16x16m rolling ring-buffer odom grid with probabilistic Log-Odds + symmetric 6.0m 3D ray-clearing
+/// - Fast Local-ROI cache-friendly transposed 2D Dual Signed EDT (<1.5ms on RMUC)
+/// - Strictly monotonic CostView + centerline-aware tunnel dynamic blocking
+/// - Odom-frame 2D Constant-Velocity Kalman Filter multi-target moving obstacle tracker
+/// - Flush-edge 20-disk overlapping cover for square footprint
 class LocalCostmap {
 public:
+  LocalCostmap();
+
   void configure(const CostmapConfig& cfg);
   void invalidateStaticCache() { static_cache_valid_ = false; esdf_cache_valid_ = false; }
-  /// Live-update unified obstacle height ceiling (applies regardless of ducked state) and purge stale higher cells.
+
+  /// Live-update open-field obstacle height ceiling (never clobbers duck_obs_z_max_m; O(1) lazy purge).
   void setObsZMax(float z_max_m);
   float obsZMax() const { return cfg_.normal_obs_z_max_m; }
+
+  /// Live-update tunnel-duck obstacle height ceiling (O(1) lazy purge).
+  void setDuckObsZMax(float z_max_m);
+  float duckObsZMax() const { return cfg_.duck_obs_z_max_m; }
+
   /// Live-toggle tiered physical prior-obstacle ray-clearing (clears temporary overrides immediately when disabled).
   void setAllowFreePriorRayClear(bool enabled);
   bool allowFreePriorRayClear() const { return cfg_.allow_free_prior_ray_clear; }
 
   /// Update live dynamic layer (in continuous odom frame, mapped cleanly via T_map_odom),
-  /// fuse with cached prior TerrainGrid, track moving dynamic clusters, and rebuild true Signed ESDF.
-  /// When ingest_new_cloud==false, skips cloud re-projection (prevents turret-sweep ghosting & saves CPU!).
+  /// fuse with cached prior TerrainGrid, track moving dynamic clusters in odom frame, and rebuild Signed ESDF.
+  /// When ingest_new_cloud==false, skips cloud re-projection & redundant EDT when unchanged.
+  /// Optional odom_epoch / map_epoch enable explicit odom-reset vs map-relocalization handling.
   void update(double now_s,
               const Eigen::Isometry3d& T_map_odom,
               const Eigen::Isometry3d& T_odom_gimbal,
@@ -79,9 +96,16 @@ public:
               const Eigen::Isometry3d* T_odom_gimbal_cloud = nullptr,
               const Eigen::Vector3f& sensor_origin_in_gimbal = Eigen::Vector3f::Zero(),
               bool allow_corridor_override = false,
-              float spin_sweep_rad = 0.0f);
+              float spin_sweep_rad = 0.0f,
+              uint64_t odom_epoch = 0,
+              uint64_t map_epoch = 0);
+
+  /// Fast read-only snapshot for decoupled 50Hz planning/control threads:
+  /// shares immutable StaticLayerCache in O(1) and copies ONLY queryable map layers (skips odom ring & scratch).
+  std::shared_ptr<const LocalCostmap> makeSnapshot() const;
 
   bool usesPrior() const { return last_use_prior_; }
+  uint64_t mapVersion() const { return map_version_; }
 
   int width() const { return width_; }
   int height() const { return height_; }
@@ -89,13 +113,14 @@ public:
   float originX() const { return origin_x_; }
   float originY() const { return origin_y_; }
   float chassisWidth() const { return cfg_.chassis_width_m; }
+  float inflationRadius() const { return cfg_.inflation_radius_m; }
 
   bool worldToCell(float x, float y, int& col, int& row) const;
   void cellToWorld(int col, int row, float& x, float& y) const;
 
   /// True Signed ESDF query (bilinearly interpolated): >0 outside, <0 inside obstacles!
   float signedDistance(float x, float y) const;
-  /// Immutable prior-static Signed ESDF (NEVER altered by near-field LiDAR ray-clearing).
+  /// Immutable prior-static Signed ESDF (NEVER altered by near-field tunnel drift override).
   float staticSignedDistance(float x, float y) const;
   /// Independent hard safety ESDF (arena outer perimeter, exterior unknown, bare vertical cliffs).
   /// Never suppressed by goal-in-obstacle ramming or near-field ray-clearing.
@@ -114,6 +139,7 @@ public:
   float sweptSquareClearance(float x, float y, float yaw_base, float spin_sweep_rad) const;
 
   /// Lightweight read-only view for zero-overhead inline A* cost queries.
+  /// Strictly monotonically non-increasing in d across all clearance bands.
   struct CostView {
     int width = 0;
     int height = 0;
@@ -121,26 +147,33 @@ public:
     bool uses_prior = true;
     bool has_confirmed_prior_clear = false;
     bool has_tactical = false;
+    bool has_tunnel_dyn_pinch = false;
     float unknown_cell_cost = 2.0f;
     float no_go_soft_cost = 50.0f;
     float dyn_pen = 320.0f;
-    float half_w_plus_004 = 0.337f;
+    float half_w_pinch = 0.332f;
     float inv_half_w = 1.0f / 0.297f;
     float r_circ_plus_006 = 0.480f;
     float inv_spin_span = 1.0f / 0.183f;
     float inflation_radius_m = 0.65f;
     float inv_infl_span = 1.0f / 0.353f;
+    float base_spin_open = 1.3915f;
+    float base_pinch_open = 4.3345f;
+    float base_pinch_aligned = 1.2173f;
     const uint8_t* unknown_mask = nullptr;
     const uint8_t* soft_nogo = nullptr;
     const uint8_t* tunnel_mask = nullptr;
     const uint8_t* tunnel_body_mask = nullptr;
+    const uint8_t* aligned_corridor_mask = nullptr;
     const uint8_t* static_base_occ = nullptr;
     const uint8_t* confirmed_prior_cleared = nullptr;
     const uint8_t* hard_safety_occ = nullptr;
     const uint8_t* dyn_occ = nullptr;
+    const uint8_t* tunnel_dyn_pinch = nullptr;
     const uint8_t* fused_occ = nullptr;
     const float* eff_static_esdf = nullptr;
     const float* signed_esdf = nullptr;
+    const float* planning_esdf = nullptr;
     const float* hard_safety_esdf = nullptr;
     const TacticalBitMask* tactical = nullptr;
 
@@ -149,9 +182,22 @@ public:
              (!has_confirmed_prior_clear || confirmed_prior_cleared[idx] == 0);
     }
 
+    inline bool isHardSafetyOcc(size_t idx) const {
+      return hard_safety_occ[idx] != 0;
+    }
+
+    inline bool isTunnelDynBlocked(size_t idx) const {
+      if (dyn_occ[idx] != 0 && eff_static_esdf[idx] >= 0.18f) return true;
+      return has_tunnel_dyn_pinch && (tunnel_dyn_pinch[idx] != 0);
+    }
+
     inline bool isPlanningBlocked(size_t idx) const {
       if (isStaticBaseOcc(idx)) return true;
-      return !ignore_dynamic && (tunnel_body_mask[idx] == 0) && (dyn_occ[idx] != 0);
+      if (ignore_dynamic) return false;
+      if (tunnel_body_mask[idx] != 0) {
+        return isTunnelDynBlocked(idx);
+      }
+      return dyn_occ[idx] != 0;
     }
 
     inline bool isFusedOcc(size_t idx) const {
@@ -159,9 +205,12 @@ public:
     }
 
     inline float planningEsdf(size_t idx) const {
-      const bool in_tunnel_body = (tunnel_body_mask[idx] != 0);
       const float esdf_s = eff_static_esdf[idx];
-      return (ignore_dynamic || in_tunnel_body) ? esdf_s : std::min(esdf_s, signed_esdf[idx]);
+      if (ignore_dynamic) return esdf_s;
+      if (tunnel_body_mask[idx] != 0) {
+        return isTunnelDynBlocked(idx) ? std::min(esdf_s, planning_esdf[idx]) : esdf_s;
+      }
+      return std::min(esdf_s, planning_esdf[idx]);
     }
 
     inline float rescueCellCost(int col, int row, size_t idx, float full_cost) const {
@@ -170,9 +219,29 @@ public:
       // decisively down long narrow 0.80m corridors instead of flooding 100k open-arena cells.
       if (isPlanningBlocked(idx) || soft_nogo[idx]) return full_cost;
       if (has_tactical && tactical->isMasked(col, row)) return full_cost;
-      const float half_w = half_w_plus_004 - 0.04f;
+      const float half_w = half_w_pinch - 0.035f;
       if (planningEsdf(idx) < half_w) return full_cost;
       return 1.0f + std::min(full_cost - 1.0f, 1.5f);
+    }
+
+    /// Continuous (C^0), strictly monotonically non-increasing clearance traversal cost per meter:
+    /// - aligned==true (tunnels, slopes, static 2-sided narrow corridors): mild wall-centering above
+    ///   half_w + 0.035m, steepening smoothly only inside the sub-body pinch band (< half_w + 0.035m).
+    /// - aligned==false (open space): physically balanced open-field spin penalty (4.5 * t^2) that
+    ///   comfortably clears walls by >=0.50m without trading 1m of narrow lane for 15-25m detours.
+    inline float cellCost(float d, bool aligned) const {
+      float cost = 1.0f;
+      if (d < half_w_pinch) {
+        const float base = aligned ? base_pinch_aligned : base_pinch_open;
+        cost += base + (aligned ? 35.0f : 120.0f) * (half_w_pinch - d) * inv_half_w;
+      } else if (!aligned && d < r_circ_plus_006) {
+        const float t = (r_circ_plus_006 - d) * inv_spin_span;
+        cost += base_spin_open + 4.5f * t * t;
+      } else if (d < inflation_radius_m) {
+        const float t = (inflation_radius_m - d) * inv_infl_span;
+        cost += (aligned ? 1.5f : 6.0f) * t * t;
+      }
+      return cost;
     }
 
     inline float cellCost(int col, int row, size_t idx) const {
@@ -184,8 +253,11 @@ public:
       const bool in_tunnel_body = (tunnel_body_mask[idx] != 0);
       const bool eff_static_occ = isStaticBaseOcc(idx);
       const float esdf_s = eff_static_esdf[idx];
-      const float d = (ignore_dynamic || in_tunnel_body) ? esdf_s : std::min(esdf_s, signed_esdf[idx]);
-      if (!ignore_dynamic && !in_tunnel_body && dyn_occ[idx]) {
+      const bool tunnel_dyn_blk = !ignore_dynamic && in_tunnel_body && isTunnelDynBlocked(idx);
+      const float d = (ignore_dynamic || (in_tunnel_body && !tunnel_dyn_blk))
+                          ? esdf_s
+                          : std::min(esdf_s, planning_esdf[idx]);
+      if (!ignore_dynamic && ((!in_tunnel_body && dyn_occ[idx] != 0) || tunnel_dyn_blk)) {
         cost += dyn_pen + std::max(0.0f, -d) * 300.0f;
       }
       if (eff_static_occ) {
@@ -193,14 +265,9 @@ public:
         if (hard_safety_occ[idx]) {
           cost += 2000.0f + std::max(0.0f, -hard_safety_esdf[idx]) * 4000.0f;
         }
-      } else if (d < half_w_plus_004) {
-        cost += (tunnel_mask[idx] ? 35.0f : 120.0f) * (half_w_plus_004 - d) * inv_half_w;
-      } else if (!tunnel_mask[idx] && d < r_circ_plus_006) {
-        const float t = (r_circ_plus_006 - d) * inv_spin_span;
-        cost += 45.0f * t * t;
-      } else if (d < inflation_radius_m) {
-        const float t = (inflation_radius_m - d) * inv_infl_span;
-        cost += (tunnel_mask[idx] ? 1.5f : 6.0f) * t * t;
+      } else {
+        const bool aligned = (aligned_corridor_mask[idx] != 0);
+        cost += cellCost(d, aligned) - 1.0f;
       }
       return cost;
     }
@@ -211,13 +278,15 @@ public:
   /// Cell traversal cost for Always-Plan A* (immutable static prior + dynamic + soft NO_GO + optimistic unknown).
   float cellTraversalCost(int col, int row, bool ignore_dynamic = false) const;
   bool isCellOccupied(int col, int row, bool ignore_dynamic = false) const;
-  /// Immutable prior static obstacle / forbidden-zone occupancy (NEVER erased by near-field rays).
+  /// Immutable prior static obstacle / forbidden-zone occupancy (NEVER erased by near-field tunnel drift override).
   bool isCellStaticBaseOccupied(int col, int row) const;
   bool isCellHardSafetyOccupied(int col, int row) const;
   bool isCellDynamicOccupied(int col, int row) const;
   bool isCellTunnel(int col, int row) const;
   /// True iff cell belongs to the actual TERRAIN_TUNNEL interior (not the 1.0m trigger ring).
   bool isCellTunnelBody(int col, int row) const;
+  /// True iff cell is in an aligned narrow passage (tunnel trigger, slope + 0.35m, or static 2-sided narrow corridor).
+  bool isCellAlignedCorridor(int col, int row) const;
   bool isCellSoftNoGo(int col, int row) const;
   bool lastEdtSkipped() const { return last_edt_skipped_; }
 
@@ -230,7 +299,7 @@ public:
                          float point_radius_m, double now_s, double ttl_s = 30.0, float soft_cost = 60.0f);
   bool clearTacticalZone(const std::string& name);
   void clearAllTacticalZones();
-  const TacticalBitMask& tacticalMask() const { return tactical_mask_; }
+  const TacticalBitMask& tacticalMask() const { return *tactical_mask_; }
 
   /// Gate B: overhead clearance metrics around robot.
   bool overheadClearNow() const { return overhead_clear_now_; }
@@ -240,14 +309,102 @@ public:
   /// Raw buffers for WebUI visualization / report generation.
   const std::vector<uint8_t>& fusedOccupied() const { return fused_occ_; }
   const std::vector<uint8_t>& dynamicOccupied() const { return dyn_occ_; }
+  const std::vector<uint8_t>& hardSafetyOccupied() const { return static_cache_->hard_safety_occ; }
   const std::vector<float>& signedEsdf() const { return signed_esdf_; }
   const std::vector<MovingObstacle>& movingObstacles() const { return moving_obstacles_; }
 
 private:
+  /// Immutable static map layers shared across live LocalCostmap and O(1) snapshots.
+  struct StaticLayerCache {
+    int width = 0;
+    int height = 0;
+    float res = 0.05f;
+    float origin_x = -0.5f;
+    float origin_y = -0.5f;
+    float arena_xmin = 0.0f;
+    float arena_xmax = 12.0f;
+    float arena_ymin = 0.0f;
+    float arena_ymax = 8.0f;
+    bool use_prior = false;
+    bool has_hard_safety = false;
+
+    std::vector<uint8_t> static_base_occ;
+    std::vector<uint8_t> hard_safety_occ;
+    // Physical tunnel mouth / narrow corridor walls eligible for multi-frame drift override in TUNNEL_DUCK/SLOPE_ALIGN
+    std::vector<uint8_t> tunnel_override_allowed;
+    // Raised physical prior obstacles (excluding hard_safety_occ, bare cliffs, and flat manual virtual no-go zones)
+    // eligible for height-verified multi-frame 3D ray-clearing when cfg_.allow_free_prior_ray_clear == true.
+    std::vector<uint8_t> physical_prior_erasable;
+    std::vector<uint8_t> soft_nogo;
+    std::vector<uint8_t> unknown_mask;
+    std::vector<uint8_t> tunnel_mask;
+    std::vector<uint8_t> tunnel_body_mask;
+    std::vector<uint8_t> tunnel_duck_mask;
+    // Static aligned narrow-passage mask (tunnel_mask || TERRAIN_SLOPE + 0.35m geodesic || 4-axis 2-sided narrow corridors)
+    std::vector<uint8_t> aligned_corridor_mask;
+    std::vector<uint8_t> terrain_passable;
+    // Cached CAD passable ground elevation per map cell for O(1) ray height checks (zero TerrainGrid lookups in ray loop!)
+    std::vector<float> passable_ground_z;
+    // Cached CAD crest elevation of prior TERRAIN_OBSTACLE cells for height-verified prior clearing (NaN if none).
+    std::vector<float> prior_obs_top_z;
+    std::vector<float> static_signed_esdf;
+    std::vector<float> hard_safety_esdf;
+  };
+
+  /// Compact 16-byte rolling odom cell (~1.6 MB total for 320x320 @ 0.05m -> L3-cache resident).
+  struct OdomDynCell {
+    float last_hit_rel_s = -1e6f;    // Last hit timestamp relative to odom_time_origin_s_
+    float last_clear_rel_s = -1e6f;  // Last 3D obstacle-band ray-clear timestamp relative to odom_time_origin_s_
+    int16_t log_odds_q = 0;          // Q8 log-odds in [-1024, +2048] (i.e. [-4.0, +8.0])
+    int16_t z_top_mm = 0;            // Max z_rel in mm
+    int16_t clear_z_cad_mm = 32000;  // Min CAD-calibrated ray Z in mm for height-verified prior clearing
+    uint8_t sustain_hits = 0;        // Saturated multi-frame hit count (B15 long-lived no-prior static walls)
+    uint8_t clear_streak = 0;        // Consecutive frames of obstacle-band ray penetration (B20 multi-frame verify)
+  };
+  static_assert(sizeof(OdomDynCell) == 16, "OdomDynCell must stay 16 bytes for L3 cache residency");
+
+  struct PriorClearState {
+    double streak_start_s = -1e9;
+    double last_ray_s = -1e9;
+    double confirmed_until_s = -1e9;
+    int streak_frames = 0;
+  };
+
+  /// Persistent odom-frame 2D Constant-Velocity Kalman Filter track (immune to T_map_odom jumps).
+  struct MovingTrack {
+    Eigen::Vector4f x = Eigen::Vector4f::Zero();         // [px, py, vx, vy] in lio_odom
+    Eigen::Matrix4f P = Eigen::Matrix4f::Identity();
+    float radius_m = 0.25f;
+    double last_seen_s = -1e9;
+    int hits = 0;
+  };
+
   void resizeMapGrid(float xmin, float xmax, float ymin, float ymax);
-  void computeDualSignedEdt(const std::vector<uint8_t>& occ, std::vector<float>& out_signed);
-  void rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, bool use_prior);
-  void updateMovingObstacleTracks(double now_s, const Eigen::Vector2f& robot_xy);
+  TacticalBitMask& mutableTacticalMask();
+  void initOdomRing();
+  void clearOdomRing();
+  void slideOdomRingTo(float robot_odom_x, float robot_odom_y);
+  void rebaseOdomTimeIfNeeded(double now_s);
+  bool odomWorldToSlot(float ox, float oy, int& gx, int& gy, size_t& slot) const;
+  bool odomGlobalToSlot(int gx, int gy, size_t& slot) const;
+
+  void computeDualSignedEdtFull(const std::vector<uint8_t>& occ, std::vector<float>& out_signed);
+  void computeSingleEdtRoi(const uint8_t* occ,
+                           int c0, int c1, int r0, int r1,
+                           uint8_t target_val,
+                           std::vector<float>& out_dist);
+  void computeDualSignedEdtRoi(const uint8_t* occ,
+                               int c0, int c1, int r0, int r1,
+                               std::vector<float>& out_d_out,
+                               std::vector<float>& out_d_in);
+  bool rebuildStaticCacheIfNeeded(const TerrainGrid* prior_terrain, bool use_prior);
+  void updateMovingObstacleTracks(double now_s,
+                                  float now_rel,
+                                  const Eigen::Isometry3d& T_map_odom,
+                                  const Eigen::Vector2f& robot_odom_xy,
+                                  const Eigen::Vector2f& robot_map_xy,
+                                  bool ingest_new_cloud);
+  void transformTracksToMap(const Eigen::Isometry3d& T_map_odom, const Eigen::Vector2f& robot_map_xy);
   float sampleEsdf(const std::vector<float>& esdf, float x, float y, bool apply_exterior_penalty) const;
   float evalSweptSquare(float x, float y, float yaw_base, float spin_sweep_rad, bool hard_safety_only) const;
 
@@ -262,85 +419,105 @@ private:
   float arena_ymin_ = 0.0f;
   float arena_ymax_ = 8.0f;
 
-  // Odom-consistent storage: ring of live obstacle points in odom frame with TTL + 3D ray clearing
-  struct OdomDynCell {
-    double last_hit_s = -1e9;
-    double last_raw_s = -1e9;  // timestamp of last single hit for 2-frame temporal noise confirmation
-    float z_top = 0.f;
-  };
-  // Odom-frame grid anchored at initial odom pose (covers 64x64m around arena cleanly)
-  float odom_origin_x_ = -32.0f;
-  float odom_origin_y_ = -32.0f;
-  int odom_w_ = 0;
-  int odom_h_ = 0;
-  std::vector<OdomDynCell> odom_dyn_;
-  std::vector<double> odom_cleared_s_;
+  // Rolling 16m x 16m toroidal odom-frame dynamic ring buffer (O(1) sliding, never overflows!)
+  int odom_dim_ = 320;
+  int odom_ix0_ = 0;
+  int odom_iy0_ = 0;
+  int odom_rx0_ = 0;
+  int odom_ry0_ = 0;
+  bool odom_ring_initialized_ = false;
+  double odom_time_origin_s_ = 0.0;
+  bool has_odom_time_origin_ = false;
+  std::vector<OdomDynCell> odom_ring_;
+  // Generation-stamped per-frame hit accumulators (O(1) spatial neighbor check, zero sort/binary-search; skipped in snapshots)
+  std::vector<uint32_t> hit_stamp_;
+  std::vector<uint16_t> hit_count_;
+  std::vector<int16_t> hit_z_mm_;
+  uint32_t cur_hit_stamp_ = 0;
 
-  // Static cache (rebuilt ONLY when prior_terrain geometry/origin or use_prior changes -> 3-5x faster on RMUC!)
+  // Shared immutable static layer cache
+  std::shared_ptr<const StaticLayerCache> static_cache_;
   const TerrainGrid* cached_terrain_ptr_ = nullptr;
   int cached_terrain_w_ = -1;
   int cached_terrain_h_ = -1;
   float cached_terrain_ox_ = 0.0f;
   float cached_terrain_oy_ = 0.0f;
   float cached_terrain_res_ = 0.0f;
+  float cached_tunnel_trigger_margin_ = -1.0f;
+  float cached_tunnel_duck_margin_ = -1.0f;
   bool cached_use_prior_ = false;
   bool static_cache_valid_ = false;
   bool has_hard_safety_ = false;
-  std::vector<uint8_t> static_base_occ_;
-  std::vector<uint8_t> hard_safety_occ_;
-  // Only flat tunnel-jamb OBS cells within ~0.55m of TERRAIN_TUNNEL (never vertical cliffs or general forbidden zones)
-  // are eligible for near-field ray-clearing drift override when ducked.
-  std::vector<uint8_t> tunnel_override_allowed_;
-  // Raised physical prior obstacles (excluding hard_safety_occ_, bare cliffs, and flat manual virtual no-go zones)
-  // eligible for multi-frame 3D ray-clearing when cfg_.allow_free_prior_ray_clear == true.
-  std::vector<uint8_t> physical_prior_erasable_;
-  struct PriorClearState {
-    double streak_start_s = -1e9;
-    double last_ray_s = -1e9;
-    double confirmed_until_s = -1e9;
-    int streak_frames = 0;
-  };
+
+  // Tiered physical prior-obstacle ray-clearing state (only active when allow_free_prior_ray_clear == true)
   std::vector<PriorClearState> prior_clear_state_;
   std::vector<uint8_t> confirmed_prior_cleared_;
   std::vector<uint8_t> prev_confirmed_prior_cleared_;
+  std::vector<size_t> active_prior_clear_cells_;
   std::vector<uint8_t> planning_static_occ_;
   std::vector<float> planning_static_esdf_;
+  bool planning_static_esdf_initialized_ = false;
   bool has_confirmed_prior_clear_ = false;
+  int prev_plan_clear_c0_ = 1, prev_plan_clear_c1_ = 0;
+  int prev_plan_clear_r0_ = 1, prev_plan_clear_r1_ = 0;
 
-  // Map-frame fused layers rebuilt each tick
+  // Map-frame fused layers updated in active local ROI
   std::vector<uint8_t> static_occ_;
+  std::vector<uint8_t> raw_dyn_occ_;
   std::vector<uint8_t> dyn_occ_;
+  std::vector<uint8_t> tunnel_dyn_pinch_;
   std::vector<uint8_t> fused_occ_;
-  std::vector<uint8_t> soft_nogo_;
-  std::vector<uint8_t> unknown_mask_;
-  std::vector<uint8_t> tunnel_mask_;
-  std::vector<uint8_t> tunnel_body_mask_;
   std::vector<float> signed_esdf_;
-  std::vector<float> static_signed_esdf_;
-  std::vector<float> hard_safety_esdf_;
-  std::vector<uint8_t> prev_fused_occ_;
+  // Wall-masked planning ESDF used only during local prior-wall drift override when genuine mid-corridor dyn_occ_ exists
+  std::vector<float> planning_esdf_;
+  bool use_separate_planning_esdf_ = false;
+  bool has_any_dyn_ = false;
+  bool has_tunnel_dyn_pinch_ = false;
+  int prev_occ_dirty_c0_ = 1, prev_occ_dirty_c1_ = 0;
+  int prev_occ_dirty_r0_ = 1, prev_occ_dirty_r1_ = 0;
+  int prev_esdf_dirty_c0_ = 1, prev_esdf_dirty_c1_ = 0;
+  int prev_esdf_dirty_r0_ = 1, prev_esdf_dirty_r1_ = 0;
+  int prev_plan_esdf_dirty_c0_ = 1, prev_plan_esdf_dirty_c1_ = 0;
+  int prev_plan_esdf_dirty_r0_ = 1, prev_plan_esdf_dirty_r1_ = 0;
+  bool any_local_static_erased_ = false;
+  bool has_any_active_odom_cell_ = false;
+  bool last_corridor_override_active_ = false;
+  Eigen::Vector2f last_reproj_robot_xy_{0.f, 0.f};
+  double next_expiry_s_ = 1e18;
+
   bool esdf_cache_valid_ = false;
   bool last_edt_skipped_ = false;
   bool last_use_prior_ = true;
+  uint64_t map_version_ = 0;
 
   // Reusable EDT scratch buffers (eliminates per-tick heap allocs on RMUC 28x15m)
   std::vector<float> edt_tmp_;
+  std::vector<float> edt_strip_;
   std::vector<float> edt_d_out_;
   std::vector<float> edt_d_in_;
-  std::vector<float> edt_f_;
-  std::vector<float> edt_d_;
+  std::vector<float> edt_inv_2d_;
   std::vector<float> edt_z_;
   std::vector<int> edt_v_;
+  std::vector<int> edt_line_d_;
 
-  // 64-bit bitmask timed tactical soft-zone layers
-  TacticalBitMask tactical_mask_;
+  // 64-bit bitmask timed tactical soft-zone layers (copy-on-write shared with O(1) snapshots)
+  std::shared_ptr<TacticalBitMask> tactical_mask_;
 
-  // Lightweight dynamic obstacle cluster velocity tracker (for oncoming-robot predictive MPPI!)
+  // Odom-frame CV-KF multi-target dynamic obstacle tracker (for predictive MPPI!)
+  std::vector<MovingTrack> moving_tracks_;
   std::vector<MovingObstacle> moving_obstacles_;
   double last_track_s_ = -1.0;
   double last_update_s_ = -1e9;
   bool has_last_T_map_odom_ = false;
   Eigen::Isometry3d last_T_map_odom_ = Eigen::Isometry3d::Identity();
+  bool has_last_odom_epoch_ = false;
+  uint64_t last_odom_epoch_ = 0;
+  bool has_last_map_epoch_ = false;
+  uint64_t last_map_epoch_ = 0;
+
+  // Frame-level curved-surface Z residual calibration (absorbs ZLIO vertical drift & ramp chassis pitch/roll)
+  bool has_dz_frame_ = false;
+  float dz_frame_ = 0.0f;
 
   bool overhead_clear_now_ = true;
   bool overhead_saw_open_above_ = true;

@@ -3,9 +3,11 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -57,6 +59,7 @@ struct NavEngineConfig {
   bool require_fold_feedback = false;      // True in runtime configs: require fresh fold_state==FOLDED before tunnel entry
   float tunnel_fold_gate_margin_m = 0.25f; // Extra standoff clearance beyond R_circ from TERRAIN_TUNNEL before FOLDED
   float fold_state_timeout_s = 0.50f;      // Freshness timeout (s) for /chassis/fold_state
+  float fold_wait_timeout_s = 3.5f;        // Max continuous WAITING_FOLD hold before global fold degradation
   float fold_fault_reroute_s = 3.0f;       // Prolonged FAULT outside tunnel triggers tunnel ban & reroute on recovery
   float slope_exit_hysteresis_m = 0.30f;
   float slope_exit_confirm_s = 0.45f;      // Minimum clear dwell time before exiting SLOPE_ALIGN (rejects real-LiDAR 1-cell jitter)
@@ -127,10 +130,16 @@ struct NavStepInput {
   bool has_fold_state = false;      // True when fresh MCU /chassis/fold_state feedback is available
   uint8_t fold_state = FOLD_UNFOLDED;  // MCU 0xA4.fold_state (0=UNFOLDED..4=FAULT)
   std::vector<Eigen::Vector3f> cloud_in_gimbal;
+  std::shared_ptr<const std::vector<Eigen::Vector3f>> cloud_in_gimbal_ptr;  // Optional zero-copy cloud frame
   Eigen::Vector3f sensor_origin_in_gimbal{0.f, 0.f, 0.f};  // LiDAR optical center in gimbal_nav for exact 3D ray origin
   bool has_new_cloud = true;        // False when 50Hz tick has no fresh LiDAR frame (avoids turret-sweep ghosting!)
   Eigen::Isometry3d T_odom_gimbal_cloud = Eigen::Isometry3d::Identity();
   bool has_cloud_pose = false;      // True when T_odom_gimbal_cloud holds capture-time TF of cloud_in_gimbal
+  uint64_t odom_epoch = 0;          // Frontend ZLIO odom epoch (increments on reset/re-anchor)
+  uint64_t map_epoch = 0;           // Backend discrete map relocalization epoch
+  float recommended_max_vel_mps = 0.0f;  // <= 0 means no extra localization-health speed cap
+  uint8_t loc_health_mode = 0;      // LocalizationHealth::MODE_* (0=LOCKED..5=FRONTEND_FAILED)
+  bool loc_locked = true;           // True when localization is locked (defaults true for offline callers)
 };
 
 struct NavStepOutput {
@@ -159,6 +168,8 @@ struct NavStepOutput {
   bool fold_state_fresh = false;
   bool waiting_for_fold = false;
   bool fold_fault_active = false;
+  bool fold_capability_degraded = false;
+  bool lock_braking_active = false;
 
   PlanResult plan;
   MppiOutput mppi;
@@ -182,9 +193,13 @@ public:
   void setObsZMax(float z_max_m) {
     costmap_.setObsZMax(z_max_m);
     cfg_.costmap.normal_obs_z_max_m = costmap_.obsZMax();
-    cfg_.costmap.duck_obs_z_max_m = costmap_.obsZMax();
   }
   float obsZMax() const { return costmap_.obsZMax(); }
+  void setDuckObsZMax(float z_max_m) {
+    costmap_.setDuckObsZMax(z_max_m);
+    cfg_.costmap.duck_obs_z_max_m = costmap_.duckObsZMax();
+  }
+  float duckObsZMax() const { return costmap_.duckObsZMax(); }
   void setMaxVelXy(float max_vel_mps) {
     mppi_.setMaxVelXy(max_vel_mps);
     cfg_.mppi.max_vel_xy_mps = mppi_.maxVelXy();
@@ -205,6 +220,8 @@ private:
   void onEnterTunnelDuck(double now_s);
   void resetTunnelTimeoutState(bool clear_retreat = true);
   bool banTunnelNear(const Eigen::Vector2f& seed_xy, double now_s);
+  void triggerGlobalFoldDegradation(double now_s);
+  void recordDynamicBottleneck(const Eigen::Vector2f& blk_xy, double now_s);
   bool isCostmapPointClear(float x, float y, float min_sd_m) const;
   bool isSafeTunnelRetreatAnchor(const Eigen::Vector2f& xy, float margin_m, float min_sd_m) const;
   bool selectTunnelRetreatTarget(const Eigen::Vector2f& pos_xy,
@@ -256,13 +273,35 @@ private:
   int tunnel_ban_seq_ = 0;
   int tunnel_timeout_count_ = 0;
 
-  // MCU fold_state == FAULT supervisor state
+  // Decision A3 brake-then-pause lock tracking & discrete map_epoch tracking
+  bool has_lock_start_ = false;
+  double lock_started_s_ = -1.0;
+  bool has_last_map_epoch_ = false;
+  uint64_t last_map_epoch_ = 0;
+
+  // B3: Off-screen dynamic bottleneck soft-ban pool (remembers blocked corridor past 6m LiDAR range)
+  struct DynamicBottleneckSlot {
+    bool active = false;
+    std::string name;
+    Eigen::Vector2f xy{0.f, 0.f};
+    double stamp_s = -1e9;
+  };
+  static constexpr size_t kMaxBottleneckSlots = 4;
+  std::array<DynamicBottleneckSlot, kMaxBottleneckSlots> bottleneck_slots_{};
+
+  // MCU fold_state == FAULT & global fold-actuator degradation supervisor (B10 + real rmpp 1.0s pulses)
   double fold_fault_elapsed_s_ = 0.0;
   double last_fold_fault_tick_s_ = -1.0;
   bool fold_fault_banned_tunnel_ = false;
   int fold_fault_ticks_ = 0;
+  bool prev_fold_fault_debounced_ = false;
+  std::vector<double> fold_fault_episode_times_;
+  bool fold_capability_degraded_ = false;
+  double fold_degraded_until_s_ = -1.0;
+  double waiting_fold_elapsed_s_ = 0.0;
+  double last_waiting_fold_tick_s_ = -1.0;
 
-  // Unified output slew-rate limiter (prevents 37 m/s^2 step jumps on ESCAPE_STUCK transitions)
+  // Unified output slew-rate limiter (prevents step jumps on ESCAPE_STUCK transitions)
   Eigen::Vector2f last_cmd_vel_world_{0.f, 0.f};
   double last_cmd_vel_s_ = -1.0;
 
@@ -275,6 +314,7 @@ private:
   float escape_start_cl_ = 0.0f;
   float escape_start_hard_cl_ = 10.0f;
   float escape_speed_mps_ = 0.45f;
+  bool escape_pure_rot_fallback_ = false;
   bool has_stuck_cluster_ = false;
   Eigen::Vector2f stuck_cluster_xy_{0.f, 0.f};
   int consecutive_escape_fails_ = 0;

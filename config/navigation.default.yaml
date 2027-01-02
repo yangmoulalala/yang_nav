@@ -8,7 +8,7 @@ switches:
   use_prior_terrain_map: true     # 是否加载离线 2.5D 先验地形与静态拓扑
   match_on_startup: true          # 是否开局执行场内低空点云匹配
   continuous_match_correction: true  # 是否在局中后台 1-2Hz 执行温和软拉回
-  mid_match_relocalization: false  # 是否在局中定位发散/ZLIO重置后自动触发全局重定位（完全解耦，可随时开关）
+  mid_match_relocalization: true   # 是否在局中定位发散/ZLIO重置后自动触发全局重定位（完全解耦，可随时开关）
 
 # ---- 场地与出生偏移 ----
 arena:
@@ -17,8 +17,8 @@ arena:
   width_m: 12.0                   # Y 方向场地尺寸 (m)（3v3 长边 12.0m / 7v7 短边 16.0m）
   spawn_pose_self: [1.25, 1.25, 1.5708]  # 己方视角出生位姿 [x0, y0, yaw0_rad]（3v3 己方左下角原点系，朝 +Y 敌方）
   gimbal_height_m: 0.05           # gimbal_nav 原点相对赛场地面的真实高度 (m)（URDF 实测 0.047~0.055m）
-  prior_map_dir: maps/rmul/RMUL2027_3V3_V1.0.0_terrain  # 先验低空点云包路径
-  terrain_file: maps/rmul/RMUL2027_3V3_V1.0.0_terrain/terrain.bin  # nav_terrain 导出的统一 2.5D 地形网格 (PNAVTRN2)
+  prior_map_dir: maps/rmul/RMUL2027_3V3_V1.0.0_v2_terrain  # 先验低空点云包路径
+  terrain_file: maps/rmul/RMUL2027_3V3_V1.0.0_v2_terrain/terrain.bin  # nav_terrain 导出的统一 2.5D 地形网格 (PNAVTRN2)
 
 # ---- ZLIO 前端保护（注意：绝不对 ZLIO 输入做高度过滤！） ----
 zlio_guard:
@@ -38,9 +38,9 @@ matcher:
   search_radius_m: 2.5            # 开局/手动匹配搜索半径 (m)，物理排除 180° 对称半场
   yaw_search_step_deg: 10.0       # 开局粗航向搜索步长 (deg)
   huber_delta_m: 0.15             # 点到面 Huber 鲁棒核阈值 (m)
-  good_inlier_ratio: 0.55         # 绿灯内点率阈值
+  good_inlier_ratio: 0.72         # 绿灯内点率阈值（兼顾低空实测与防对称/长墙误锁）
   warn_inlier_ratio: 0.35         # 黄灯内点率阈值（低于则红灯警示，仍输出结果由人拍板）
-  good_rmse_m: 0.08               # 绿灯 RMSE 阈值 (m)
+  good_rmse_m: 0.050              # 绿灯 RMSE 阈值 (m)（真匹配典型 2.5-4.0cm，假峰 5.5-7.5cm）
   continuous_period_s: 0.5        # 后台软拉回周期 (s)
   soft_max_trans_step_m: 0.03     # 单步后台软拉回最大平移修正量 (m)
   soft_max_rot_step_deg: 1.5      # 单步后台软拉回最大旋转修正量 (deg)
@@ -58,13 +58,13 @@ perception:
   grid_resolution_m: 0.05         # 局部与 ESDF 栅格分辨率 (m)
   obstacle_ttl_s: 0.8             # 动态障碍老化时间 (s)（配合射线穿透提前秒消）
   no_prior_obstacle_ttl_s: 6.0    # 无先验模式静态墙体记忆保留时长 (s)（动态人/车仍由 3D 射线穿透秒消）
-  near_override_radius_m: 3.0     # 近场实时点云与穿透射线覆盖先验静态墙半径 (m)
-  allow_free_prior_ray_clear: false  # 允许3D障碍带射线持续穿透后临时清除已搬走的实体先验障碍（竞赛默认关，自建场地可开；绝不擦除悬崖/外边界/平地虚拟禁区）
-  prior_clear_confirm_s: 0.40     # 实体先验障碍连续被穿透确认时长 (s)（且需 >=3 帧）
+  near_override_radius_m: 4.0     # 近场实时点云与穿透射线覆盖先验物理墙半径 (m)
+  allow_free_prior_ray_clear: false  # 允许3D障碍带射线持续穿透后临时清除已不存在的先验物理墙体；绝不擦除 HARD_FORBIDDEN（台阶/悬崖/波浪/规则硬禁区）及外边界
+  prior_clear_confirm_s: 0.25     # 实体先验障碍连续被穿透确认时长 (s)（且需 >=3 帧）
   prior_clear_hold_s: 4.0         # 确认清除后的保持时长 (s)（一旦重新扫到障碍立即恢复）
   obs_z_min_m: 0.06               # 相对地面最小障碍高度 (m)
-  normal_obs_z_max_m: 0.21        # 统一障碍检测高度上限 (m)（无论缩头与否默认 21cm，可在 WebUI 快速调节）
-  duck_obs_z_max_m: 0.21          # 缩头障碍检测高度上限 (m)（与常态同步，250mm 洞顶透明，洞壁留存）
+  normal_obs_z_max_m: 0.45        # 开阔区障碍检测高度上限 (m)（已知矮洞洞顶自动按净空高度透明，开阔区可完整识别敌车车体）
+  duck_obs_z_max_m: 0.21          # 矮洞/缩头障碍检测高度上限 (m)（250mm 洞顶透明，洞壁与洞内敌车留存）
   overhead_check_radius_m: 0.60   # 门控 B：抬头前头顶净空检测半径 (m)
   overhead_z_min_m: 0.22          # 门控 B：头顶悬空回波高度下限 (m)
   overhead_z_max_m: 0.45          # 门控 B：头顶悬空回波高度上限 (m)
@@ -82,6 +82,7 @@ passage:
   require_fold_feedback: true     # 进洞门控开关：要求收到下位机新鲜 fold_state == 2 (FOLDED) 后才放行进洞
   tunnel_fold_gate_margin_m: 0.25 # 未折叠到位前在洞口外保持的额外安全停靠余量 (m)（叠加外接圆半径 R_circ≈0.42m）
   fold_state_timeout_s: 0.50      # /chassis/fold_state 反馈新鲜度超时阈值 (s)
+  fold_wait_timeout_s: 3.5        # 洞口外 WAITING_FOLD 连续等待上限 (s)；超时即判定折叠机构全局降级，封禁全部矮洞并改走开放/斜坡通道
   fold_fault_reroute_s: 3.0       # 洞外持续收到 fold_state == 4 (FAULT) 超过该时长则封禁该隧道，恢复后自动绕路
   slope_exit_hysteresis_m: 0.30   # 离开斜坡区域后的额外空间迟滞 (m)
   slope_exit_confirm_s: 0.45      # 离开斜坡/窄道对齐前的最小净空驻留时长 (s)，抑制真实雷达单格边界抖动

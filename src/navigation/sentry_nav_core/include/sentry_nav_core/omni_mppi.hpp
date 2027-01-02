@@ -60,6 +60,10 @@ struct MppiInput {
   bool use_axis_prior = false;
   bool allow_goal_ram = false;
   float goal_ram_radius_m = 0.0f;
+  float control_dt_s = 0.02f;               // Actual control loop period (50Hz = 0.02s)
+  float max_vel_override_mps = 0.0f;        // > 0 caps effective vmax (e.g. degraded localization / LiDAR blackout)
+  bool goal_is_dynamic_occ = false;         // True when goal is occupied by dynamic enemy vs static wall
+  Eigen::Vector2f raw_goal_map{0.f, 0.f};   // Exact raw goal position for tight goal-footprint RAM masking
 };
 
 struct MppiOutput {
@@ -84,16 +88,18 @@ inline float effectiveSpinSweepRad(PassageMode mode, float spin_rate_radps, cons
 }
 
 /// Standalone 50Hz C++20 Omni-MPPI controller:
-/// - Fixed-world frame (map) rollout & acceleration limits
+/// - Fixed-world frame (map) rollout with decoupled control-slew anchor & terrain-aware tracking-lag budget
+/// - Exact fractional time-base warm-start shifting (control_dt_s / dt_s)
 /// - Automatically runs 2-DOF (vx, vy) in FREE_CRUISE and 3-DOF (vx, vy, wr) in TUNNEL_DUCK/SLOPE_ALIGN
-/// - Queries conservative 20-disk flush-edge cover on Signed ESDF
-/// - Always injects 1 deterministic Pure-Pursuit seed trajectory (guaranteed never degenerate!)
+/// - Queries conservative 20-disk flush-edge cover on Signed ESDF with horizon spin-sweep decay
+/// - Always injects deterministic Pure-Pursuit (+ optional Cubic Shot) seed trajectories & post-blend safety guard
 class OmniMppiController {
 public:
   OmniMppiController();
   void configure(const MppiConfig& cfg);
   void setMaxVelXy(float max_vel_mps);
   float maxVelXy() const { return cfg_.max_vel_xy_mps; }
+  void resetTrajectoryWarmStart();
   void resetWarmStart();
 
   MppiOutput solve(const MppiInput& in,
@@ -105,10 +111,12 @@ private:
   float base_tunnel_max_vel_mps_ = 1.8f;
   float base_slope_max_vel_mps_ = 1.8f;
   std::vector<Eigen::Vector3f> warm_u_;  // (vx_world, vy_world, wr_chassis) per step
+  bool warm_u_valid_ = false;
   Eigen::Vector2f vel_est_{0.f, 0.f};
   bool has_vel_est_ = false;
   Eigen::Vector2f last_vel_cmd_{0.f, 0.f};
   bool has_last_vel_cmd_ = false;
+  Eigen::Vector2f vel_drag_est_{0.f, 0.f};  // Smooth disturbance-observer estimate of slope/friction velocity deficit
   float last_wr_cmd_ = 0.0f;             // Previous commanded chassis angular velocity (rad/s)
   std::mt19937 rng_;
 };
