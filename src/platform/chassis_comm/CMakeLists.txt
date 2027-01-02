@@ -12,6 +12,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(localization_interfaces REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(yaml-cpp REQUIRED)
@@ -26,7 +27,7 @@ target_include_directories(chassis_protocol PUBLIC
 add_library(chassis_comm_component SHARED src/chassis_comm_node.cpp)
 target_link_libraries(chassis_comm_component chassis_protocol yaml-cpp)
 ament_target_dependencies(chassis_comm_component
-  rclcpp rclcpp_components geometry_msgs nav_msgs std_msgs
+  rclcpp rclcpp_components geometry_msgs localization_interfaces nav_msgs std_msgs
 )
 rclcpp_components_register_nodes(chassis_comm_component "chassis_comm::ChassisCommNode")
 

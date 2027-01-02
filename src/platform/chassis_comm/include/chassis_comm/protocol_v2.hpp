@@ -83,23 +83,34 @@ std::vector<uint8_t> encodeDownlink(const DownlinkCmd& cmd, WireProtocol protoco
 /// Encode uplink A4 frame (used by PTY/simulation tests).
 std::vector<uint8_t> encodeUplink(const UplinkFeedback& fb, WireProtocol protocol = WireProtocol::V2);
 
-/// Byte-wise streaming parser with CRC16/MODBUS resync and NaN/Inf rejection.
+/// Byte-wise streaming parser with O(N) bounded buffer, CRC16/MODBUS resync, and NaN/Inf rejection.
 class UplinkParser {
 public:
+  static constexpr size_t kMaxBufferBytes = 4096;
+  static constexpr size_t kCompactThreshold = 512;
+
   explicit UplinkParser(WireProtocol protocol = WireProtocol::V2) : protocol_(protocol) {}
   void setProtocol(WireProtocol protocol) {
     protocol_ = protocol;
     buf_.clear();
+    head_ = 0;
   }
   WireProtocol protocol() const { return protocol_; }
-  void reset() { buf_.clear(); }
+  void reset() {
+    buf_.clear();
+    head_ = 0;
+  }
   std::vector<UplinkFeedback> feed(const uint8_t* data, size_t len);
   uint64_t badCrcCount() const { return bad_crc_; }
   uint64_t validFrameCount() const { return valid_frames_; }
+  size_t bufferedBytes() const { return buf_.size() - head_; }
 
 private:
+  void compactBuffer(bool force = false);
+
   WireProtocol protocol_ = WireProtocol::V2;
   std::vector<uint8_t> buf_;
+  size_t head_ = 0;
   uint64_t bad_crc_ = 0;
   uint64_t valid_frames_ = 0;
 };

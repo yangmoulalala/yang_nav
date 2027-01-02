@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <vector>
 
 #include "chassis_comm/protocol_v2.hpp"
 
@@ -187,5 +190,252 @@ TEST(ProtocolV2Test, SupportsRmppV1ProtocolForSimMasterFactoryFirmware) {
     const auto duck = encodeDownlink(cmd, WireProtocol::RmppV1);
     ASSERT_EQ(duck.size(), kDownlinkFrameSize);
     EXPECT_EQ(duck[1], 1);
+  }
+}
+
+TEST(ProtocolV2Test, DownlinkAndUplinkEncodeRejectNanInfAndInvalidModes) {
+  const float bad_vals[] = {
+      std::numeric_limits<float>::quiet_NaN(),
+      std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(),
+  };
+
+  for (WireProtocol proto : {WireProtocol::V2, WireProtocol::RmppV1}) {
+    DownlinkCmd base;
+    base.yaw_mode = WIRE_NAV_WR;
+    base.vx_gimbal = 0.5f;
+    base.vy_gimbal = -0.25f;
+    base.wr_radps = 0.75f;
+    base.self_x = 1.0f;
+    base.self_y = 2.0f;
+    ASSERT_EQ(encodeDownlink(base, proto).size(), kDownlinkFrameSize);
+
+    for (float bad : bad_vals) {
+      {
+        auto c = base;
+        c.vx_gimbal = bad;
+        EXPECT_TRUE(encodeDownlink(c, proto).empty());
+      }
+      {
+        auto c = base;
+        c.vy_gimbal = bad;
+        EXPECT_TRUE(encodeDownlink(c, proto).empty());
+      }
+      {
+        auto c = base;
+        c.wr_radps = bad;
+        EXPECT_TRUE(encodeDownlink(c, proto).empty());
+      }
+      {
+        auto c = base;
+        c.self_x = bad;
+        EXPECT_TRUE(encodeDownlink(c, proto).empty());
+      }
+      {
+        auto c = base;
+        c.self_y = bad;
+        EXPECT_TRUE(encodeDownlink(c, proto).empty());
+      }
+    }
+
+    {
+      auto c = base;
+      c.yaw_mode = 3;
+      EXPECT_TRUE(encodeDownlink(c, proto).empty());
+      c.yaw_mode = 255;
+      EXPECT_TRUE(encodeDownlink(c, proto).empty());
+    }
+
+    UplinkFeedback fb{1, WIRE_FOLD_UNFOLDED, 0.2f, 1.0f, 2.0f};
+    for (float bad : bad_vals) {
+      {
+        auto u = fb;
+        u.yaw_enc_rad = bad;
+        EXPECT_TRUE(encodeUplink(u, proto).empty());
+      }
+      {
+        auto u = fb;
+        u.goal_x = bad;
+        EXPECT_TRUE(encodeUplink(u, proto).empty());
+      }
+      {
+        auto u = fb;
+        u.goal_y = bad;
+        EXPECT_TRUE(encodeUplink(u, proto).empty());
+      }
+    }
+  }
+}
+
+TEST(ProtocolV2Test, UplinkParserHandlesNullZeroAndLargeBoundedGarbageInLinearTime) {
+  UplinkParser parser;
+  const auto valid_f1 = encodeUplink(UplinkFeedback{1, WIRE_FOLD_FOLDED, 0.42f, 2.5f, -1.5f});
+  const auto valid_f2 = encodeUplink(UplinkFeedback{0, WIRE_FOLD_UNFOLDED, -0.88f, 0.0f, 0.0f});
+  const auto valid_f3 = encodeUplink(UplinkFeedback{1, WIRE_FOLD_FOLDING, 1.11f, 6.25f, 3.75f});
+  ASSERT_EQ(valid_f1.size(), kUplinkFrameSize);
+  ASSERT_EQ(valid_f2.size(), kUplinkFrameSize);
+  ASSERT_EQ(valid_f3.size(), kUplinkFrameSize);
+
+  // Null pointer and zero length safety
+  EXPECT_EQ(crc16Modbus(nullptr, 0), 0xFFFFu);
+  EXPECT_EQ(crc16Modbus(nullptr, 32), 0xFFFFu);
+  EXPECT_TRUE(parser.feed(nullptr, 0).empty());
+  EXPECT_TRUE(parser.feed(nullptr, 128).empty());
+  EXPECT_TRUE(parser.feed(valid_f1.data(), 0).empty());
+  EXPECT_EQ(parser.validFrameCount(), 0u);
+  EXPECT_EQ(parser.badCrcCount(), 0u);
+  EXPECT_EQ(parser.bufferedBytes(), 0u);
+
+  // Build > 4x kMaxBufferBytes garbage stream with fake 0xA4 bytes and frames straddling 4096B boundary
+  std::vector<uint8_t> stream(UplinkParser::kMaxBufferBytes - 6, kSofUplink);  // fake SOF spam
+  stream.insert(stream.end(), valid_f1.begin(), valid_f1.end());               // straddles 4096B boundary!
+  stream.insert(stream.end(), 6000, 0x55);
+  stream.insert(stream.end(), valid_f2.begin(), valid_f2.end());
+  stream.insert(stream.end(), 5000, kSofUplink);
+  stream.insert(stream.end(), valid_f3.begin(), valid_f3.end());
+
+  const auto got = parser.feed(stream.data(), stream.size());
+  ASSERT_EQ(got.size(), 3u);
+  EXPECT_EQ(parser.validFrameCount(), 3u);
+  EXPECT_GT(parser.badCrcCount(), 1000u);
+  EXPECT_LT(parser.bufferedBytes(), kUplinkFrameSize);
+
+  EXPECT_EQ(got[0].goal_valid, 1);
+  EXPECT_EQ(got[0].fold_state, WIRE_FOLD_FOLDED);
+  EXPECT_FLOAT_EQ(got[0].yaw_enc_rad, 0.42f);
+  EXPECT_FLOAT_EQ(got[0].goal_x, 2.5f);
+  EXPECT_FLOAT_EQ(got[0].goal_y, -1.5f);
+
+  EXPECT_EQ(got[1].goal_valid, 0);
+  EXPECT_EQ(got[1].fold_state, WIRE_FOLD_UNFOLDED);
+  EXPECT_FLOAT_EQ(got[1].yaw_enc_rad, -0.88f);
+
+  EXPECT_EQ(got[2].goal_valid, 1);
+  EXPECT_EQ(got[2].fold_state, WIRE_FOLD_FOLDING);
+  EXPECT_FLOAT_EQ(got[2].yaw_enc_rad, 1.11f);
+  EXPECT_FLOAT_EQ(got[2].goal_x, 6.25f);
+  EXPECT_FLOAT_EQ(got[2].goal_y, 3.75f);
+
+  // Repeated small-chunk garbage (64 KB of 0xA4 spam) exercises compaction and O(N) scaling
+  parser.reset();
+  std::vector<uint8_t> spam(65536, kSofUplink);
+  spam.insert(spam.end(), valid_f1.begin(), valid_f1.end());
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<UplinkFeedback> recovered;
+  for (size_t i = 0; i < spam.size(); i += 7) {
+    const size_t n = std::min<size_t>(7, spam.size() - i);
+    auto batch = parser.feed(spam.data() + i, n);
+    recovered.insert(recovered.end(), batch.begin(), batch.end());
+  }
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_LT(elapsed_ms, 500.0);  // O(N) runs in a few ms; O(N^2) would take seconds
+  ASSERT_EQ(recovered.size(), 1u);
+  EXPECT_EQ(parser.bufferedBytes(), 0u);
+  EXPECT_FLOAT_EQ(recovered[0].yaw_enc_rad, 0.42f);
+}
+
+TEST(ProtocolV2Test, ValidCrcInvalidFieldAdvancesByOneByteAndRecoversNestedFrame) {
+  auto putF32 = [](uint8_t* dst, float v) { std::memcpy(dst, &v, sizeof(float)); };
+  auto getF32 = [](const uint8_t* src) {
+    float v = 0.0f;
+    std::memcpy(&v, src, sizeof(float));
+    return v;
+  };
+  auto putU16 = [](uint8_t* dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  };
+
+  // Subtest A (V2): Valid-CRC outer frame at byte 0 with invalid fold_state (0xA4 > 4)
+  // overlaps a real valid 0xA4 frame starting at byte 2.
+  {
+    std::vector<uint8_t> stream(2 + kUplinkFrameSize, 0);
+    stream[0] = kSofUplink;
+    stream[1] = 0x00;  // outer goal_valid (valid)
+    // Inner valid V2 frame starts at byte 2:
+    stream[2] = kSofUplink;          // inner SOF -> outer fold_state = 0xA4 (INVALID > 4!)
+    stream[3] = 1;                   // inner goal_valid
+    stream[4] = WIRE_FOLD_FOLDED;    // inner fold_state
+    putF32(&stream[5], 0.5f);        // inner yaw_enc_rad
+    putF32(&stream[9], 3.25f);       // inner goal_x
+    stream[13] = 0x00;               // inner goal_y low 2 bytes
+    stream[14] = 0x00;
+
+    // Place outer CRC16 into bytes 15..16 (which are also inner goal_y high 2 bytes)
+    uint16_t outer_crc = crc16Modbus(&stream[0], 15);
+    putU16(&stream[15], outer_crc);
+    float expected_goal_y = getF32(&stream[13]);
+    if (!std::isfinite(expected_goal_y)) {
+      stream[1] = 0x01;
+      outer_crc = crc16Modbus(&stream[0], 15);
+      putU16(&stream[15], outer_crc);
+      expected_goal_y = getF32(&stream[13]);
+    }
+    ASSERT_TRUE(std::isfinite(expected_goal_y));
+
+    const uint16_t inner_crc = crc16Modbus(&stream[2], 15);
+    putU16(&stream[17], inner_crc);
+
+    // Confirm both outer (byte 0) and inner (byte 2) slices pass CRC16
+    ASSERT_EQ(crc16Modbus(&stream[0], 15),
+              static_cast<uint16_t>(stream[15] | (stream[16] << 8)));
+    ASSERT_EQ(crc16Modbus(&stream[2], 15),
+              static_cast<uint16_t>(stream[17] | (stream[18] << 8)));
+
+    UplinkParser parser(WireProtocol::V2);
+    const auto got = parser.feed(stream.data(), stream.size());
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(parser.validFrameCount(), 1u);
+    EXPECT_EQ(parser.badCrcCount(), 1u);  // outer invalid-field frame rejected with +1 byte advance
+    EXPECT_EQ(got[0].goal_valid, 1);
+    EXPECT_EQ(got[0].fold_state, WIRE_FOLD_FOLDED);
+    EXPECT_FLOAT_EQ(got[0].yaw_enc_rad, 0.5f);
+    EXPECT_FLOAT_EQ(got[0].goal_x, 3.25f);
+    EXPECT_FLOAT_EQ(got[0].goal_y, expected_goal_y);
+  }
+
+  // Subtest B (RmppV1): Valid-CRC outer frame at byte 0 with NaN yaw overlaps a valid
+  // 15B RmppV1 frame starting at byte 2.
+  {
+    std::vector<uint8_t> stream(2 + kUplinkRmppV1FrameSize, 0);
+    stream[0] = kSofUplink;
+    stream[1] = 0x00;         // outer yaw[0]
+    stream[2] = kSofUplink;   // inner SOF -> outer yaw[1]
+    stream[3] = 0xC0;         // inner yaw[0] -> outer yaw[2] (NaN mantissa bit)
+    stream[4] = 0x7F;         // inner yaw[1] -> outer yaw[3] (NaN exponent => outer yaw is NaN!)
+    stream[5] = 0x00;         // inner yaw[2]
+    stream[6] = 0x3F;         // inner yaw[3] => inner yaw = 0x3F007FC0 (finite ~0.50195f)
+    putF32(&stream[7], 1.5f);  // inner goal_x
+    stream[11] = 0x00;         // inner goal_y[0]
+    stream[12] = 0x00;         // inner goal_y[1]
+
+    ASSERT_TRUE(std::isnan(getF32(&stream[1])));
+    const float expected_inner_yaw = getF32(&stream[3]);
+    ASSERT_TRUE(std::isfinite(expected_inner_yaw));
+
+    uint16_t outer_crc = crc16Modbus(&stream[0], 13);
+    putU16(&stream[13], outer_crc);
+    float expected_inner_gy = getF32(&stream[11]);
+    if (!std::isfinite(expected_inner_gy)) {
+      stream[1] = 0x01;
+      outer_crc = crc16Modbus(&stream[0], 13);
+      putU16(&stream[13], outer_crc);
+      expected_inner_gy = getF32(&stream[11]);
+    }
+    ASSERT_TRUE(std::isfinite(expected_inner_gy));
+
+    const uint16_t inner_crc = crc16Modbus(&stream[2], 13);
+    putU16(&stream[15], inner_crc);
+
+    UplinkParser parser(WireProtocol::RmppV1);
+    const auto got = parser.feed(stream.data(), stream.size());
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(parser.validFrameCount(), 1u);
+    EXPECT_EQ(parser.badCrcCount(), 1u);
+    EXPECT_EQ(got[0].goal_valid, 1);
+    EXPECT_FLOAT_EQ(got[0].yaw_enc_rad, expected_inner_yaw);
+    EXPECT_FLOAT_EQ(got[0].goal_x, 1.5f);
+    EXPECT_FLOAT_EQ(got[0].goal_y, expected_inner_gy);
   }
 }

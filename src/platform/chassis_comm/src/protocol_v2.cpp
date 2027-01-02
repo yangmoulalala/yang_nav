@@ -24,6 +24,7 @@ inline uint16_t getU16(const uint8_t* src) {
 
 uint16_t crc16Modbus(const uint8_t* data, size_t len) {
   uint16_t crc = 0xFFFFu;
+  if (data == nullptr || len == 0) return crc;
   for (size_t i = 0; i < len; ++i) {
     crc ^= data[i];
     for (int b = 0; b < 8; ++b) {
@@ -86,61 +87,113 @@ std::vector<uint8_t> encodeUplink(const UplinkFeedback& fb, WireProtocol protoco
   return out;
 }
 
+void UplinkParser::compactBuffer(bool force) {
+  if (head_ == 0) return;
+  if (head_ >= buf_.size()) {
+    buf_.clear();
+    head_ = 0;
+    return;
+  }
+  if (force || head_ >= kCompactThreshold) {
+    const size_t remaining = buf_.size() - head_;
+    std::memmove(buf_.data(), buf_.data() + head_, remaining);
+    buf_.resize(remaining);
+    head_ = 0;
+  }
+}
+
 std::vector<UplinkFeedback> UplinkParser::feed(const uint8_t* data, size_t len) {
-  buf_.insert(buf_.end(), data, data + len);
+  if (data == nullptr || len == 0) return {};
+
   std::vector<UplinkFeedback> frames;
   const size_t frame_size =
       (protocol_ == WireProtocol::RmppV1) ? kUplinkRmppV1FrameSize : kUplinkFrameSize;
   const size_t crc_offset = frame_size - 2;
 
-  while (!buf_.empty()) {
-    if (buf_[0] != kSofUplink) {
-      buf_.erase(buf_.begin());
-      continue;
+  size_t offset = 0;
+  while (offset < len) {
+    const size_t remaining_in = len - offset;
+    if (buf_.size() + remaining_in > kMaxBufferBytes) {
+      compactBuffer(/*force=*/true);
     }
-    if (buf_.size() < frame_size) break;
-
-    const uint16_t rx_crc = getU16(&buf_[crc_offset]);
-    const uint16_t calc_crc = crc16Modbus(buf_.data(), crc_offset);
-    if (rx_crc != calc_crc) {
-      ++bad_crc_;
-      buf_.erase(buf_.begin());
-      continue;
+    if (buf_.size() >= kMaxBufferBytes) {
+      const size_t keep = std::min(frame_size - 1, buf_.size() - head_);
+      if (keep > 0) {
+        std::memmove(buf_.data(), buf_.data() + (buf_.size() - keep), keep);
+      }
+      buf_.resize(keep);
+      head_ = 0;
     }
 
-    UplinkFeedback fb;
-    if (protocol_ == WireProtocol::RmppV1) {
-      fb.yaw_enc_rad = getF32(&buf_[1]);
-      fb.goal_x = getF32(&buf_[5]);
-      fb.goal_y = getF32(&buf_[9]);
-      fb.fold_state = WIRE_FOLD_UNFOLDED;
-      fb.goal_valid = (std::isfinite(fb.goal_x) && std::isfinite(fb.goal_y) &&
-                       std::hypot(fb.goal_x, fb.goal_y) > 1e-4f)
-                          ? 1u
-                          : 0u;
-      buf_.erase(buf_.begin(), buf_.begin() + frame_size);
-      if (std::isfinite(fb.yaw_enc_rad) && std::isfinite(fb.goal_x) && std::isfinite(fb.goal_y)) {
+    const size_t avail_space = kMaxBufferBytes - buf_.size();
+    const size_t chunk = std::min(remaining_in, avail_space);
+    if (buf_.capacity() < kMaxBufferBytes && buf_.size() + chunk > buf_.capacity()) {
+      buf_.reserve(std::min(kMaxBufferBytes, std::max(buf_.capacity() * 2, buf_.size() + chunk)));
+    }
+    buf_.insert(buf_.end(), data + offset, data + offset + chunk);
+    offset += chunk;
+
+    while (head_ < buf_.size()) {
+      const uint8_t* ptr = buf_.data() + head_;
+      if (ptr[0] != kSofUplink) {
+        ++head_;
+        continue;
+      }
+      if (buf_.size() - head_ < frame_size) break;
+
+      const uint16_t rx_crc = getU16(ptr + crc_offset);
+      const uint16_t calc_crc = crc16Modbus(ptr, crc_offset);
+      if (rx_crc != calc_crc) {
+        ++bad_crc_;
+        ++head_;
+        continue;
+      }
+
+      if (protocol_ == WireProtocol::RmppV1) {
+        const float yaw = getF32(ptr + 1);
+        const float gx = getF32(ptr + 5);
+        const float gy = getF32(ptr + 9);
+        if (!std::isfinite(yaw) || !std::isfinite(gx) || !std::isfinite(gy)) {
+          // Valid CRC but non-finite payload: advance by 1 byte so any valid nested 0xA4 frame is preserved.
+          ++bad_crc_;
+          ++head_;
+          continue;
+        }
+        UplinkFeedback fb;
+        fb.yaw_enc_rad = yaw;
+        fb.goal_x = gx;
+        fb.goal_y = gy;
+        fb.fold_state = WIRE_FOLD_UNFOLDED;
+        fb.goal_valid = (std::hypot(fb.goal_x, fb.goal_y) > 1e-4f) ? 1u : 0u;
+        head_ += frame_size;
         ++valid_frames_;
         frames.push_back(fb);
       } else {
-        ++bad_crc_;
-      }
-    } else {
-      fb.goal_valid = buf_[1];
-      fb.fold_state = buf_[2];
-      fb.yaw_enc_rad = getF32(&buf_[3]);
-      fb.goal_x = getF32(&buf_[7]);
-      fb.goal_y = getF32(&buf_[11]);
-      buf_.erase(buf_.begin(), buf_.begin() + frame_size);
-
-      if (fb.goal_valid <= 1 && fb.fold_state <= WIRE_FOLD_FAULT &&
-          std::isfinite(fb.yaw_enc_rad) && std::isfinite(fb.goal_x) && std::isfinite(fb.goal_y)) {
+        const uint8_t gv = ptr[1];
+        const uint8_t fs = ptr[2];
+        const float yaw = getF32(ptr + 3);
+        const float gx = getF32(ptr + 7);
+        const float gy = getF32(ptr + 11);
+        if (gv > 1 || fs > WIRE_FOLD_FAULT ||
+            !std::isfinite(yaw) || !std::isfinite(gx) || !std::isfinite(gy)) {
+          // Valid CRC but invalid enum/non-finite payload: advance by 1 byte so any nested 0xA4 frame is preserved.
+          ++bad_crc_;
+          ++head_;
+          continue;
+        }
+        UplinkFeedback fb;
+        fb.goal_valid = gv;
+        fb.fold_state = fs;
+        fb.yaw_enc_rad = yaw;
+        fb.goal_x = gx;
+        fb.goal_y = gy;
+        head_ += frame_size;
         ++valid_frames_;
         frames.push_back(fb);
-      } else {
-        ++bad_crc_;
       }
     }
+
+    compactBuffer(/*force=*/false);
   }
   return frames;
 }
