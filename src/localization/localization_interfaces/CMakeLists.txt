@@ -16,6 +16,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/FrontendFrame.msg"
   "msg/FrontendOdometry.msg"
   "msg/FrontendSession.msg"
+  "msg/LocalizationHealth.msg"
+  "msg/ChassisCommand.msg"
+  "msg/McuUplink.msg"
   DEPENDENCIES builtin_interfaces geometry_msgs nav_msgs sensor_msgs
 )
 
