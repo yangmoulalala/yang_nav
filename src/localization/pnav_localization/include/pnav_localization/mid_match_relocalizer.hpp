@@ -6,7 +6,7 @@
 namespace pnav_localization {
 
 struct MidMatchRelocConfig {
-  bool enabled = false;
+  bool enabled = true;
   double degraded_trigger_s = 3.0;
   int min_consecutive_red = 4;
   double cooldown_s = 6.0;
@@ -37,14 +37,23 @@ class MidMatchRelocalizer {
   /// Record an in-match ZLIO epoch reset divergence event (no-op when disabled or paused).
   void onEpochReset(double stamp_s);
 
+  /// Record LiDAR return after a blackout (>0.5s): arms immediate relocalization with
+  /// kinematic-bounded search radius clamp(1.5 + 1.2 * blackout_duration_s, 2.5, 5.5).
+  void onBlackoutReturn(double stamp_s, double blackout_duration_s);
+
+  /// Arm a rapid 2nd-of-2 temporal confirmation pass (~0.35s later) after a 1st GREEN jump candidate.
+  void armConfirmationFollowup(double stamp_s, double search_radius_m);
+
   /// Observe a match evaluation result during in-match operation.
-  /// Tracks sustained RED / 0-point degradation; resets cleanly on any GREEN/YELLOW match or when paused.
-  void onSoftMatchObservation(double stamp_s, bool is_red_or_zero_pts, bool has_prior, bool paused);
+  /// Tracks sustained RED / 0-point degradation; any non-RED resets RED streak, while ONLY a
+  /// confirmed GREEN match clears pending epoch-reset / blackout-return relocalization!
+  void onSoftMatchObservation(double stamp_s, bool is_red_or_zero_pts, bool has_prior, bool paused,
+                              bool is_green = false);
 
   /// Returns true (and atomically consumes the pending trigger, respecting cooldown_s) ONLY when
-  /// enabled == true, not paused, and either an epoch reset occurred or sustained divergence
-  /// exceeded thresholds.
-  bool consumeTrigger(double stamp_s, std::string* reason_out = nullptr);
+  /// enabled == true, not paused, and a relocalization trigger condition is met.
+  bool consumeTrigger(double stamp_s, std::string* reason_out = nullptr,
+                      double* search_radius_out = nullptr);
 
   /// Record completion diagnostics of a triggered relocalization attempt.
   void recordAttemptResult(bool applied_green, const std::string& summary);
@@ -61,6 +70,11 @@ class MidMatchRelocalizer {
   MidMatchRelocConfig cfg_;
   bool paused_ = false;
   bool epoch_reset_pending_ = false;
+  bool blackout_return_pending_ = false;
+  double blackout_search_radius_m_ = 4.0;
+  bool confirm_followup_pending_ = false;
+  double confirm_armed_at_s_ = -1e9;
+  double confirm_search_radius_m_ = 4.0;
   double degraded_since_s_ = -1.0;
   int consecutive_red_ = 0;
   double last_trigger_s_ = -1e9;

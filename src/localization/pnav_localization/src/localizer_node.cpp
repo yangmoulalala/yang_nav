@@ -172,6 +172,8 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& options)
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
   odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("/localization/odometry", 20);
+  health_pub_ = create_publisher<localization_interfaces::msg::LocalizationHealth>(
+      "/localization/health", 20);
   status_pub_ = create_publisher<std_msgs::msg::String>("/localization/status_json", 10);
 
   pred_sub_ = create_subscription<localization_interfaces::msg::FrontendOdometry>(
@@ -206,6 +208,7 @@ LocalizerNode::LocalizerNode(const rclcpp::NodeOptions& options)
       [this](const std_srvs::srv::Trigger::Request::SharedPtr req,
              std_srvs::srv::Trigger::Response::SharedPtr res) { onTriggerMatch(req, res); });
 
+  health_timer_ = create_wall_timer(std::chrono::milliseconds(40), [this] { publishHealth(); });
   status_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this] { publishStatusJson(); });
 
   RCLCPP_INFO(get_logger(),
@@ -228,6 +231,7 @@ void LocalizerNode::refreshMatcherCacheLocked() {
   const auto& mc = matcher_.config();
   cached_match_z_min_.store(mc.match_z_min_m, std::memory_order_relaxed);
   cached_match_z_max_.store(mc.match_z_max_m, std::memory_order_relaxed);
+  cached_search_radius_m_.store(mc.search_radius_m, std::memory_order_relaxed);
   cached_prior_pts_.store(matcher_.priorPointCount(), std::memory_order_relaxed);
   cached_has_prior_.store(matcher_.hasPrior(), std::memory_order_relaxed);
 }
@@ -489,15 +493,30 @@ void LocalizerNode::reloadMapFromConfig() {
     ++match_gen_;
     const bool same_map = !prev_prior_path.empty() && prev_prior_path == prior_pcd_path_;
     startup_match_done_ = same_map && had_locked_pose;
-    has_pending_match_ = false;
-    last_match_has_ref_ = false;
+    pending_candidate_ = PendingCandidate{};
+    reloc_confirm_ = PendingRelocConfirm{};
     last_startup_attempt_s_ = -1e9;
     last_continuous_match_s_ = -1e9;
-    last_match_ = MatchResult{};
+    last_soft_match_ = MatchResult{};
     mid_match_reloc_.reset();
+    if (!same_map) {
+      has_first_sensor_steady_ = has_odom_;
+      first_sensor_steady_ = std::chrono::steady_clock::now();
+    }
     if (has_odom_) {
       if (!same_map || !had_locked_pose) {
-        applyMapBodyPose(spawn_x_, spawn_y_, spawn_yaw_, /*anchor_z=*/true);
+        applyMapBodyPose(spawn_x_, spawn_y_, spawn_yaw_, /*anchor_z=*/true, nullptr, nullptr,
+                         /*is_discrete_snap=*/true);
+      } else if (use_prior_terrain_map_ && terrain_elev_ && terrain_elev_->valid()) {
+        // Same-map hot reload: still self-heal any drifted bad Z without moving XY/yaw.
+        const double cur_x = last_T_map_body_.translation().x();
+        const double cur_y = last_T_map_body_.translation().y();
+        const double cur_z = last_T_map_body_.translation().z();
+        const double desired_z = targetAnchorZ(cur_x, cur_y, true);
+        if (std::abs(desired_z - cur_z) > 0.25) {
+          applyMapBodyPose(cur_x, cur_y, yawOf(last_T_map_body_.linear()), /*anchor_z=*/true,
+                           nullptr, nullptr, /*is_discrete_snap=*/true);
+        }
       }
     } else {
       T_map_odom_ = Eigen::Isometry3d::Identity();
@@ -512,6 +531,7 @@ void LocalizerNode::reloadMapFromConfig() {
     loc_detail_str_ = "reloaded map & spawn from config";
   }
   syncAutoMapperConfig();
+  publishHealth();
   RCLCPP_INFO(get_logger(),
               "Hot-reloaded map config (prior=%zu pts, path=%s, spawn=[%.2f,%.2f,%.2f], use_prior=%d)",
               cached_prior_pts_.load(), prior_pcd_path_.c_str(), spawn_x_, spawn_y_, spawn_yaw_,
@@ -578,82 +598,106 @@ bool LocalizerNode::lookupImuFromBody() {
 }
 
 void LocalizerNode::onFrontendSession(localization_interfaces::msg::FrontendSession::ConstSharedPtr msg) {
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (msg->failed) {
-    loc_mode_str_ = "FRONTEND_FAILED";
-    loc_detail_str_ = "ZLIO frontend reported fatal failure";
-    RCLCPP_ERROR(get_logger(), "ZLIO frontend reported failed=true (instance=%lu, epoch=%lu)",
-                 msg->instance_id, msg->epoch);
-  }
-  if (!has_instance_) {
-    current_instance_id_ = msg->instance_id;
-    current_epoch_ = msg->epoch;
-    has_instance_ = true;
-    has_epoch_ = true;
-    return;
-  }
-  if (msg->instance_id != current_instance_id_) {
-    // New frontend process / replay instance: reset monotonic stamp gate & accumulators cleanly.
-    current_instance_id_ = msg->instance_id;
-    current_epoch_ = msg->epoch;
-    has_epoch_ = true;
-    has_published_stamp_ = false;
-    last_published_stamp_ns_ = 0;
-    last_accum_stamp_s_ = -1e9;
-    last_startup_attempt_s_ = -1e9;
-    last_continuous_match_s_ = -1e9;
-    accum_frames_.clear();
-    ++match_gen_;
-    mid_match_reloc_.reset();
-    if (has_odom_) pending_epoch_reanchor_ = true;
-    RCLCPP_WARN(get_logger(), "Frontend instance changed -> reset stamp gate & scheduled re-anchor (epoch=%lu)",
-                msg->epoch);
-    return;
-  }
-  if (has_epoch_ && msg->epoch < current_epoch_) {
-    // Ignore stale FrontendSession from an earlier epoch of the same instance.
-    return;
-  }
-  if (has_epoch_ && msg->epoch > current_epoch_) {
-    // ZLIO performed an autonomous reset -> mark pending seamless 4-DOF re-anchor at last valid map pose!
-    pending_epoch_reanchor_ = has_odom_;
-    accum_frames_.clear();
-    ++match_gen_;
-    if (has_odom_) {
-      mid_match_reloc_.onEpochReset(last_accum_stamp_s_ > -1e8 ? last_accum_stamp_s_ : 0.0);
+  bool need_health_pub = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (msg->failed) {
+      frontend_failed_ = true;
+      loc_mode_str_ = "FRONTEND_FAILED";
+      loc_detail_str_ = "ZLIO frontend reported fatal failure";
+      need_health_pub = true;
+      RCLCPP_ERROR(get_logger(), "ZLIO frontend reported failed=true (instance=%lu, epoch=%lu)",
+                   msg->instance_id, msg->epoch);
     }
-    RCLCPP_WARN(get_logger(), "ZLIO epoch changed %lu -> %lu; scheduling seamless re-anchor at last map pose",
-                current_epoch_, msg->epoch);
+    if (!has_instance_) {
+      current_instance_id_ = msg->instance_id;
+      current_epoch_ = msg->epoch;
+      has_instance_ = true;
+      has_epoch_ = true;
+      if (!msg->failed) frontend_failed_ = false;
+    } else if (msg->instance_id != current_instance_id_) {
+      // New frontend process / replay instance: reset monotonic stamp gate & accumulators cleanly.
+      current_instance_id_ = msg->instance_id;
+      current_epoch_ = msg->epoch;
+      has_epoch_ = true;
+      frontend_failed_ = msg->failed;
+      has_published_stamp_ = false;
+      last_published_stamp_ns_ = 0;
+      last_accum_stamp_s_ = -1e9;
+      last_startup_attempt_s_ = -1e9;
+      last_continuous_match_s_ = -1e9;
+      accum_frames_.clear();
+      reloc_confirm_ = PendingRelocConfirm{};
+      ++match_gen_;
+      mid_match_reloc_.reset();
+      if (has_odom_) pending_epoch_reanchor_ = true;
+      need_health_pub = true;
+      RCLCPP_WARN(get_logger(), "Frontend instance changed -> reset stamp gate & scheduled re-anchor (epoch=%lu)",
+                  msg->epoch);
+    } else if (has_epoch_ && msg->epoch < current_epoch_) {
+      // Ignore stale FrontendSession from an earlier epoch of the same instance.
+      return;
+    } else {
+      if (has_epoch_ && msg->epoch > current_epoch_) {
+        // ZLIO performed an autonomous reset -> mark pending seamless 4-DOF re-anchor at last valid map pose!
+        pending_epoch_reanchor_ = has_odom_;
+        accum_frames_.clear();
+        reloc_confirm_ = PendingRelocConfirm{};
+        ++match_gen_;
+        if (!msg->failed) frontend_failed_ = false;
+        if (has_odom_) {
+          const double ref_stamp_s =
+              (last_valid_stamp_s_ > 0.0) ? last_valid_stamp_s_
+                                          : (last_accum_stamp_s_ > -1e8 ? last_accum_stamp_s_ : 0.0);
+          mid_match_reloc_.onEpochReset(ref_stamp_s);
+        }
+        need_health_pub = true;
+        RCLCPP_WARN(get_logger(), "ZLIO epoch changed %lu -> %lu; scheduling seamless re-anchor at last map pose",
+                    current_epoch_, msg->epoch);
+      }
+      current_epoch_ = msg->epoch;
+      has_epoch_ = true;
+    }
   }
-  current_epoch_ = msg->epoch;
-  has_epoch_ = true;
+  if (need_health_pub) publishHealth();
 }
 
 void LocalizerNode::onFrontendOdometry(localization_interfaces::msg::FrontendOdometry::ConstSharedPtr msg) {
   lookupImuFromBody();
   const Eigen::Isometry3d T_odom_sensor = isoFromPoseMsg(msg->odometry.pose.pose);
   bool allow_unused = false;
-  publishPoseAndTf(msg->instance_id, msg->epoch, msg->odometry, T_odom_sensor, allow_unused);
+  const double fe_lidar_age = std::isfinite(msg->lidar_age_s)
+                                  ? std::max(0.0, static_cast<double>(msg->lidar_age_s))
+                                  : 0.0;
+  const uint8_t fe_track_state = msg->tracking_state;
+  publishPoseAndTf(msg->instance_id, msg->epoch, msg->odometry, T_odom_sensor, allow_unused,
+                   &fe_lidar_age, &fe_track_state);
 }
 
 bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
                                      uint64_t epoch,
                                      const nav_msgs::msg::Odometry& odom_msg,
                                      const Eigen::Isometry3d& T_odom_sensor,
-                                     bool& allow_frame_processing) {
+                                     bool& allow_frame_processing,
+                                     const double* frontend_lidar_age_s,
+                                     const uint8_t* frontend_tracking_state) {
   allow_frame_processing = false;
   if (!T_odom_sensor.translation().allFinite() || !T_odom_sensor.linear().allFinite()) {
     return false;
   }
   const int64_t stamp_ns = rclcpp::Time(odom_msg.header.stamp).nanoseconds();
+  const double stamp_s = rclcpp::Time(odom_msg.header.stamp).seconds();
   static constexpr int64_t kClockResetBackwardNs = 500000000LL;  // 0.5s backward jump => sim/bag clock reset
   Eigen::Isometry3d T_map_odom_snap;
   Eigen::Isometry3d T_sensor_body_snap;
   Eigen::Isometry3d T_odom_body;
   Eigen::Isometry3d T_map_body;
+  bool publish_health_now = false;
+  localization_interfaces::msg::LocalizationHealth health_msg;
 
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
+    const auto now_steady = std::chrono::steady_clock::now();
     const bool new_instance = has_instance_ && (instance_id != current_instance_id_);
     const bool clock_rewound =
         has_published_stamp_ && (stamp_ns > 0) && (last_published_stamp_ns_ - stamp_ns > kClockResetBackwardNs);
@@ -666,10 +710,14 @@ bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
       last_startup_attempt_s_ = -1e9;
       last_continuous_match_s_ = -1e9;
       accum_frames_.clear();
+      reloc_confirm_ = PendingRelocConfirm{};
       current_instance_id_ = instance_id;
       has_instance_ = true;
       current_epoch_ = epoch;
       has_epoch_ = true;
+      frontend_failed_ = false;
+      in_lidar_blackout_ = false;
+      blackout_max_lidar_age_s_ = 0.0;
       ++match_gen_;
       mid_match_reloc_.reset();
       if (has_odom_) pending_epoch_reanchor_ = true;
@@ -688,11 +736,13 @@ bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
         return false;
       } else if (epoch > current_epoch_) {
         current_epoch_ = epoch;
+        frontend_failed_ = false;
         pending_epoch_reanchor_ = has_odom_;
         accum_frames_.clear();
+        reloc_confirm_ = PendingRelocConfirm{};
         ++match_gen_;
         if (has_odom_) {
-          mid_match_reloc_.onEpochReset(rclcpp::Time(odom_msg.header.stamp).seconds());
+          mid_match_reloc_.onEpochReset(stamp_s);
         }
         RCLCPP_WARN(get_logger(), "ZLIO epoch advanced -> scheduling seamless re-anchor (epoch=%lu)", epoch);
       }
@@ -720,7 +770,10 @@ bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
       T_map_odom_.translation() =
           Eigen::Vector3d(spawn_x_, spawn_y_, target_z) - Rz.linear() * T_odom_body.translation();
       has_odom_ = true;
+      frontend_failed_ = false;
       pending_epoch_reanchor_ = false;
+      has_first_sensor_steady_ = true;
+      first_sensor_steady_ = now_steady;
       loc_mode_str_ = (use_prior_terrain_map_ && match_on_startup_ && cached_has_prior_.load())
                           ? "WAIT_STARTUP_MATCH"
                           : "PURE_LIO";
@@ -752,13 +805,57 @@ bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
 
     last_published_stamp_ns_ = stamp_ns;
     has_published_stamp_ = true;
+    if (std::isfinite(stamp_s) && stamp_s > 0.0) last_valid_stamp_s_ = stamp_s;
     last_T_odom_sensor_ = T_odom_sensor;
     last_T_odom_body_ = T_odom_body;
     T_map_odom_snap = T_map_odom_;
     T_map_body = T_map_odom_snap * T_odom_body;
     last_T_map_body_ = T_map_body;
-    last_sensor_steady_ = std::chrono::steady_clock::now();
+    last_sensor_steady_ = now_steady;
     has_sensor_steady_ = true;
+
+    if (frontend_lidar_age_s) {
+      zlio_lidar_age_s_ = *frontend_lidar_age_s;
+    }
+    if (frontend_tracking_state) {
+      zlio_tracking_state_ = *frontend_tracking_state;
+    }
+
+    // Track LiDAR blackout entry/exit for Decision A1 immediate post-blackout relocalization:
+    const double eff_lidar_age_s = computeLidarAgeLocked(now_steady);
+    if (eff_lidar_age_s > 0.25) {
+      if (!in_lidar_blackout_) {
+        in_lidar_blackout_ = true;
+        blackout_start_steady_ = now_steady;
+        pre_blackout_pose_map_ = T_map_body;
+        blackout_max_lidar_age_s_ = eff_lidar_age_s;
+      } else {
+        blackout_max_lidar_age_s_ = std::max(blackout_max_lidar_age_s_, eff_lidar_age_s);
+      }
+    } else if (in_lidar_blackout_ && eff_lidar_age_s < 0.15) {
+      const double steady_dur =
+          std::chrono::duration<double>(now_steady - blackout_start_steady_).count();
+      const double blackout_dur = std::max(blackout_max_lidar_age_s_, steady_dur);
+      in_lidar_blackout_ = false;
+      blackout_max_lidar_age_s_ = 0.0;
+      if (blackout_dur > 0.50 && use_prior_terrain_map_ &&
+          cached_has_prior_.load(std::memory_order_relaxed) && !pause_match_update_) {
+        mid_match_reloc_.onBlackoutReturn(stamp_s, blackout_dur);
+        RCLCPP_WARN(get_logger(),
+                    "LiDAR returned after %.2fs blackout -> armed immediate relocalization "
+                    "(pre-blackout=[%.2f, %.2f])",
+                    blackout_dur, pre_blackout_pose_map_.translation().x(),
+                    pre_blackout_pose_map_.translation().y());
+      }
+    }
+
+    health_msg = buildHealthMsgLocked(now_steady);
+    if (health_msg.health_mode != last_published_health_mode_ ||
+        health_msg.map_epoch != last_published_map_epoch_) {
+      last_published_health_mode_ = health_msg.health_mode;
+      last_published_map_epoch_ = health_msg.map_epoch;
+      publish_health_now = true;
+    }
     allow_frame_processing = true;
   }
 
@@ -798,6 +895,9 @@ bool LocalizerNode::publishPoseAndTf(uint64_t instance_id,
   out->twist.twist.angular.y = w_body.y();
   out->twist.twist.angular.z = w_body.z();
   odom_pub_->publish(std::move(out));
+  if (publish_health_now) {
+    health_pub_->publish(health_msg);
+  }
   return true;
 }
 
@@ -854,6 +954,29 @@ void LocalizerNode::onFrontendFrame(localization_interfaces::msg::FrontendFrame:
 
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
+    const auto now_steady = std::chrono::steady_clock::now();
+    // Update valid LiDAR frame freshness clock (distinguishing real valid scans from 0-match occluded frames;
+    // synthetic test frames with sequence==0 and non-empty cloud are treated as valid).
+    const bool frame_is_valid_lidar =
+        msg->lidar_updated || msg->matches > 0 || (msg->sequence == 0 && !pts_sensor.empty());
+    if (frame_is_valid_lidar) {
+      if (in_lidar_blackout_) {
+        const double steady_dur =
+            std::chrono::duration<double>(now_steady - blackout_start_steady_).count();
+        const double blackout_dur = std::max(blackout_max_lidar_age_s_, steady_dur);
+        in_lidar_blackout_ = false;
+        blackout_max_lidar_age_s_ = 0.0;
+        if (blackout_dur > 0.50 && use_prior_terrain_map_ &&
+            cached_has_prior_.load(std::memory_order_relaxed) && !pause_match_update_) {
+          mid_match_reloc_.onBlackoutReturn(stamp_s, blackout_dur);
+        }
+      }
+      last_lidar_frame_steady_ = now_steady;
+      has_lidar_frame_steady_ = true;
+      zlio_lidar_age_s_ = 0.0;
+      if (zlio_tracking_state_ != 0) zlio_tracking_state_ = 0;
+    }
+
     if (last_accum_stamp_s_ > -1e8 && stamp_s <= last_accum_stamp_s_) {
       // Out-of-order stale frame inside same epoch: do not corrupt frame accumulator or map!
       return;
@@ -881,17 +1004,18 @@ void LocalizerNode::onFrontendFrame(localization_interfaces::msg::FrontendFrame:
     const bool in_match_ready = use_prior_terrain_map_ && has_prior &&
                                 (!match_on_startup_ || startup_match_done_) &&
                                 !pause_match_update_ && !match_busy_.load();
+    double trigger_radius_m = mid_match_reloc_.config().search_radius_m;
     if (use_prior_terrain_map_ && has_prior && match_on_startup_ && !startup_match_done_ &&
-        !match_busy_.load() && accum_frames_.size() >= 2 && (stamp_s - last_startup_attempt_s_ >= 3.0)) {
+        !match_busy_.load() && accum_frames_.size() >= 2 && (stamp_s - last_startup_attempt_s_ >= 2.0)) {
       do_startup = true;
       last_startup_attempt_s_ = stamp_s;
     } else if (in_match_ready && accum_frames_.size() >= 2 &&
-               mid_match_reloc_.consumeTrigger(stamp_s, &reloc_reason)) {
+               mid_match_reloc_.consumeTrigger(stamp_s, &reloc_reason, &trigger_radius_m)) {
       do_mid_reloc = true;
       reloc_hx = T_map_body_latest.translation().x();
       reloc_hy = T_map_body_latest.translation().y();
       reloc_hyaw = yawOf(T_map_body_latest.linear());
-      reloc_radius_m = static_cast<float>(mid_match_reloc_.config().search_radius_m);
+      reloc_radius_m = static_cast<float>(trigger_radius_m);
     } else if (in_match_ready && (continuous_match_correction_ || mid_match_reloc_.enabled()) &&
                (stamp_s - last_continuous_match_s_ >= continuous_period_s_)) {
       do_continuous = true;
@@ -939,12 +1063,23 @@ void LocalizerNode::onFrontendFrame(localization_interfaces::msg::FrontendFrame:
 
   if (do_startup) {
     // Run heavy full-yaw sweep asynchronously so 200Hz TF publishing NEVER stalls!
-    launchAsyncMatch(sp_x_snap, sp_y_snap, sp_yaw_snap, MatchRequestKind::STARTUP_AUTO);
+    // Hint near current pose if robot already started moving under Decision A2 startup fail-op!
+    double hx = sp_x_snap, hy = sp_y_snap, hyaw = sp_yaw_snap;
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      if (has_odom_) {
+        hx = last_T_map_body_.translation().x();
+        hy = last_T_map_body_.translation().y();
+        hyaw = yawOf(last_T_map_body_.linear());
+      }
+    }
+    launchAsyncMatch(hx, hy, hyaw, MatchRequestKind::STARTUP_AUTO, /*full_yaw_sweep=*/true);
   } else if (do_mid_reloc) {
     RCLCPP_WARN(get_logger(),
                 "MidMatchRelocalizer triggered (%s): launching async relocalization around (%.2f, %.2f, r=%.1fm)",
                 reloc_reason.c_str(), reloc_hx, reloc_hy, reloc_radius_m);
-    launchAsyncMatch(reloc_hx, reloc_hy, reloc_hyaw, MatchRequestKind::MID_MATCH_RELOC, reloc_radius_m);
+    launchAsyncMatch(reloc_hx, reloc_hy, reloc_hyaw, MatchRequestKind::MID_MATCH_RELOC,
+                     /*full_yaw_sweep=*/true, reloc_radius_m);
   } else if (do_continuous && !leveled_cloud.empty()) {
     MatchResult res;
     float warn_ratio = 0.35f;
@@ -974,12 +1109,14 @@ void LocalizerNode::onFrontendFrame(localization_interfaces::msg::FrontendFrame:
       const bool is_red_or_zero =
           (res.confidence == MatchConfidence::RED) || (res.filtered_source_points < 15) ||
           (res.inlier_count < 20);
-      mid_match_reloc_.onSoftMatchObservation(stamp_s, is_red_or_zero, has_prior_now, pause_match_update_);
+      const bool is_confirmed_green =
+          (res.confidence == MatchConfidence::GREEN) && (res.inlier_count >= 35) && !res.degenerate_truncated;
+      mid_match_reloc_.onSoftMatchObservation(
+          stamp_s, is_red_or_zero, has_prior_now, pause_match_update_, is_confirmed_green);
 
+      // Continuous 2Hz soft match ALWAYS updates last_soft_match_ cleanly and NEVER touches pending_candidate_!
       if (apply_soft_pull && continuous_match_correction_) {
-        if (!has_pending_match_) {
-          last_match_ = res;
-        }
+        last_soft_match_ = res;
         if (res.inlier_ratio >= warn_ratio && res.inlier_count >= 20) {
           // Gentle soft pull-back clamped per step in XY, yaw, AND terrain-referenced Z
           // (tracks RMUC slopes/steps accurately while eliminating cumulative vertical LIO drift).
@@ -993,14 +1130,19 @@ void LocalizerNode::onFrontendFrame(localization_interfaces::msg::FrontendFrame:
 
           const Eigen::Vector2d new_xy = T_map_body_latest.translation().head<2>() + dxy * scale;
           const double new_yaw = wrapAngle(yawOf(T_map_body_latest.linear()) + dyaw);
+          const double applied_step = (new_xy - T_map_body_latest.translation().head<2>()).norm();
+          // Tiny 2Hz soft pull-back (<0.05m) does NOT increment map_epoch_!
+          const bool discrete = (applied_step >= 0.05);
           if (use_prior_terrain_map_ && terrain_elev_ && terrain_elev_->valid()) {
             const double cur_z = (T_map_odom_ * T_odom_body_latest).translation().z();
             const double desired_z = targetAnchorZ(new_xy.x(), new_xy.y(), true);
             const double dz = std::clamp(desired_z - cur_z, -soft_max_z_step_m_, soft_max_z_step_m_);
             const double new_z = cur_z + dz;
-            applyMapBodyPose(new_xy.x(), new_xy.y(), new_yaw, /*anchor_z=*/false, &T_odom_body_latest, &new_z);
+            applyMapBodyPose(new_xy.x(), new_xy.y(), new_yaw, /*anchor_z=*/false, &T_odom_body_latest,
+                             &new_z, discrete);
           } else {
-            applyMapBodyPose(new_xy.x(), new_xy.y(), new_yaw, /*anchor_z=*/false, &T_odom_body_latest);
+            applyMapBodyPose(new_xy.x(), new_xy.y(), new_yaw, /*anchor_z=*/false, &T_odom_body_latest,
+                             nullptr, discrete);
           }
           loc_mode_str_ = "LOCKED_SOFT";
           loc_detail_str_ = res.summary;
@@ -1026,21 +1168,23 @@ void LocalizerNode::onFrontendFrame(localization_interfaces::msg::FrontendFrame:
         }
       }
 
+      double post_rad = mid_match_reloc_.config().search_radius_m;
       if (use_prior_terrain_map_ && has_prior_now && (!match_on_startup_ || startup_match_done_) &&
           !pause_match_update_ && !match_busy_.load() && accum_frames_.size() >= 2 &&
-          mid_match_reloc_.consumeTrigger(stamp_s, &post_reason)) {
+          mid_match_reloc_.consumeTrigger(stamp_s, &post_reason, &post_rad)) {
         launch_post_reloc = true;
         post_hx = last_T_map_body_.translation().x();
         post_hy = last_T_map_body_.translation().y();
         post_hyaw = yawOf(last_T_map_body_.linear());
-        post_radius_m = static_cast<float>(mid_match_reloc_.config().search_radius_m);
+        post_radius_m = static_cast<float>(post_rad);
       }
     }
     if (launch_post_reloc) {
       RCLCPP_WARN(get_logger(),
                   "MidMatchRelocalizer triggered (%s): launching async relocalization around (%.2f, %.2f, r=%.1fm)",
                   post_reason.c_str(), post_hx, post_hy, post_radius_m);
-      launchAsyncMatch(post_hx, post_hy, post_hyaw, MatchRequestKind::MID_MATCH_RELOC, post_radius_m);
+      launchAsyncMatch(post_hx, post_hy, post_hyaw, MatchRequestKind::MID_MATCH_RELOC,
+                       /*full_yaw_sweep=*/true, post_radius_m);
     }
   }
 }
@@ -1074,7 +1218,8 @@ void LocalizerNode::computeLocalMatchBand(double x, double y, bool use_prior,
 
 void LocalizerNode::applyMapBodyPose(double x, double y, double yaw, bool anchor_z,
                                      const Eigen::Isometry3d* ref_T_odom_body,
-                                     const double* explicit_z) {
+                                     const double* explicit_z,
+                                     bool is_discrete_snap) {
   // Assumes state_mtx_ is locked.
   const Eigen::Isometry3d T_ob = ref_T_odom_body ? *ref_T_odom_body : last_T_odom_body_;
   const double odom_yaw = yawOf(T_ob.linear());
@@ -1090,29 +1235,59 @@ void LocalizerNode::applyMapBodyPose(double x, double y, double yaw, bool anchor
   T_map_odom_ = Rz;
   T_map_odom_.translation() = Eigen::Vector3d(x, y, target_z) - Rz.linear() * T_ob.translation();
   last_T_map_body_ = T_map_odom_ * last_T_odom_body_;
+  if (is_discrete_snap) {
+    ++map_epoch_;
+  }
 }
 
 void LocalizerNode::launchAsyncMatch(double hint_x, double hint_y, double hint_yaw,
-                                     MatchRequestKind kind, float search_radius_override_m) {
-  if (match_busy_.exchange(true)) return;
+                                     MatchRequestKind kind, bool full_yaw_sweep,
+                                     float search_radius_override_m) {
+  const bool is_manual =
+      (kind == MatchRequestKind::MANUAL_CANDIDATE || kind == MatchRequestKind::MANUAL_AUTO);
+  if (match_busy_.exchange(true)) {
+    // Never silently drop operator manual match requests while a background match is busy:
+    // queue the latest manual request so it executes immediately when the active worker finishes!
+    if (is_manual) {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      queued_manual_match_ = QueuedMatchRequest{
+          true, hint_x, hint_y, hint_yaw, kind, full_yaw_sweep, search_radius_override_m};
+    }
+    return;
+  }
   std::lock_guard<std::mutex> tlk(match_thread_mtx_);
   if (match_thread_.joinable()) match_thread_.join();
-  match_thread_ = std::thread([this, hint_x, hint_y, hint_yaw, kind, search_radius_override_m]() {
-    try {
-      runStartupOrManualMatch(hint_x, hint_y, hint_yaw, kind, search_radius_override_m);
-    } catch (...) {
+  match_thread_ = std::thread([this, hint_x, hint_y, hint_yaw, kind, full_yaw_sweep,
+                               search_radius_override_m]() {
+    QueuedMatchRequest cur{
+        true, hint_x, hint_y, hint_yaw, kind, full_yaw_sweep, search_radius_override_m};
+    while (cur.valid) {
+      try {
+        runStartupOrManualMatch(cur.hint_x, cur.hint_y, cur.hint_yaw, cur.kind,
+                                cur.full_yaw_sweep, cur.search_radius_override_m);
+      } catch (...) {
+      }
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      if (queued_manual_match_.valid) {
+        cur = queued_manual_match_;
+        queued_manual_match_.valid = false;
+      } else {
+        cur.valid = false;
+      }
     }
     match_busy_.store(false);
   });
 }
 
 void LocalizerNode::runStartupOrManualMatch(double hint_x, double hint_y, double hint_yaw,
-                                            MatchRequestKind kind, float search_radius_override_m) {
+                                            MatchRequestKind kind, bool full_yaw_sweep,
+                                            float search_radius_override_m) {
   PointList leveled_cloud;
   Eigen::Isometry3d T_odom_body_ref = Eigen::Isometry3d::Identity();
   uint64_t gen_snap = 0;
   uint64_t epoch_snap = 0;
   uint64_t inst_snap = 0;
+  double cloud_stamp_s = 0.0;
   bool use_prior_snap = false;
   double anchor_z = body_height_m_;
   {
@@ -1122,85 +1297,160 @@ void LocalizerNode::runStartupOrManualMatch(double hint_x, double hint_y, double
     gen_snap = match_gen_;
     epoch_snap = current_epoch_;
     inst_snap = current_instance_id_;
+    cloud_stamp_s = accum_frames_.back().stamp_s;
     use_prior_snap = use_prior_terrain_map_;
     T_odom_body_ref = last_T_odom_body_;
     anchor_z = targetAnchorZ(hint_x, hint_y, use_prior_snap);
-    leveled_cloud = buildAccumulatedLeveledCloud(T_odom_body_ref, accum_frames_.back().stamp_s);
+    leveled_cloud = buildAccumulatedLeveledCloud(T_odom_body_ref, cloud_stamp_s);
   }
   Eigen::Isometry3d hint = Eigen::Isometry3d::Identity();
   hint.linear() = Eigen::AngleAxisd(hint_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
   hint.translation() = Eigen::Vector3d(hint_x, hint_y, anchor_z);
 
   MatchResult res;
+  double eff_radius_m = 2.5;
   {
     std::lock_guard<std::mutex> mlk(matcher_mtx_);
+    eff_radius_m = (std::isfinite(search_radius_override_m) && search_radius_override_m > 0.0f)
+                       ? static_cast<double>(search_radius_override_m)
+                       : static_cast<double>(matcher_.config().search_radius_m);
     float z_min_override = -100.0f;
     float z_max_override = -100.0f;
     computeLocalMatchBand(hint_x, hint_y, use_prior_snap, z_min_override, z_max_override);
-    res = matcher_.matchAroundHint(leveled_cloud, hint, /*full_yaw_sweep=*/true,
+    res = matcher_.matchAroundHint(leveled_cloud, hint, full_yaw_sweep,
                                    z_min_override, z_max_override, search_radius_override_m);
   }
 
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (match_gen_ != gen_snap || current_epoch_ != epoch_snap || current_instance_id_ != inst_snap) {
-    RCLCPP_WARN(get_logger(), "Discarding stale async match result (gen/epoch/instance changed during ICP)");
-    return;
+  // Enforce strict offset_from_hint_m gate before any auto-apply (never auto-apply outside search_radius + 0.6m!)
+  const double max_allowed_offset_m = eff_radius_m + 0.60;
+  const bool offset_out_of_bounds = (res.offset_from_hint_m > max_allowed_offset_m);
+  if (offset_out_of_bounds && res.confidence == MatchConfidence::GREEN) {
+    res.confidence = MatchConfidence::YELLOW;
+    std::ostringstream oss;
+    oss << "YELLOW inlier=" << static_cast<int>(res.inlier_ratio * 100.0) << "%"
+        << " rmse=" << res.rmse_m << "m"
+        << " pts=" << res.filtered_source_points
+        << " inl=" << res.inlier_count
+        << " (offset-out-of-bounds=" << std::fixed << std::setprecision(2)
+        << res.offset_from_hint_m << "m>" << max_allowed_offset_m << "m)";
+    res.summary = oss.str();
   }
 
-  if (kind == MatchRequestKind::MID_MATCH_RELOC) {
-    // Re-check switch under lock: toggling OFF while in-flight guarantees zero side effects.
-    if (!mid_match_reloc_.enabled() || !use_prior_terrain_map_ || pause_match_update_) {
+  bool need_health_pub = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (match_gen_ != gen_snap || current_epoch_ != epoch_snap || current_instance_id_ != inst_snap) {
+      RCLCPP_WARN(get_logger(), "Discarding stale async match result (gen/epoch/instance changed during ICP)");
       return;
     }
-    if (res.confidence == MatchConfidence::GREEN) {
-      applyMapBodyPose(res.pose_map.translation().x(), res.pose_map.translation().y(),
-                       yawOf(res.pose_map.linear()), /*anchor_z=*/true, &T_odom_body_ref);
-      last_match_ = res;
-      last_match_T_odom_body_ = T_odom_body_ref;
-      last_match_epoch_ = epoch_snap;
-      last_match_instance_id_ = inst_snap;
-      last_match_has_ref_ = true;
-      has_pending_match_ = false;
-      mid_match_reloc_.recordAttemptResult(true, res.summary);
-      loc_mode_str_ = "LOCKED_RELOCALIZED";
-      loc_detail_str_ = "mid-match relocalized: " + res.summary;
-      RCLCPP_INFO(get_logger(), "Mid-match global relocalization applied: %s", res.summary.c_str());
-    } else {
-      // Non-GREEN mid-match reloc: do NOT corrupt current pose or freeze last_match_!
-      mid_match_reloc_.recordAttemptResult(false, res.summary);
-      RCLCPP_WARN(get_logger(),
-                  "Mid-match relocalization %s (not GREEN); keeping current pose untouched",
-                  res.summary.c_str());
-    }
-    return;
-  }
 
-  last_match_ = res;
-  last_match_T_odom_body_ = T_odom_body_ref;
-  last_match_epoch_ = epoch_snap;
-  last_match_instance_id_ = inst_snap;
-  last_match_has_ref_ = true;
-  const bool auto_apply =
-      (kind == MatchRequestKind::STARTUP_AUTO || kind == MatchRequestKind::MANUAL_AUTO);
-  if (auto_apply && res.confidence == MatchConfidence::GREEN) {
-    applyMapBodyPose(res.pose_map.translation().x(), res.pose_map.translation().y(),
-                     yawOf(res.pose_map.linear()), /*anchor_z=*/true, &T_odom_body_ref);
-    startup_match_done_ = true;
-    has_pending_match_ = false;
-    mid_match_reloc_.reset();
-    loc_mode_str_ = "LOCKED_MATCHED";
-    loc_detail_str_ = "startup auto-applied: " + res.summary;
-    RCLCPP_INFO(get_logger(), "Startup match applied: %s", res.summary.c_str());
-  } else if (auto_apply) {
-    // Non-GREEN at startup (e.g. crowd blocking start box): keep spawn pose & retry every 3s!
-    has_pending_match_ = true;
-    loc_mode_str_ = "PURE_LIO_WARN";
-    loc_detail_str_ = "non-GREEN startup match (kept spawn; will retry): " + res.summary;
-    RCLCPP_WARN(get_logger(), "Startup match %s (not GREEN); keeping spawn pose & retrying in 3s",
-                res.summary.c_str());
-  } else {
-    has_pending_match_ = true;
+    if (kind == MatchRequestKind::MID_MATCH_RELOC) {
+      // Re-check switch under lock: toggling OFF while in-flight guarantees zero side effects.
+      if (!mid_match_reloc_.enabled() || !use_prior_terrain_map_ || pause_match_update_) {
+        return;
+      }
+      if (res.confidence == MatchConfidence::GREEN && !offset_out_of_bounds) {
+        const Eigen::Isometry3d cur_map_body_ref = T_map_odom_ * T_odom_body_ref;
+        const double jump_m =
+            (res.pose_map.translation().head<2>() - cur_map_body_ref.translation().head<2>()).norm();
+        const bool ultra_high_fast_track =
+            (jump_m <= 3.0) && (res.inlier_ratio >= 0.85) && (res.rmse_m <= 0.045) &&
+            !res.degenerate_truncated && (res.inlier_count >= 60);
+        bool approved = (jump_m <= 0.50) || ultra_high_fast_track;
+
+        if (!approved) {
+          // 2-of-2 temporal consistency gate for mid-match jumps > 0.50m:
+          // require two consecutive GREEN matches agreeing within (0.30m, 12 deg) after odom propagation!
+          const bool prev_valid =
+              reloc_confirm_.valid && (reloc_confirm_.instance_id == inst_snap) &&
+              (reloc_confirm_.epoch == epoch_snap) &&
+              (std::abs(cloud_stamp_s - reloc_confirm_.stamp_s) <= 8.0);
+          if (prev_valid) {
+            const Eigen::Isometry3d T_rel_odom =
+                reloc_confirm_.T_odom_body_ref.inverse() * T_odom_body_ref;
+            const Eigen::Isometry3d T_pred_map = reloc_confirm_.T_map_body * T_rel_odom;
+            const double dxy =
+                (res.pose_map.translation().head<2>() - T_pred_map.translation().head<2>()).norm();
+            const double dyaw =
+                std::abs(wrapAngle(yawOf(res.pose_map.linear()) - yawOf(T_pred_map.linear())));
+            if (dxy <= 0.30 && dyaw <= 12.0 * M_PI / 180.0) {
+              approved = true;
+            }
+          }
+          if (!approved) {
+            reloc_confirm_.valid = true;
+            reloc_confirm_.stamp_s = cloud_stamp_s;
+            reloc_confirm_.instance_id = inst_snap;
+            reloc_confirm_.epoch = epoch_snap;
+            reloc_confirm_.T_map_body = res.pose_map;
+            reloc_confirm_.T_odom_body_ref = T_odom_body_ref;
+            mid_match_reloc_.armConfirmationFollowup(cloud_stamp_s, eff_radius_m);
+            mid_match_reloc_.recordAttemptResult(false, "1/2 confirm pending: " + res.summary);
+            RCLCPP_INFO(get_logger(),
+                        "Mid-match reloc 1/2 candidate (jump=%.2fm); armed rapid 2/2 confirmation: %s",
+                        jump_m, res.summary.c_str());
+            return;
+          }
+        }
+
+        reloc_confirm_ = PendingRelocConfirm{};
+        applyMapBodyPose(res.pose_map.translation().x(), res.pose_map.translation().y(),
+                         yawOf(res.pose_map.linear()), /*anchor_z=*/true, &T_odom_body_ref,
+                         nullptr, /*is_discrete_snap=*/true);
+        last_soft_match_ = res;
+        pending_candidate_.valid = false;
+        mid_match_reloc_.recordAttemptResult(true, res.summary);
+        loc_mode_str_ = "LOCKED_RELOCALIZED";
+        loc_detail_str_ = "mid-match relocalized: " + res.summary;
+        need_health_pub = true;
+        RCLCPP_INFO(get_logger(), "Mid-match global relocalization applied (jump=%.2fm): %s",
+                    jump_m, res.summary.c_str());
+      } else {
+        // Non-GREEN or out-of-bounds mid-match reloc: clear 1/2 confirmation, never corrupt pose!
+        reloc_confirm_ = PendingRelocConfirm{};
+        mid_match_reloc_.recordAttemptResult(false, res.summary);
+        RCLCPP_WARN(get_logger(),
+                    "Mid-match relocalization %s (not GREEN); keeping current pose untouched",
+                    res.summary.c_str());
+      }
+      if (need_health_pub) {
+        // Publish outside state_mtx_ below.
+      }
+    } else {
+      // Store immutable candidate snapshot completely isolated from 2Hz continuous soft pull-back!
+      pending_candidate_.valid = true;
+      pending_candidate_.result = res;
+      pending_candidate_.T_odom_body_ref = T_odom_body_ref;
+      pending_candidate_.epoch = epoch_snap;
+      pending_candidate_.instance_id = inst_snap;
+      pending_candidate_.stamp_s = cloud_stamp_s;
+
+      const bool auto_apply =
+          (kind == MatchRequestKind::STARTUP_AUTO || kind == MatchRequestKind::MANUAL_AUTO);
+      if (auto_apply && res.confidence == MatchConfidence::GREEN && !offset_out_of_bounds) {
+        applyMapBodyPose(res.pose_map.translation().x(), res.pose_map.translation().y(),
+                         yawOf(res.pose_map.linear()), /*anchor_z=*/true, &T_odom_body_ref,
+                         nullptr, /*is_discrete_snap=*/true);
+        startup_match_done_ = true;
+        pending_candidate_.valid = false;
+        last_soft_match_ = res;
+        reloc_confirm_ = PendingRelocConfirm{};
+        mid_match_reloc_.reset();
+        loc_mode_str_ = "LOCKED_MATCHED";
+        loc_detail_str_ = "startup auto-applied: " + res.summary;
+        need_health_pub = true;
+        RCLCPP_INFO(get_logger(), "Startup/auto match applied: %s", res.summary.c_str());
+      } else if (auto_apply) {
+        // Decision A2 (Startup Never-Strike): keep spawn/LIO pose & retry every 2s without deadlocking!
+        loc_mode_str_ = "STARTUP_UNLOC";
+        loc_detail_str_ = "non-GREEN startup match (continuing on spawn+LIO; retrying): " + res.summary;
+        need_health_pub = true;
+        RCLCPP_WARN(get_logger(), "Startup/auto match %s (not GREEN); keeping pose & retrying",
+                    res.summary.c_str());
+      }
+    }
   }
+  if (need_health_pub) publishHealth();
 }
 
 void LocalizerNode::onTriggerMatch(const std_srvs::srv::Trigger::Request::SharedPtr,
@@ -1208,14 +1458,14 @@ void LocalizerNode::onTriggerMatch(const std_srvs::srv::Trigger::Request::Shared
   double hx = 0.0, hy = 0.0, hyaw = 0.0;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    hx = spawn_x_;
-    hy = spawn_y_;
-    hyaw = spawn_yaw_;
+    hx = has_odom_ ? last_T_map_body_.translation().x() : spawn_x_;
+    hy = has_odom_ ? last_T_map_body_.translation().y() : spawn_y_;
+    hyaw = has_odom_ ? yawOf(last_T_map_body_.linear()) : spawn_yaw_;
   }
-  runStartupOrManualMatch(hx, hy, hyaw, MatchRequestKind::MANUAL_CANDIDATE);
+  runStartupOrManualMatch(hx, hy, hyaw, MatchRequestKind::MANUAL_CANDIDATE, /*full_yaw_sweep=*/true);
   std::lock_guard<std::mutex> lk(state_mtx_);
   res->success = true;
-  res->message = last_match_.summary;
+  res->message = pending_candidate_.valid ? pending_candidate_.result.summary : last_soft_match_.summary;
 }
 
 void LocalizerNode::onCommandJson(std_msgs::msg::String::ConstSharedPtr msg) {
@@ -1224,18 +1474,20 @@ void LocalizerNode::onCommandJson(std_msgs::msg::String::ConstSharedPtr msg) {
   if (!extractJsonString(js, "action", action)) return;
 
   if (action == "reset_spawn") {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    ++match_gen_;
-    mid_match_reloc_.reset();
-    applyMapBodyPose(spawn_x_, spawn_y_, spawn_yaw_);
-    loc_mode_str_ = "PURE_LIO";
-    loc_detail_str_ = "reset to spawn_pose_self";
-  } else if (action == "apply_pose") {
-    double x = 0.0, y = 0.0, yaw = 0.0;
     {
       std::lock_guard<std::mutex> lk(state_mtx_);
-      yaw = spawn_yaw_;
+      ++match_gen_;
+      pending_candidate_.valid = false;
+      reloc_confirm_ = PendingRelocConfirm{};
+      mid_match_reloc_.reset();
+      applyMapBodyPose(spawn_x_, spawn_y_, spawn_yaw_, /*anchor_z=*/true, nullptr, nullptr,
+                       /*is_discrete_snap=*/true);
+      loc_mode_str_ = "PURE_LIO";
+      loc_detail_str_ = "reset to spawn_pose_self";
     }
+    publishHealth();
+  } else if (action == "apply_pose") {
+    double x = 0.0, y = 0.0, explicit_yaw = 0.0;
     const bool ok_x = extractJsonDouble(js, "x", x);
     const bool ok_y = extractJsonDouble(js, "y", y);
     if (!ok_x || !ok_y || !std::isfinite(x) || !std::isfinite(y) ||
@@ -1243,55 +1495,79 @@ void LocalizerNode::onCommandJson(std_msgs::msg::String::ConstSharedPtr msg) {
       RCLCPP_WARN(get_logger(), "Ignoring apply_pose with missing/non-finite/out-of-range x or y");
       return;
     }
-    if (js.find("\"yaw\"") != std::string::npos) {
-      if (!extractJsonDouble(js, "yaw", yaw) || !std::isfinite(yaw)) {
+    const bool has_explicit_yaw = (js.find("\"yaw\"") != std::string::npos);
+    if (has_explicit_yaw) {
+      if (!extractJsonDouble(js, "yaw", explicit_yaw) || !std::isfinite(explicit_yaw)) {
         RCLCPP_WARN(get_logger(), "Ignoring apply_pose with non-finite yaw");
         return;
       }
     }
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    ++match_gen_;
-    mid_match_reloc_.reset();
-    applyMapBodyPose(x, y, yaw);
-    startup_match_done_ = true;
-    has_pending_match_ = false;
-    loc_mode_str_ = "LOCKED_MANUAL";
-    loc_detail_str_ = "pose applied by operator";
-  } else if (action == "apply_candidate") {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    if (last_match_.filtered_source_points == 0) {
-      RCLCPP_WARN(get_logger(), "Ignoring apply_candidate: no match candidate available yet");
-      return;
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      // Spin-safe: when "yaw" is omitted, atomically preserve live yawOf(last_T_map_body_), NEVER spawn_yaw_!
+      const double yaw = has_explicit_yaw
+                             ? explicit_yaw
+                             : (has_odom_ ? yawOf(last_T_map_body_.linear()) : spawn_yaw_);
+      ++match_gen_;
+      pending_candidate_.valid = false;
+      reloc_confirm_ = PendingRelocConfirm{};
+      mid_match_reloc_.reset();
+      applyMapBodyPose(x, y, yaw, /*anchor_z=*/true, nullptr, nullptr, /*is_discrete_snap=*/true);
+      startup_match_done_ = true;
+      loc_mode_str_ = "LOCKED_MANUAL";
+      loc_detail_str_ = "pose applied by operator";
     }
-    ++match_gen_;
-    mid_match_reloc_.reset();
-    const bool same_session = last_match_has_ref_ &&
-                              (last_match_epoch_ == current_epoch_) &&
-                              (last_match_instance_id_ == current_instance_id_);
-    applyMapBodyPose(last_match_.pose_map.translation().x(),
-                     last_match_.pose_map.translation().y(),
-                     yawOf(last_match_.pose_map.linear()),
-                     /*anchor_z=*/true,
-                     same_session ? &last_match_T_odom_body_ : nullptr);
-    startup_match_done_ = true;
-    has_pending_match_ = false;
-    loc_mode_str_ = "LOCKED_MATCHED";
-    loc_detail_str_ = "candidate approved: " + last_match_.summary;
+    publishHealth();
+  } else if (action == "apply_candidate") {
+    {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      if (!pending_candidate_.valid || pending_candidate_.result.filtered_source_points == 0) {
+        RCLCPP_WARN(get_logger(), "Ignoring apply_candidate: no isolated pending candidate available");
+        return;
+      }
+      ++match_gen_;
+      reloc_confirm_ = PendingRelocConfirm{};
+      mid_match_reloc_.reset();
+      const bool same_session = (pending_candidate_.epoch == current_epoch_) &&
+                                (pending_candidate_.instance_id == current_instance_id_);
+      const MatchResult cand_res = pending_candidate_.result;
+      const Eigen::Isometry3d cand_ref = pending_candidate_.T_odom_body_ref;
+      applyMapBodyPose(cand_res.pose_map.translation().x(),
+                       cand_res.pose_map.translation().y(),
+                       yawOf(cand_res.pose_map.linear()),
+                       /*anchor_z=*/true,
+                       same_session ? &cand_ref : nullptr,
+                       nullptr,
+                       /*is_discrete_snap=*/true);
+      last_soft_match_ = cand_res;
+      pending_candidate_.valid = false;
+      startup_match_done_ = true;
+      loc_mode_str_ = "LOCKED_MATCHED";
+      loc_detail_str_ = "candidate approved: " + cand_res.summary;
+    }
+    publishHealth();
   } else if (action == "trigger_match") {
     double hx = 0.0, hy = 0.0, hyaw = 0.0;
     {
       std::lock_guard<std::mutex> lk(state_mtx_);
-      hx = spawn_x_;
-      hy = spawn_y_;
-      hyaw = spawn_yaw_;
+      hx = has_odom_ ? last_T_map_body_.translation().x() : spawn_x_;
+      hy = has_odom_ ? last_T_map_body_.translation().y() : spawn_y_;
+      hyaw = has_odom_ ? yawOf(last_T_map_body_.linear()) : spawn_yaw_;
     }
     extractJsonDouble(js, "x", hx);
     extractJsonDouble(js, "y", hy);
-    extractJsonDouble(js, "yaw", hyaw);
+    const bool has_yaw_hint = extractJsonDouble(js, "yaw", hyaw);
     bool auto_apply = false;
     extractJsonBool(js, "auto_apply", auto_apply);
+    // Respect dragged/local yaw hint by defaulting full_yaw_sweep=false when "yaw" is supplied;
+    // allow explicit JSON "full_yaw_sweep" override in either direction.
+    bool full_yaw_sweep = !has_yaw_hint;
+    extractJsonBool(js, "full_yaw_sweep", full_yaw_sweep);
+    double radius_override = -1.0;
+    extractJsonDouble(js, "search_radius_m", radius_override);
     launchAsyncMatch(hx, hy, hyaw,
-                     auto_apply ? MatchRequestKind::MANUAL_AUTO : MatchRequestKind::MANUAL_CANDIDATE);
+                     auto_apply ? MatchRequestKind::MANUAL_AUTO : MatchRequestKind::MANUAL_CANDIDATE,
+                     full_yaw_sweep, static_cast<float>(radius_override));
   } else if (action == "set_switches") {
     bool reset_origin = false;
     extractJsonBool(js, "reset_origin", reset_origin);
@@ -1309,6 +1585,7 @@ void LocalizerNode::onCommandJson(std_msgs::msg::String::ConstSharedPtr msg) {
       switched_to_no_prior = (prev_prior && !use_prior_terrain_map_);
       if (prev_prior != use_prior_terrain_map_ || reset_origin) {
         ++match_gen_;
+        reloc_confirm_ = PendingRelocConfirm{};
         mid_match_reloc_.reset();
       }
       if (!use_prior_terrain_map_) {
@@ -1318,7 +1595,7 @@ void LocalizerNode::onCommandJson(std_msgs::msg::String::ConstSharedPtr msg) {
           spawn_yaw_ = 0.0;
           if (has_odom_) {
             // Re-anchor cleanly to flat z=0.0 + body_height_m_ so previous RMUC elevated deck Z never pollutes scans!
-            applyMapBodyPose(0.0, 0.0, 0.0, /*anchor_z=*/true);
+            applyMapBodyPose(0.0, 0.0, 0.0, /*anchor_z=*/true, nullptr, nullptr, /*is_discrete_snap=*/true);
           }
         }
         if (has_odom_) {
@@ -1346,23 +1623,29 @@ void LocalizerNode::onCommandJson(std_msgs::msg::String::ConstSharedPtr msg) {
       full_mapper_.clear();
     }
     syncAutoMapperConfig();
+    publishHealth();
   } else if (action == "reload_map") {
     reloadMapFromConfig();
   } else if (action == "reset_zero") {
     {
       std::lock_guard<std::mutex> lk(state_mtx_);
       ++match_gen_;
+      pending_candidate_.valid = false;
+      reloc_confirm_ = PendingRelocConfirm{};
       mid_match_reloc_.reset();
       spawn_x_ = 0.0;
       spawn_y_ = 0.0;
       spawn_yaw_ = 0.0;
-      if (has_odom_) applyMapBodyPose(0.0, 0.0, 0.0, /*anchor_z=*/true);
+      if (has_odom_) {
+        applyMapBodyPose(0.0, 0.0, 0.0, /*anchor_z=*/true, nullptr, nullptr, /*is_discrete_snap=*/true);
+      }
       loc_mode_str_ = "PURE_LIO";
       loc_detail_str_ = "re-anchored to (0, 0, z=0) & cleared auto_map";
     }
     auto_mapper_.clear();
     full_mapper_.clear();
     syncAutoMapperConfig();
+    publishHealth();
   } else if (action == "set_quick_params") {
     {
       std::lock_guard<std::mutex> mlk(matcher_mtx_);
@@ -1391,6 +1674,127 @@ void LocalizerNode::onCommandJson(std_msgs::msg::String::ConstSharedPtr msg) {
   }
 }
 
+double LocalizerNode::computeLidarAgeLocked(
+    const std::chrono::steady_clock::time_point& now_steady,
+    double* imu_age_out) const {
+  // Assumes state_mtx_ is locked.
+  const double imu_age_s =
+      has_sensor_steady_
+          ? std::max(0.0, std::chrono::duration<double>(now_steady - last_sensor_steady_).count())
+          : 99.0;
+  if (imu_age_out) *imu_age_out = imu_age_s;
+  if (!has_odom_) return 99.0;
+  const double age_from_zlio = std::max(0.0, zlio_lidar_age_s_) + imu_age_s;
+  if (has_lidar_frame_steady_) {
+    const double age_from_frame =
+        std::max(0.0, std::chrono::duration<double>(now_steady - last_lidar_frame_steady_).count());
+    return std::max(age_from_zlio, age_from_frame);
+  }
+  return age_from_zlio;
+}
+
+localization_interfaces::msg::LocalizationHealth LocalizerNode::buildHealthMsgLocked(
+    const std::chrono::steady_clock::time_point& now_steady) {
+  // Assumes state_mtx_ is locked.
+  using Health = localization_interfaces::msg::LocalizationHealth;
+  Health h;
+  h.stamp = now();
+  h.odom_instance_id = current_instance_id_;
+  h.odom_epoch = current_epoch_;
+  h.map_epoch = map_epoch_;
+
+  const double lidar_age_s = computeLidarAgeLocked(now_steady);
+  h.lidar_age_s = static_cast<float>(std::min(lidar_age_s, 999.0));
+
+  const MatchResult& diag_match =
+      (last_soft_match_.filtered_source_points > 0)
+          ? last_soft_match_
+          : (pending_candidate_.valid ? pending_candidate_.result : last_soft_match_);
+  h.inlier_ratio = std::isfinite(diag_match.inlier_ratio)
+                       ? static_cast<float>(std::clamp(diag_match.inlier_ratio, 0.0, 1.0))
+                       : 0.0f;
+  h.rmse_m = std::isfinite(diag_match.rmse_m)
+                 ? static_cast<float>(std::clamp(diag_match.rmse_m, 0.0, 99.0))
+                 : 99.0f;
+
+  const bool has_prior = cached_has_prior_.load(std::memory_order_relaxed);
+  const bool need_startup_match = use_prior_terrain_map_ && match_on_startup_ && has_prior;
+  const bool startup_locked = !need_startup_match || startup_match_done_;
+
+  if (frontend_failed_) {
+    h.health_mode = Health::MODE_FRONTEND_FAILED;
+    h.locked = false;
+    h.diverged = true;
+    h.recommended_max_vel_mps = 0.0f;
+  } else if (!has_odom_) {
+    h.health_mode = Health::MODE_STARTUP_UNLOC;
+    h.locked = false;
+    h.diverged = false;
+    h.recommended_max_vel_mps = 1.4f;
+  } else if (lidar_age_s > 1.5 || zlio_tracking_state_ == 2) {
+    h.health_mode = Health::MODE_LIDAR_BLACKOUT;
+    h.locked = startup_locked;
+    h.diverged = true;
+    h.recommended_max_vel_mps = 0.8f;
+  } else if (lidar_age_s > 0.15 || zlio_tracking_state_ == 1) {
+    h.health_mode = Health::MODE_COASTING_IMU;
+    h.locked = startup_locked;
+    h.diverged = false;
+    h.recommended_max_vel_mps = 1.2f;
+  } else if (need_startup_match && !startup_match_done_) {
+    // Decision A2 (Startup Never-Strike): allow NavNode to operate on spawn_pose_self + LIO at 1.4 m/s
+    // while background startup matching keeps trying every 2s until GREEN lock!
+    h.health_mode = Health::MODE_STARTUP_UNLOC;
+    h.locked = false;
+    h.diverged = false;
+    h.recommended_max_vel_mps = 1.4f;
+    if (has_first_sensor_steady_ &&
+        std::chrono::duration<double>(now_steady - first_sensor_steady_).count() >= 2.0 &&
+        loc_mode_str_ == "WAIT_STARTUP_MATCH") {
+      loc_mode_str_ = "STARTUP_UNLOC";
+      loc_detail_str_ = "startup match pending >2.0s; operating on spawn+LIO (capped 1.4m/s)";
+    }
+  } else if (loc_mode_str_ == "DEGRADED_LIO" ||
+             (use_prior_terrain_map_ && has_prior && continuous_match_correction_ &&
+              last_soft_match_.filtered_source_points > 0 &&
+              last_soft_match_.confidence == MatchConfidence::RED)) {
+    h.health_mode = Health::MODE_DEGRADED_LIO;
+    h.locked = true;
+    h.diverged = (mid_match_reloc_.consecutiveRedCount() >= 3);
+    h.recommended_max_vel_mps = 1.5f;
+  } else {
+    h.health_mode = Health::MODE_LOCKED;
+    h.locked = true;
+    h.diverged = false;
+    h.recommended_max_vel_mps = 0.0f;  // unlimited
+  }
+  return h;
+}
+
+void LocalizerNode::publishHealth() {
+  localization_interfaces::msg::LocalizationHealth h;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    const auto now_steady = std::chrono::steady_clock::now();
+    // Also detect steady-clock blackout transition even if FrontendOdometry stopped arriving
+    const double lidar_age_s = computeLidarAgeLocked(now_steady);
+    if (has_odom_ && lidar_age_s > 0.25) {
+      if (!in_lidar_blackout_) {
+        in_lidar_blackout_ = true;
+        blackout_start_steady_ = now_steady;
+        pre_blackout_pose_map_ = last_T_map_body_;
+        blackout_max_lidar_age_s_ = lidar_age_s;
+      } else {
+        blackout_max_lidar_age_s_ = std::max(blackout_max_lidar_age_s_, lidar_age_s);
+      }
+    }
+    h = buildHealthMsgLocked(now_steady);
+    last_published_health_mode_ = h.health_mode;
+    last_published_map_epoch_ = h.map_epoch;
+  }
+  health_pub_->publish(h);
+}
+
 void LocalizerNode::publishStatusJson() {
   std::ostringstream os;
   os << std::fixed << std::setprecision(3);
@@ -1400,21 +1804,40 @@ void LocalizerNode::publishStatusJson() {
   const size_t prior_pts = cached_prior_pts_.load(std::memory_order_relaxed);
 
   std::lock_guard<std::mutex> lk(state_mtx_);
-  const double sensor_age_s =
-      has_sensor_steady_
-          ? std::max(0.0, std::chrono::duration<double>(
-                              std::chrono::steady_clock::now() - last_sensor_steady_).count())
-          : 99.0;
+  const auto now_steady = std::chrono::steady_clock::now();
+  double imu_age_s = 99.0;
+  const double lidar_age_s = computeLidarAgeLocked(now_steady, &imu_age_s);
+  const auto health = buildHealthMsgLocked(now_steady);
+
+  // Display pending candidate overlay when one is waiting for operator review; otherwise live 2Hz match!
+  const MatchResult& shown_match =
+      pending_candidate_.valid ? pending_candidate_.result : last_soft_match_;
+  const std::string effective_mode_str = [&]() -> std::string {
+    using H = localization_interfaces::msg::LocalizationHealth;
+    if (health.health_mode == H::MODE_FRONTEND_FAILED) return "FRONTEND_FAILED";
+    if (health.health_mode == H::MODE_LIDAR_BLACKOUT) return "LIDAR_BLACKOUT";
+    if (health.health_mode == H::MODE_COASTING_IMU) return "COASTING_IMU";
+    return loc_mode_str_;
+  }();
+
   const double px = last_T_map_body_.translation().x();
   const double py = last_T_map_body_.translation().y();
   const double pz = last_T_map_body_.translation().z();
   const double pyaw = yawOf(last_T_map_body_.linear());
 
   os << "{"
-     << "\"mode\":\"" << jsonEscape(loc_mode_str_) << "\","
+     << "\"mode\":\"" << jsonEscape(effective_mode_str) << "\","
      << "\"detail\":\"" << jsonEscape(loc_detail_str_) << "\","
-     << "\"sensor_age_s\":" << sensor_age_s << ","
+     << "\"health_mode\":" << static_cast<int>(health.health_mode) << ","
+     << "\"locked\":" << (health.locked ? "true" : "false") << ","
+     << "\"diverged\":" << (health.diverged ? "true" : "false") << ","
+     << "\"map_epoch\":" << map_epoch_ << ","
+     << "\"recommended_max_vel_mps\":" << health.recommended_max_vel_mps << ","
+     << "\"sensor_age_s\":" << imu_age_s << ","
+     << "\"imu_age_s\":" << imu_age_s << ","
+     << "\"lidar_age_s\":" << lidar_age_s << ","
      << "\"has_odom\":" << (has_odom_ ? "true" : "false") << ","
+     << "\"has_pending_candidate\":" << (pending_candidate_.valid ? "true" : "false") << ","
      << "\"pause_match_update\":" << (pause_match_update_ ? "true" : "false") << ","
      << "\"pose\":{\"x\":" << px << ",\"y\":" << py << ",\"z\":" << pz << ",\"yaw\":" << pyaw << "},"
      << "\"switches\":{"
@@ -1439,30 +1862,30 @@ void LocalizerNode::publishStatusJson() {
      << "\"auto_map_path\":\"" << jsonEscape(auto_mapper_.outputPath()) << "\","
      << "\"auto_map_full_path\":\"" << jsonEscape(full_mapper_.outputPath()) << "\","
      << "\"match\":{"
-     << "\"confidence\":\"" << confidenceName(last_match_.confidence) << "\","
-     << "\"inlier_ratio\":" << last_match_.inlier_ratio << ","
-     << "\"rmse_m\":" << last_match_.rmse_m << ","
-     << "\"offset_m\":" << last_match_.offset_from_hint_m << ","
-     << "\"filtered_pts\":" << last_match_.filtered_source_points << ","
-     << "\"candidate_x\":" << last_match_.pose_map.translation().x() << ","
-     << "\"candidate_y\":" << last_match_.pose_map.translation().y() << ","
-     << "\"candidate_yaw\":" << yawOf(last_match_.pose_map.linear()) << ","
-     << "\"summary\":\"" << jsonEscape(last_match_.summary) << "\","
+     << "\"confidence\":\"" << confidenceName(shown_match.confidence) << "\","
+     << "\"inlier_ratio\":" << shown_match.inlier_ratio << ","
+     << "\"rmse_m\":" << shown_match.rmse_m << ","
+     << "\"offset_m\":" << shown_match.offset_from_hint_m << ","
+     << "\"filtered_pts\":" << shown_match.filtered_source_points << ","
+     << "\"candidate_x\":" << shown_match.pose_map.translation().x() << ","
+     << "\"candidate_y\":" << shown_match.pose_map.translation().y() << ","
+     << "\"candidate_yaw\":" << yawOf(shown_match.pose_map.linear()) << ","
+     << "\"summary\":\"" << jsonEscape(shown_match.summary) << "\","
      << "\"inliers_2d\":[";
-  const size_t inl_step = std::max<size_t>(1, last_match_.inliers_2d.size() / 250);
+  const size_t inl_step = std::max<size_t>(1, shown_match.inliers_2d.size() / 250);
   bool first = true;
-  for (size_t i = 0; i < last_match_.inliers_2d.size(); i += inl_step) {
+  for (size_t i = 0; i < shown_match.inliers_2d.size(); i += inl_step) {
     if (!first) os << ",";
     first = false;
-    os << "[" << last_match_.inliers_2d[i].x() << "," << last_match_.inliers_2d[i].y() << "]";
+    os << "[" << shown_match.inliers_2d[i].x() << "," << shown_match.inliers_2d[i].y() << "]";
   }
   os << "],\"outliers_2d\":[";
-  const size_t out_step = std::max<size_t>(1, last_match_.outliers_2d.size() / 250);
+  const size_t out_step = std::max<size_t>(1, shown_match.outliers_2d.size() / 250);
   first = true;
-  for (size_t i = 0; i < last_match_.outliers_2d.size(); i += out_step) {
+  for (size_t i = 0; i < shown_match.outliers_2d.size(); i += out_step) {
     if (!first) os << ",";
     first = false;
-    os << "[" << last_match_.outliers_2d[i].x() << "," << last_match_.outliers_2d[i].y() << "]";
+    os << "[" << shown_match.outliers_2d[i].x() << "," << shown_match.outliers_2d[i].y() << "]";
   }
   os << "]}}";
 

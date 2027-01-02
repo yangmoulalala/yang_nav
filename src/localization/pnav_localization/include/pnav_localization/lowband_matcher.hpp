@@ -108,7 +108,11 @@ private:
   PointList rejectTerrainFloors(const PointList& src_leveled, const Eigen::Isometry3d& pose_map) const;
   MatchResult refineLocalFiltered(const PointList& src,
                                   const Eigen::Isometry3d& initial_pose,
-                                  double max_corr_override_m) const;
+                                  double max_corr_override_m,
+                                  const Eigen::Isometry3d* trust_anchor = nullptr,
+                                  double max_walk_xy_m = -1.0,
+                                  double max_walk_yaw_rad = -1.0) const;
+  static std::string formatSummary(const MatchResult& res, const std::string& extra_note = "");
   struct Impl;
   MatcherConfig cfg_;
   std::unique_ptr<Impl> impl_;

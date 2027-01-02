@@ -154,11 +154,11 @@ bool LowBandMatcher::loadPriorCloud(const PointList& raw_prior, float z_min_over
       3, *impl_->adaptor, nanoflann::KDTreeSingleIndexAdaptorParams(16));
   impl_->tree->buildIndex();
 
-  // Precompute local surface normals via k-NN PCA.
+  // Precompute local surface normals via k-NN PCA (capped at 2 threads to never starve 50Hz MPPI).
   const size_t n = impl_->prior_pts.size();
   impl_->prior_normals.assign(n, Eigen::Vector3f::Zero());
   constexpr size_t K = 10;
-  #pragma omp parallel for schedule(static)
+  #pragma omp parallel for schedule(static) num_threads(2)
   for (size_t i = 0; i < n; ++i) {
     uint32_t indices[K];
     float dists_sq[K];
@@ -299,9 +299,26 @@ MatchResult LowBandMatcher::refineLocal(const PointList& source_leveled,
   return refineLocalFiltered(src, initial_pose, max_corr_override_m);
 }
 
+std::string LowBandMatcher::formatSummary(const MatchResult& res, const std::string& extra_note) {
+  std::ostringstream oss;
+  oss << confidenceName(res.confidence)
+      << " inlier=" << static_cast<int>(res.inlier_ratio * 100.0) << "%"
+      << " rmse=" << res.rmse_m << "m"
+      << " pts=" << res.filtered_source_points
+      << " inl=" << res.inlier_count
+      << (res.degenerate_truncated ? " (partial-rank)" : "");
+  if (!extra_note.empty()) {
+    oss << " " << extra_note;
+  }
+  return oss.str();
+}
+
 MatchResult LowBandMatcher::refineLocalFiltered(const PointList& src,
                                                 const Eigen::Isometry3d& initial_pose,
-                                                double max_corr_override_m) const {
+                                                double max_corr_override_m,
+                                                const Eigen::Isometry3d* trust_anchor,
+                                                double max_walk_xy_m,
+                                                double max_walk_yaw_rad) const {
   MatchResult res;
   if (!initial_pose.translation().allFinite() || !initial_pose.linear().allFinite()) {
     res.pose_map = Eigen::Isometry3d::Identity();
@@ -325,6 +342,12 @@ MatchResult LowBandMatcher::refineLocalFiltered(const PointList& src,
   double tz = initial_pose.translation().z();
   const double init_z = tz;
   double yaw = extractYaw(initial_pose.linear());
+
+  const Eigen::Isometry3d& anchor = trust_anchor ? *trust_anchor : initial_pose;
+  const double anchor_x = anchor.translation().x();
+  const double anchor_y = anchor.translation().y();
+  const double anchor_z = anchor.translation().z();
+  const double anchor_yaw = extractYaw(anchor.linear());
 
   const double max_corr = (max_corr_override_m > 0.0) ? max_corr_override_m
                                                       : static_cast<double>(cfg_.max_correspondence_m);
@@ -390,52 +413,85 @@ MatchResult LowBandMatcher::refineLocalFiltered(const PointList& src,
 
     if (used < 12) break;
 
-    // True Gaussian z-prior around initial_pose.z: 0.5 * w_z * (tz - init_z)^2
-    // prevents cumulative vertical drift across ICP iterations when live walls rise above prior_zmax.
+    // Decouple Z from 3x3 horizontal (x, y, yaw) Partial-Rank degeneracy check via exact Schur complement!
+    // Putting kZPriorWeight=50.0 into a 4x4 eigensolve inflates lambda_max on sparse frames and falsely
+    // truncates valid XY walls. Eliminating Z first preserves exact Z coupling while checking horizontal rank only.
     constexpr double kZPriorWeight = 50.0;
-    H(2, 2) += kZPriorWeight;
-    b(2) += kZPriorWeight * (tz - init_z);
+    const double Hzz = H(2, 2) + kZPriorWeight;
+    const double bz = b(2) + kZPriorWeight * (tz - init_z);
 
-    // Characteristic lever arm scaling so translation (m) and rotation (rad * L_arm) share the same scale
-    // before Partial-Rank eigenvalue truncation (prevents large r^2 yaw Hessian from starving XY!).
+    Eigen::Matrix3d H_xyw;
+    H_xyw << H(0, 0), H(0, 1), H(0, 3),
+             H(1, 0), H(1, 1), H(1, 3),
+             H(3, 0), H(3, 1), H(3, 3);
+    const Eigen::Vector3d h_z(H(0, 2), H(1, 2), H(3, 2));
+    const Eigen::Vector3d b_xyw(b(0), b(1), b(3));
+
+    const Eigen::Matrix3d H_horiz =
+        0.5 * ((H_xyw - (h_z * h_z.transpose()) / Hzz) +
+               (H_xyw - (h_z * h_z.transpose()) / Hzz).transpose());
+    const Eigen::Vector3d b_horiz = b_xyw - (bz / Hzz) * h_z;
+
+    // Characteristic lever arm scaling so horizontal translation (m) and yaw (rad * L_arm) share scale
+    // before 3x3 Partial-Rank eigenvalue truncation (prevents sliding along long straight walls!).
     constexpr double kLeverArm = 3.5;
-    Eigen::Vector4d D;
-    D << 1.0, 1.0, 1.0, 1.0 / kLeverArm;
-    const Eigen::Matrix4d H_scaled = D.asDiagonal() * H * D.asDiagonal();
-    const Eigen::Vector4d b_scaled = D.asDiagonal() * b;
+    Eigen::Vector3d D3;
+    D3 << 1.0, 1.0, 1.0 / kLeverArm;
+    const Eigen::Matrix3d H3_scaled = D3.asDiagonal() * H_horiz * D3.asDiagonal();
+    const Eigen::Vector3d b3_scaled = D3.asDiagonal() * b_horiz;
 
-    // Partial-Rank 4x4 Hessian eigenvalue truncation (prevents sliding along long straight walls!)
-    Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> es(H_scaled);
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(H3_scaled);
     if (es.info() != Eigen::Success) break;
-    const Eigen::Vector4d evals = es.eigenvalues();
-    const Eigen::Matrix4d evecs = es.eigenvectors();
+    const Eigen::Vector3d evals = es.eigenvalues();
+    const Eigen::Matrix3d evecs = es.eigenvectors();
     const double lmax = evals.maxCoeff();
     if (lmax <= 1e-6) break;
 
-    Eigen::Vector4d step_scaled = Eigen::Vector4d::Zero();
+    Eigen::Vector3d step3_scaled = Eigen::Vector3d::Zero();
     const double thresh = static_cast<double>(cfg_.degeneracy_eigen_ratio) * lmax;
-    for (int k = 0; k < 4; ++k) {
+    bool iter_truncated = false;
+    for (int k = 0; k < 3; ++k) {
       if (evals(k) >= thresh) {
-        const Eigen::Vector4d v = evecs.col(k);
-        step_scaled -= (v.dot(b_scaled) / (evals(k) + 1e-6)) * v;
+        const Eigen::Vector3d v = evecs.col(k);
+        step3_scaled -= (v.dot(b3_scaled) / (evals(k) + 1e-6)) * v;
       } else {
-        any_truncated = true;
+        iter_truncated = true;
       }
     }
-    Eigen::Vector4d step = D.asDiagonal() * step_scaled;
+    any_truncated = iter_truncated;
+    const Eigen::Vector3d step_xyw = D3.asDiagonal() * step3_scaled;
+    const double step_z = -(bz + h_z.dot(step_xyw)) / Hzz;
 
     // Clamp single-iteration step for stability
-    step(0) = std::clamp(step(0), -0.35, 0.35);
-    step(1) = std::clamp(step(1), -0.35, 0.35);
-    step(2) = std::clamp(step(2), -0.05, 0.05);
-    step(3) = std::clamp(step(3), -0.25, 0.25);
+    const double sx = std::clamp(step_xyw(0), -0.35, 0.35);
+    const double sy = std::clamp(step_xyw(1), -0.35, 0.35);
+    const double sz = std::clamp(step_z, -0.05, 0.05);
+    const double syaw = std::clamp(step_xyw(2), -0.25, 0.25);
 
-    tx += step(0);
-    ty += step(1);
-    tz += step(2);
-    yaw = std::atan2(std::sin(yaw + step(3)), std::cos(yaw + step(3)));
+    tx += sx;
+    ty += sy;
+    tz = std::clamp(tz + sz, anchor_z - 0.20, anchor_z + 0.20);
+    yaw = std::atan2(std::sin(yaw + syaw), std::cos(yaw + syaw));
 
-    if (step.head<2>().norm() < 1e-3 && std::abs(step(3)) < 1e-3) break;
+    // Trust-region clamp on cumulative ICP walk from the seed anchor (prevents 14m runaway walks!)
+    if (max_walk_xy_m > 0.0) {
+      const double wdx = tx - anchor_x;
+      const double wdy = ty - anchor_y;
+      const double wd = std::hypot(wdx, wdy);
+      if (wd > max_walk_xy_m && wd > 1e-6) {
+        tx = anchor_x + wdx * (max_walk_xy_m / wd);
+        ty = anchor_y + wdy * (max_walk_xy_m / wd);
+      }
+    }
+    if (max_walk_yaw_rad > 0.0) {
+      const double wdyaw = std::atan2(std::sin(yaw - anchor_yaw), std::cos(yaw - anchor_yaw));
+      if (std::abs(wdyaw) > max_walk_yaw_rad) {
+        const double clamped = std::clamp(wdyaw, -max_walk_yaw_rad, max_walk_yaw_rad);
+        yaw = std::atan2(std::sin(anchor_yaw + clamped), std::cos(anchor_yaw + clamped));
+      }
+    }
+
+    if (std::hypot(sx, sy) < 1e-3 && std::abs(syaw) < 1e-3) break;
   }
 
   // Final evaluation & 2D overlay extraction (strictly using filtered low-band source as denominator!)
@@ -474,25 +530,24 @@ MatchResult LowBandMatcher::refineLocalFiltered(const PointList& src,
     }
   }
 
+  res.filtered_source_points = eval_total;
   res.inlier_count = inliers;
   res.inlier_ratio = (eval_total > 0) ? (static_cast<double>(inliers) / static_cast<double>(eval_total)) : 0.0;
   res.rmse_m = (inliers > 0) ? std::sqrt(sum_sq_inl / static_cast<double>(inliers)) : 99.0;
 
-  if (res.inlier_ratio >= cfg_.good_inlier_ratio && res.rmse_m <= cfg_.good_rmse_m) {
+  constexpr int kMinGreenInliers = 35;
+  if (res.inlier_ratio >= cfg_.good_inlier_ratio &&
+      res.rmse_m <= cfg_.good_rmse_m &&
+      res.inlier_count >= kMinGreenInliers &&
+      !res.degenerate_truncated) {
     res.confidence = MatchConfidence::GREEN;
-  } else if (res.inlier_ratio >= cfg_.warn_inlier_ratio) {
+  } else if (res.inlier_ratio >= cfg_.warn_inlier_ratio && res.inlier_count >= 15) {
     res.confidence = MatchConfidence::YELLOW;
   } else {
     res.confidence = MatchConfidence::RED;
   }
 
-  std::ostringstream oss;
-  oss << confidenceName(res.confidence)
-      << " inlier=" << static_cast<int>(res.inlier_ratio * 100.0) << "%"
-      << " rmse=" << res.rmse_m << "m"
-      << " pts=" << eval_total
-      << (any_truncated ? " (partial-rank)" : "");
-  res.summary = oss.str();
+  res.summary = formatSummary(res);
   return res;
 }
 
@@ -624,7 +679,8 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
   }
 
   const float coarse_inl_sq = 0.30f * 0.30f;
-  #pragma omp parallel for schedule(dynamic, 32)
+  // Cap OpenMP to 2 threads so async global relocalization never starves 50Hz MPPI in pnav_container!
+  #pragma omp parallel for schedule(dynamic, 32) num_threads(2)
   for (size_t i = 0; i < hyps.size(); ++i) {
     const auto& h = hyps[i];
     const double c = std::cos(h.yaw), s = std::sin(h.yaw);
@@ -654,59 +710,138 @@ MatchResult LowBandMatcher::matchAroundHint(const PointList& source_leveled,
 
   std::sort(hyps.begin(), hyps.end(), [](const Hyp& a, const Hyp& b) { return a.score > b.score; });
 
-  // Refine top 12 distinct hypotheses (coarse-to-fine), pick highest quality, AND check peak ambiguity!
-  const size_t top_k = std::min<size_t>(12, hyps.size());
-  std::vector<MatchResult> refined;
-  refined.reserve(top_k);
-  MatchResult best;
-  best.pose_map = hint_pose;
-  double best_metric = -1e9;
-  size_t best_idx = 0;
+  // Spatial + Yaw Non-Maximum Suppression (NMS) before fine ICP:
+  // Select up to 10 distinct local peaks separated by >= 0.70m OR >= 25 deg so 12 copies of one
+  // broad false wall peak can NEVER fill Top-K and mask the real peak or bypass ambiguity detection!
+  constexpr size_t kMaxDistinctPeaks = 10;
+  constexpr double kNmsDistM = 0.70;
+  constexpr double kNmsYawRad = 25.0 * M_PI / 180.0;
+  std::vector<Hyp> nms_hyps;
+  nms_hyps.reserve(kMaxDistinctPeaks);
+  for (const auto& h : hyps) {
+    if (h.score <= 0.0 && !nms_hyps.empty()) break;
+    bool suppressed = false;
+    for (const auto& kept : nms_hyps) {
+      const double dxy = std::hypot(h.x - kept.x, h.y - kept.y);
+      const double dyaw = std::abs(std::atan2(std::sin(h.yaw - kept.yaw), std::cos(h.yaw - kept.yaw)));
+      if (dxy < kNmsDistM && dyaw < kNmsYawRad) {
+        suppressed = true;
+        break;
+      }
+    }
+    if (!suppressed) {
+      nms_hyps.push_back(h);
+      if (nms_hyps.size() >= kMaxDistinctPeaks) break;
+    }
+  }
 
-  for (size_t i = 0; i < top_k; ++i) {
-    const Eigen::Isometry3d seed = makePose4D(hyps[i].x, hyps[i].y, hyps[i].z, hyps[i].yaw);
+  // Trust-region cap on ICP walk from each coarse seed (prevents multi-meter walks outside the search disk!).
+  const double max_walk_xy = std::max(1.2 * xy_step, 0.90);
+  constexpr double kMaxWalkYawRad = 25.0 * M_PI / 180.0;
+
+  std::vector<MatchResult> refined;
+  refined.reserve(nms_hyps.size());
+  int max_eval_pts = 0;
+
+  for (const auto& h : nms_hyps) {
+    const Eigen::Isometry3d seed = makePose4D(h.x, h.y, h.z, h.yaw);
     MatchResult fine_ref;
     if (use_terrain) {
       const PointList coarse_seed_src =
           filterSourceForPose(source_leveled, seed, z_min_override_m, z_max_override_m);
-      const MatchResult coarse_ref = refineLocalFiltered(coarse_seed_src, seed, 0.80);
+      const MatchResult coarse_ref = refineLocalFiltered(
+          coarse_seed_src, seed, 0.80, &seed, max_walk_xy, kMaxWalkYawRad);
       const PointList fine_seed_src =
           filterSourceForPose(source_leveled, coarse_ref.pose_map, z_min_override_m, z_max_override_m);
-      fine_ref = refineLocalFiltered(fine_seed_src, coarse_ref.pose_map, cfg_.max_correspondence_m);
+      fine_ref = refineLocalFiltered(
+          fine_seed_src, coarse_ref.pose_map, cfg_.max_correspondence_m, &seed, max_walk_xy, kMaxWalkYawRad);
     } else {
-      const MatchResult coarse_ref = refineLocalFiltered(src_flat, seed, 0.80);
-      fine_ref = refineLocalFiltered(src_flat, coarse_ref.pose_map, cfg_.max_correspondence_m);
+      const MatchResult coarse_ref = refineLocalFiltered(
+          src_flat, seed, 0.80, &seed, max_walk_xy, kMaxWalkYawRad);
+      fine_ref = refineLocalFiltered(
+          src_flat, coarse_ref.pose_map, cfg_.max_correspondence_m, &seed, max_walk_xy, kMaxWalkYawRad);
     }
-    const double metric = fine_ref.inlier_ratio - 2.0 * std::min(fine_ref.rmse_m, 0.5);
-    refined.push_back(fine_ref);
-    if (metric > best_metric) {
-      best_metric = metric;
-      best = fine_ref;
-      best_idx = refined.size() - 1;
+    fine_ref.offset_from_hint_m = (fine_ref.pose_map.translation().head<2>() -
+                                   hint_pose.translation().head<2>()).norm();
+    max_eval_pts = std::max(max_eval_pts, fine_ref.filtered_source_points);
+    refined.push_back(std::move(fine_ref));
+  }
+
+  if (refined.empty()) {
+    MatchResult res;
+    res.pose_map = hint_pose;
+    res.summary = "RED no valid search hypotheses inside arena ROI";
+    return res;
+  }
+
+  // Coverage-consistent combined scoring so a hypothesis that shrinks its filtered point denominator
+  // (e.g. by mapping walls onto floor cells) cannot beat a full-coverage true pose, plus mild
+  // hint-prior tie-breaking when symmetric aliases tie in geometric quality.
+  const double coverage_ref = std::max(1.0, 0.65 * static_cast<double>(max_eval_pts));
+  auto combinedScoreOf = [&](const MatchResult& m) -> double {
+    const double coverage = std::min(1.0, static_cast<double>(m.filtered_source_points) / coverage_ref);
+    const double eff_inlier = m.inlier_ratio * coverage;
+    return eff_inlier - 2.0 * std::min(m.rmse_m, 0.5);
+  };
+
+  std::vector<double> combined_scores(refined.size(), -1e9);
+  size_t best_idx = 0;
+  double best_rank_metric = -1e9;
+  for (size_t i = 0; i < refined.size(); ++i) {
+    combined_scores[i] = combinedScoreOf(refined[i]);
+    const double hint_tiebreak = -0.008 * std::min(refined[i].offset_from_hint_m, 5.0);
+    const double out_of_disk_pen = (refined[i].offset_from_hint_m > r + 0.60) ? -0.35 : 0.0;
+    const double rank_metric = combined_scores[i] + hint_tiebreak + out_of_disk_pen;
+    if (rank_metric > best_rank_metric) {
+      best_rank_metric = rank_metric;
+      best_idx = i;
     }
   }
 
-  // Ambiguity check: if a far-away distinct hypothesis (>= 0.60m or >= 25 deg away) scores within 8%
-  // of the best peak's inlier ratio, downgrade GREEN -> YELLOW so startup never auto-jumps to a false alias!
+  MatchResult best = refined[best_idx];
+  const double best_combined = combined_scores[best_idx];
+  std::string extra_note;
+
+  // Scale-aware ambiguity check: compare distinct runner-up peaks (>= 0.60m or >= 25 deg away)
+  // using combined score (inlier_ratio - 2.0 * rmse) AND relative RMSE (<= max(best.rmse * 1.8, 0.055))
+  // + hint-prior tie-breaking so a razor-sharp 97.9%/3cm true pose is NEVER downgraded by a blurry
+  // 90%/10.5cm false alias, while genuine equal-sharpness symmetric aliases ARE flagged YELLOW!
   if (best.confidence == MatchConfidence::GREEN) {
     const Eigen::Vector2d best_xy = best.pose_map.translation().head<2>();
     const double best_yaw = extractYaw(best.pose_map.linear());
+    const double rel_rmse_cap =
+        std::min(static_cast<double>(cfg_.good_rmse_m) * 1.25, std::max(best.rmse_m * 1.8, 0.055));
     for (size_t i = 0; i < refined.size(); ++i) {
       if (i == best_idx) continue;
-      const double dxy = (refined[i].pose_map.translation().head<2>() - best_xy).norm();
-      const double dyaw = std::abs(std::atan2(std::sin(extractYaw(refined[i].pose_map.linear()) - best_yaw),
-                                              std::cos(extractYaw(refined[i].pose_map.linear()) - best_yaw)));
-      if ((dxy > 0.60 || dyaw > 25.0 * M_PI / 180.0) &&
-          refined[i].inlier_ratio >= best.inlier_ratio - 0.08 &&
-          refined[i].rmse_m <= cfg_.good_rmse_m * 1.35) {
-        best.confidence = MatchConfidence::YELLOW;
-        best.summary += " (ambiguous-peak)";
-        break;
+      const auto& cand = refined[i];
+      if (cand.inlier_count < 25) continue;
+      const double dxy = (cand.pose_map.translation().head<2>() - best_xy).norm();
+      const double dyaw = std::abs(std::atan2(std::sin(extractYaw(cand.pose_map.linear()) - best_yaw),
+                                              std::cos(extractYaw(cand.pose_map.linear()) - best_yaw)));
+      if (dxy <= 0.60 && dyaw <= 25.0 * M_PI / 180.0) continue;
+
+      const bool score_close = (combined_scores[i] >= best_combined - 0.07);
+      const bool rmse_comparable = (cand.rmse_m <= rel_rmse_cap);
+      if (score_close && rmse_comparable) {
+        // Hint-prior tie-breaker: if best sits close to hint while runner-up is far away AND best
+        // leads in combined score, trust the hint-supported sharp peak.
+        const bool hint_prefers_best =
+            (best.offset_from_hint_m <= 0.60) &&
+            (cand.offset_from_hint_m >= best.offset_from_hint_m + 1.50) &&
+            (best_combined > combined_scores[i] + 0.02);
+        if (!hint_prefers_best) {
+          best.confidence = MatchConfidence::YELLOW;
+          extra_note = "(ambiguous-peak)";
+          break;
+        }
       }
     }
   }
+
   best.offset_from_hint_m = (best.pose_map.translation().head<2>() -
                              hint_pose.translation().head<2>()).norm();
+  // ALWAYS construct final summary AFTER final confidence determination (never "GREEN ... (ambiguous-peak)"!).
+  best.summary = formatSummary(best, extra_note);
   return best;
 }
 

@@ -8,6 +8,7 @@
 #include <localization_interfaces/msg/frontend_frame.hpp>
 #include <localization_interfaces/msg/frontend_odometry.hpp>
 #include <localization_interfaces/msg/frontend_session.hpp>
+#include <localization_interfaces/msg/localization_health.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -1132,6 +1133,350 @@ TEST(LocalizerNodeTest, DecoupledMidMatchRelocalizerSwitchOffVsOnAndPauseGate) {
   EXPECT_NE(last_status.find("\"mid_match_reloc_applied\":1"), std::string::npos) << last_status;
   EXPECT_NEAR(last_odom.pose.pose.position.x, true_x, 0.12);
   EXPECT_NEAR(last_odom.pose.pose.position.y, true_y, 0.12);
+
+  exec.remove_node(loc_node);
+  exec.remove_node(tester);
+  loc_node.reset();
+  tester.reset();
+  std::filesystem::remove(cfg_path);
+  std::filesystem::remove_all(work_dir);
+}
+
+TEST(LocalizerNodeTest, ApplyPoseWithoutYawPreservesSpinningYawAndIncrementsMapEpoch) {
+  RclcppGuard guard;
+  const auto session_dir = std::filesystem::temp_directory_path() / "pnav_test_loc_spin_apply";
+  std::filesystem::remove_all(session_dir);
+  const std::string cfg_path = writeTempNavConfig(
+      "pnav_test_loc_spin_apply.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: false\n"
+      "  match_on_startup: false\n"
+      "  continuous_match_correction: false\n"
+      "arena:\n"
+      "  spawn_pose_self: [1.0, 1.0, 0.0]\n"
+      "  gimbal_height_m: 0.05\n");
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto loc_node = std::make_shared<pnav_localization::LocalizerNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("localizer_spin_apply_tester");
+
+  nav_msgs::msg::Odometry last_odom;
+  localization_interfaces::msg::LocalizationHealth last_health;
+  bool got_health = false;
+  auto odom_sub = tester->create_subscription<nav_msgs::msg::Odometry>(
+      "/localization/odometry", 20, [&](const nav_msgs::msg::Odometry::SharedPtr m) { last_odom = *m; });
+  auto health_sub = tester->create_subscription<localization_interfaces::msg::LocalizationHealth>(
+      "/localization/health", 20, [&](const localization_interfaces::msg::LocalizationHealth::SharedPtr m) {
+        last_health = *m;
+        got_health = true;
+      });
+  auto pred_pub = tester->create_publisher<localization_interfaces::msg::FrontendOdometry>("/frontend/odometry", 20);
+  auto cmd_pub = tester->create_publisher<std_msgs::msg::String>("/localization/command_json", 10);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(loc_node);
+  exec.add_node(tester);
+  auto pump = [&](int ms = 50) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  pump(60);
+
+  // 1. Establish initial odom at yaw=0, then spin to yaw=1.85 rad!
+  const double spun_yaw = 1.85;
+  {
+    localization_interfaces::msg::FrontendOdometry m;
+    m.instance_id = 1;
+    m.epoch = 1;
+    m.odometry.header.stamp = makeStamp(1, 0);
+    m.odometry.pose.pose.orientation.w = 1.0;
+    pred_pub->publish(m);
+    pump(40);
+
+    m.odometry.header.stamp = makeStamp(1, 100000000u);
+    const Eigen::Quaterniond q(Eigen::AngleAxisd(spun_yaw, Eigen::Vector3d::UnitZ()));
+    m.odometry.pose.pose.orientation.x = q.x();
+    m.odometry.pose.pose.orientation.y = q.y();
+    m.odometry.pose.pose.orientation.z = q.z();
+    m.odometry.pose.pose.orientation.w = q.w();
+    pred_pub->publish(m);
+    pump(60);
+  }
+  ASSERT_TRUE(got_health);
+  const uint64_t epoch_before = last_health.map_epoch;
+
+  // 2. Send apply_pose with x, y ONLY (omitting "yaw"): must preserve spun_yaw (1.85), NEVER spawn_yaw (0.0)!
+  {
+    std_msgs::msg::String cmd;
+    cmd.data = "{\"action\":\"apply_pose\",\"x\":3.5,\"y\":4.2}";
+    cmd_pub->publish(cmd);
+    pump(60);
+
+    localization_interfaces::msg::FrontendOdometry m;
+    m.instance_id = 1;
+    m.epoch = 1;
+    m.odometry.header.stamp = makeStamp(1, 200000000u);
+    const Eigen::Quaterniond q(Eigen::AngleAxisd(spun_yaw, Eigen::Vector3d::UnitZ()));
+    m.odometry.pose.pose.orientation.x = q.x();
+    m.odometry.pose.pose.orientation.y = q.y();
+    m.odometry.pose.pose.orientation.z = q.z();
+    m.odometry.pose.pose.orientation.w = q.w();
+    pred_pub->publish(m);
+    pump(60);
+  }
+
+  EXPECT_NEAR(last_odom.pose.pose.position.x, 3.5, 1e-3);
+  EXPECT_NEAR(last_odom.pose.pose.position.y, 4.2, 1e-3);
+  const auto& qo = last_odom.pose.pose.orientation;
+  const double out_yaw = std::atan2(2.0 * (qo.w * qo.z + qo.x * qo.y),
+                                    1.0 - 2.0 * (qo.y * qo.y + qo.z * qo.z));
+  EXPECT_NEAR(out_yaw, spun_yaw, 1e-3)
+      << "apply_pose omitting 'yaw' overwrote spinning robot yaw with spawn_yaw_!";
+  EXPECT_GT(last_health.map_epoch, epoch_before)
+      << "Discrete apply_pose snap must increment map_epoch!";
+
+  exec.remove_node(loc_node);
+  exec.remove_node(tester);
+  loc_node.reset();
+  tester.reset();
+  std::filesystem::remove(cfg_path);
+  std::filesystem::remove_all(session_dir);
+}
+
+TEST(LocalizerNodeTest, ApplyCandidateIsolatedFromContinuousSoftMatchAndHealthBlackoutTransitions) {
+  RclcppGuard guard;
+  const auto work_dir = std::filesystem::temp_directory_path() / "pnav_test_loc_cand_health";
+  std::filesystem::remove_all(work_dir);
+  std::filesystem::create_directories(work_dir / "map");
+  const auto session_dir = work_dir / "session";
+
+  const auto terr_bin = work_dir / "map" / "terrain.bin";
+  writeFlatOrSlopedTerrainBin(terr_bin, 120, 80, 0.10f, [](uint32_t, uint32_t) { return 0.0f; });
+  const auto prior = makeBoxArenaPrior(0.0f);
+  ASSERT_TRUE(pnav_localization::writePcdAtomic((work_dir / "map" / "prior_low.pcd").string(), prior));
+
+  const std::string cfg_path = writeTempNavConfig(
+      "pnav_test_loc_cand_health.yaml",
+      "switches:\n"
+      "  use_prior_terrain_map: true\n"
+      "  match_on_startup: true\n"
+      "  continuous_match_correction: true\n"
+      "  mid_match_relocalization: true\n"
+      "arena:\n"
+      "  spawn_pose_self: [2.5, 4.0, 0.0]\n"
+      "  gimbal_height_m: 0.05\n"
+      "  prior_map_dir: " + (work_dir / "map").string() + "\n"
+      "  terrain_file: " + terr_bin.string() + "\n"
+      "matcher:\n"
+      "  match_z_min_m: 0.08\n"
+      "  match_z_max_m: 1.00\n"
+      "  continuous_period_s: 0.1\n"
+      "  mid_match_cooldown_s: 1.0\n");
+
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("navigation_config", cfg_path);
+  opts.append_parameter_override("session_dir", session_dir.string());
+  auto loc_node = std::make_shared<pnav_localization::LocalizerNode>(opts);
+  auto tester = std::make_shared<rclcpp::Node>("localizer_cand_health_tester");
+
+  using Health = localization_interfaces::msg::LocalizationHealth;
+  nav_msgs::msg::Odometry last_odom;
+  Health last_health;
+  bool got_health = false;
+  std::string last_status;
+  auto odom_sub = tester->create_subscription<nav_msgs::msg::Odometry>(
+      "/localization/odometry", 30, [&](const nav_msgs::msg::Odometry::SharedPtr m) { last_odom = *m; });
+  auto health_sub = tester->create_subscription<Health>(
+      "/localization/health", 30, [&](const Health::SharedPtr m) {
+        last_health = *m;
+        got_health = true;
+      });
+  auto status_sub = tester->create_subscription<std_msgs::msg::String>(
+      "/localization/status_json", 20, [&](const std_msgs::msg::String::SharedPtr m) { last_status = m->data; });
+  auto pred_pub = tester->create_publisher<localization_interfaces::msg::FrontendOdometry>("/frontend/odometry", 30);
+  auto frame_pub = tester->create_publisher<localization_interfaces::msg::FrontendFrame>("/frontend/frame", 30);
+  auto cmd_pub = tester->create_publisher<std_msgs::msg::String>("/localization/command_json", 10);
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(loc_node);
+  exec.add_node(tester);
+  auto pump = [&](int ms = 50) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  pump(80);
+
+  auto makeScanAt = [&](double x, double y, double yaw) {
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.linear() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    T.translation() = Eigen::Vector3d(x, y, 0.05);
+    const Eigen::Isometry3d T_inv = T.inverse();
+    pnav_localization::PointList pts;
+    for (const auto& pw : prior) {
+      if ((pw.head<2>() - Eigen::Vector2f(static_cast<float>(x), static_cast<float>(y))).norm() < 7.5f) {
+        pts.push_back((T_inv * pw.cast<double>()).cast<float>());
+      }
+    }
+    return encodeCloudXYZ(pts);
+  };
+
+  // 1. Before startup match locks, Decision A2 must emit MODE_STARTUP_UNLOC with recommended_max_vel_mps=1.4!
+  {
+    localization_interfaces::msg::FrontendOdometry m;
+    m.instance_id = 1;
+    m.epoch = 1;
+    m.odometry.header.stamp = makeStamp(1, 0);
+    m.odometry.pose.pose.orientation.w = 1.0;
+    pred_pub->publish(m);
+    pump(80);
+  }
+  ASSERT_TRUE(got_health);
+  EXPECT_EQ(last_health.health_mode, Health::MODE_STARTUP_UNLOC);
+  EXPECT_FALSE(last_health.locked);
+  EXPECT_NEAR(last_health.recommended_max_vel_mps, 1.4f, 0.05f);
+
+  // 2. Startup auto-lock via clean live frames at true pose (2.6, 4.1) -> MODE_LOCKED, map_epoch increments!
+  const auto scan_start = makeScanAt(2.6, 4.1, 0.0);
+  int64_t t_ms = 1200;
+  auto pubKeepaliveFrame = [&](const sensor_msgs::msg::PointCloud2& cloud, double ox = 0.0) {
+    localization_interfaces::msg::FrontendFrame fm;
+    fm.instance_id = 1;
+    fm.epoch = 1;
+    fm.odometry.header.stamp =
+        makeStamp(static_cast<int32_t>(t_ms / 1000), static_cast<uint32_t>((t_ms % 1000) * 1000000LL));
+    fm.odometry.pose.pose.position.x = ox;
+    fm.odometry.pose.pose.orientation.w = 1.0;
+    fm.lidar_updated = true;
+    fm.matches = 120;
+    fm.cloud = cloud;
+    frame_pub->publish(fm);
+    t_ms += 60;
+  };
+  pubKeepaliveFrame(scan_start);
+  pump(30);
+  pubKeepaliveFrame(scan_start);
+  pump(30);
+  const auto lock_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (std::chrono::steady_clock::now() < lock_deadline && last_health.health_mode != Health::MODE_LOCKED) {
+    pubKeepaliveFrame(scan_start);
+    pump(50);
+  }
+  EXPECT_EQ(last_health.health_mode, Health::MODE_LOCKED);
+  EXPECT_TRUE(last_health.locked);
+  EXPECT_NEAR(last_health.recommended_max_vel_mps, 0.0f, 1e-3f);
+  const uint64_t map_epoch_after_lock = last_health.map_epoch;
+  EXPECT_GE(map_epoch_after_lock, 1u);
+
+  // 3. Trigger a manual candidate (auto_apply=false) at odom_x=0.0 while true pose is (3.2, 4.5),
+  //    then drive odom_x -> +1.0 while 2Hz continuous soft pull-back runs!
+  //    Verify:
+  //      (a) tiny 2Hz soft pull-back does NOT increment map_epoch
+  //      (b) continuous soft pull-back does NOT corrupt pending_candidate_'s T_odom_body_ref
+  //      (c) apply_candidate snaps cleanly to (3.2 + 1.0, 4.5) = (4.2, 4.5) and increments map_epoch!
+  {
+    const auto scan_cand = makeScanAt(3.2, 4.5, 0.0);
+    // Advance stamp past accum_window_s (0.35s) so previous (2.6, 4.1) frames age out cleanly!
+    t_ms += 500;
+    pubKeepaliveFrame(scan_cand, 0.0);
+    pump(30);
+    pubKeepaliveFrame(scan_cand, 0.0);
+    pump(30);
+
+    std_msgs::msg::String cmd;
+    cmd.data = "{\"action\":\"trigger_match\",\"x\":3.0,\"y\":4.4,\"yaw\":0.0,\"auto_apply\":false}";
+    cmd_pub->publish(cmd);
+    const auto c_end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (std::chrono::steady_clock::now() < c_end &&
+           last_status.find("\"has_pending_candidate\":true") == std::string::npos) {
+      pubKeepaliveFrame(scan_cand, 0.0);
+      pump(50);
+    }
+    ASSERT_NE(last_status.find("\"has_pending_candidate\":true"), std::string::npos) << last_status;
+
+    // Now drive forward by dx=+1.0m in odom while continuous soft match runs!
+    const auto scan_moved = makeScanAt(4.2, 4.5, 0.0);
+    for (int k = 0; k < 4; ++k) {
+      t_ms += 120;
+      pubKeepaliveFrame(scan_moved, 1.0);
+      pump(45);
+    }
+    EXPECT_EQ(last_health.map_epoch, map_epoch_after_lock)
+        << "Tiny 2Hz continuous soft pull-back must NOT increment map_epoch!";
+
+    // Approve the isolated candidate -> must propagate +1.0m from candidate's own ref (3.2 + 1.0 = 4.2)!
+    std_msgs::msg::String app_cmd;
+    app_cmd.data = "{\"action\":\"apply_candidate\"}";
+    cmd_pub->publish(app_cmd);
+    pump(60);
+
+    t_ms += 100;
+    localization_interfaces::msg::FrontendOdometry po;
+    po.instance_id = 1;
+    po.epoch = 1;
+    po.odometry.header.stamp =
+        makeStamp(static_cast<int32_t>(t_ms / 1000), static_cast<uint32_t>((t_ms % 1000) * 1000000LL));
+    po.odometry.pose.pose.position.x = 1.0;
+    po.odometry.pose.pose.orientation.w = 1.0;
+    pred_pub->publish(po);
+    pump(60);
+    EXPECT_NEAR(last_odom.pose.pose.position.x, 4.2, 0.12);
+    EXPECT_NEAR(last_odom.pose.pose.position.y, 4.5, 0.12);
+    EXPECT_GT(last_health.map_epoch, map_epoch_after_lock);
+  }
+
+  // 4. Decision A1 LiDAR Blackout health transitions: COASTING_IMU (0.15..1.5s) -> LIDAR_BLACKOUT (>1.5s)
+  {
+    t_ms += 500;
+    localization_interfaces::msg::FrontendOdometry po;
+    po.instance_id = 1;
+    po.epoch = 1;
+    po.odometry.header.stamp =
+        makeStamp(static_cast<int32_t>(t_ms / 1000), static_cast<uint32_t>((t_ms % 1000) * 1000000LL));
+    po.odometry.pose.pose.position.x = 1.1;
+    po.odometry.pose.pose.orientation.w = 1.0;
+    po.lidar_age_s = 0.55f;
+    po.tracking_state = 1;
+    pred_pub->publish(po);
+    pump(60);
+    EXPECT_EQ(last_health.health_mode, Health::MODE_COASTING_IMU);
+    EXPECT_NEAR(last_health.recommended_max_vel_mps, 1.2f, 0.05f);
+
+    t_ms += 2000;
+    po.odometry.header.stamp =
+        makeStamp(static_cast<int32_t>(t_ms / 1000), static_cast<uint32_t>((t_ms % 1000) * 1000000LL));
+    po.odometry.pose.pose.position.x = 1.5;
+    po.lidar_age_s = 2.20f;
+    po.tracking_state = 2;
+    pred_pub->publish(po);
+    pump(60);
+    EXPECT_EQ(last_health.health_mode, Health::MODE_LIDAR_BLACKOUT);
+    EXPECT_TRUE(last_health.diverged);
+    EXPECT_NEAR(last_health.recommended_max_vel_mps, 0.8f, 0.05f);
+    EXPECT_GT(last_health.lidar_age_s, 1.5f);
+    // Odometry must keep publishing smoothly during blackout!
+    EXPECT_NEAR(last_odom.pose.pose.position.x, 4.7, 0.15);
+
+    // 5. LiDAR returns after 2.2s blackout -> arms immediate blackout_return reloc and recovers MODE_LOCKED!
+    const auto scan_return = makeScanAt(4.7, 4.5, 0.0);
+    const auto rec_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (std::chrono::steady_clock::now() < rec_deadline &&
+           last_health.health_mode != Health::MODE_LOCKED) {
+      pubKeepaliveFrame(scan_return, 1.5);
+      pump(50);
+    }
+    EXPECT_EQ(last_health.health_mode, Health::MODE_LOCKED);
+    EXPECT_TRUE(last_health.locked);
+    EXPECT_FALSE(last_health.diverged);
+    EXPECT_NEAR(last_health.recommended_max_vel_mps, 0.0f, 1e-3f);
+  }
 
   exec.remove_node(loc_node);
   exec.remove_node(tester);

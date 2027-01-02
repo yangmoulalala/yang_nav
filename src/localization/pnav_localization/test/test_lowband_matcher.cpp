@@ -714,3 +714,292 @@ TEST(MidMatchRelocalizerTest, DisabledNeverTriggersAndEnabledHandlesEpochSustain
   reloc.setEnabled(true);
   EXPECT_FALSE(reloc.consumeTrigger(71.0, &reason));
 }
+
+TEST(TerrainElevationTest, FortressRampEnvelopeAndThickOuterWallAndHardForbidden) {
+  const auto tmp_bin = std::filesystem::temp_directory_path() / "pnav_test_fortress_thick_wall.bin";
+  {
+    const uint32_t w = 120, h = 80;
+    const float res_m = 0.05f;
+    std::vector<uint8_t> labels(static_cast<size_t>(w) * h, 0);
+    std::vector<uint8_t> triggers(static_cast<size_t>(w) * h, 0);
+    std::vector<float> z_ground(static_cast<size_t>(w) * h, 0.12f);
+    for (uint32_t r = 0; r < h; ++r) {
+      for (uint32_t c = 0; c < w; ++c) {
+        const size_t idx = static_cast<size_t>(r) * w + c;
+        const float x = (c + 0.5f) * res_m;
+        if (x < 0.80f) {
+          // 0.80m thick outer wall (> 0.35m from passable!) with roof height 1.20m
+          labels[idx] = 1;  // OBSTACLE
+          z_ground[idx] = 1.20f;
+        } else if (x >= 2.0f && x < 3.0f) {
+          // Smooth 18 deg fortress ramp (dz/dx = 0.33, z: 0.12 -> 0.45m)
+          labels[idx] = 2;  // SLOPE
+          z_ground[idx] = 0.12f + 0.33f * (x - 2.0f);
+        } else if (x >= 3.0f && x < 4.2f) {
+          // Fortress flat center top at z = 0.45m
+          labels[idx] = 0;  // FLAT
+          z_ground[idx] = 0.45f;
+        } else if (x >= 4.8f && x < 5.4f) {
+          // HARD_FORBIDDEN (9) 0.25m step podium
+          labels[idx] = 9;
+          z_ground[idx] = 0.37f;
+        }
+      }
+    }
+    std::ofstream ofs(tmp_bin, std::ios::binary);
+    ofs.write("PNAVTRN2", 8);
+    const uint32_t ver = 2;
+    ofs.write(reinterpret_cast<const char*>(&ver), 4);
+    ofs.write(reinterpret_cast<const char*>(&w), 4);
+    ofs.write(reinterpret_cast<const char*>(&h), 4);
+    ofs.write(reinterpret_cast<const char*>(&res_m), 4);
+    const float ox = 0.0f, oy = 0.0f, tm = 1.0f;
+    ofs.write(reinterpret_cast<const char*>(&ox), 4);
+    ofs.write(reinterpret_cast<const char*>(&oy), 4);
+    ofs.write(reinterpret_cast<const char*>(&tm), 4);
+    ofs.write(reinterpret_cast<const char*>(labels.data()), static_cast<std::streamsize>(labels.size()));
+    ofs.write(reinterpret_cast<const char*>(triggers.data()), static_cast<std::streamsize>(triggers.size()));
+    ofs.write(reinterpret_cast<const char*>(z_ground.data()),
+              static_cast<std::streamsize>(z_ground.size() * sizeof(float)));
+  }
+
+  TerrainElevation elev;
+  std::string err;
+  ASSERT_TRUE(elev.loadBin(tmp_bin.string(), &err)) << err;
+
+  // 1. Thick outer wall at x=0.10m (0.70m from passable!) AND border point at x=-0.15m must both
+  //    inherit exact nearest passable ground Z (0.12m), NOT drop localBandAt!
+  float zmin = 0.f, zmax = 0.f;
+  ASSERT_TRUE(elev.localBandAt(0.10, 2.0, 0.08f, 0.50f, zmin, zmax));
+  EXPECT_NEAR(zmin, 0.20f, 1e-3f);
+  EXPECT_NEAR(zmax, 0.62f, 1e-3f);
+  ASSERT_TRUE(elev.localBandAt(-0.15, 2.0, 0.08f, 0.50f, zmin, zmax));
+  EXPECT_NEAR(zmin, 0.20f, 1e-3f);
+
+  // 2. Smooth 18 deg fortress ramp at x=2.50m (true z=0.285m): a ramp point shifted 10cm downhill
+  //    (sampled at x=2.50m with z=0.318m + 2cm noise = 0.338m) must STILL be rejected as floor/ramp,
+  //    while an enemy robot standing at z=0.50m is NOT rejected!
+  EXPECT_TRUE(elev.isConfirmedFloorPoint(2.50, 2.0, 0.338f, 0.08f));
+  EXPECT_FALSE(elev.isConfirmedFloorPoint(2.50, 2.0, 0.50f, 0.08f));
+
+  // 3. HARD_FORBIDDEN (9) is NOT passable: groundZAt must return nearest passable ground (0.12m),
+  //    NOT step podium top (0.37m), and isConfirmedFloorPoint must return false over it.
+  EXPECT_NEAR(elev.groundZAt(5.10, 2.0, 0.0), 0.12, 1e-3);
+  EXPECT_FALSE(elev.isConfirmedFloorPoint(5.10, 2.0, 0.15f, 0.08f));
+
+  // 4. Wall-foot passable cell (x=0.85m, right next to 0.80m obstacle wall, inside old 0.12m dead zone):
+  //    floor points at z=0.15m MUST now be rejected, while vertical wall points at z=0.25m remain!
+  EXPECT_TRUE(elev.isConfirmedFloorPoint(0.85, 2.0, 0.15f, 0.08f));
+  EXPECT_FALSE(elev.isConfirmedFloorPoint(0.85, 2.0, 0.25f, 0.08f));
+
+  std::filesystem::remove(tmp_bin);
+}
+
+TEST(LowBandMatcherTest, NmsAndScaleAwareAmbiguityNeverRejectsSharpTruePoseOverBlurryAlias) {
+  // Build two 4m x 4m rooms 5.5m apart:
+  //   Left room  (x in [1, 5], y in [1, 5]): exact crisp walls matching the live scan (<2cm RMSE).
+  //   Right room (x in [6.5, 10.5], y in [1, 5]): distorted/blurry alias with walls shifted +-9cm
+  //   (gets high inlier ratio ~85-90% within 12cm threshold, but blurry ~8-10cm RMSE!).
+  PointList prior;
+  auto addWall = [&](float x0, float y0, float x1, float y1) {
+    const float len = std::hypot(x1 - x0, y1 - y0);
+    const int steps = std::max(2, static_cast<int>(len / 0.06f));
+    for (int i = 0; i <= steps; ++i) {
+      const float t = static_cast<float>(i) / steps;
+      const float x = x0 + t * (x1 - x0);
+      const float y = y0 + t * (y1 - y0);
+      for (float z = 0.12f; z <= 0.70f; z += 0.07f) {
+        prior.emplace_back(x, y, z);
+      }
+    }
+  };
+  // Crisp true room
+  addWall(1.0f, 1.0f, 5.0f, 1.0f);
+  addWall(5.0f, 1.0f, 5.0f, 5.0f);
+  addWall(5.0f, 5.0f, 1.0f, 5.0f);
+  addWall(1.0f, 5.0f, 1.0f, 1.0f);
+  addWall(2.2f, 2.0f, 3.6f, 2.0f);
+  addWall(3.6f, 2.0f, 3.6f, 3.2f);
+  // Blurry alias room (+5.5m in X, walls distorted by +-0.095m so rmse ~ 9.5cm!)
+  addWall(6.50f, 1.095f, 10.50f, 1.095f);
+  addWall(10.595f, 1.00f, 10.595f, 5.00f);
+  addWall(10.50f, 4.905f, 6.50f, 4.905f);
+  addWall(6.405f, 5.00f, 6.405f, 1.00f);
+  addWall(7.70f, 2.095f, 9.10f, 2.095f);
+  addWall(9.195f, 2.00f, 9.195f, 3.20f);
+
+  LowBandMatcher matcher;
+  MatcherConfig cfg;
+  cfg.arena_length_m = 12.0f;
+  cfg.arena_width_m = 6.0f;
+  cfg.match_z_min_m = 0.08f;
+  cfg.match_z_max_m = 0.80f;
+  cfg.search_radius_m = 3.5f;
+  matcher.setConfig(cfg);
+  ASSERT_TRUE(matcher.loadPriorCloud(prior));
+
+  // True pose inside crisp left room at (3.0, 3.0, yaw=0)
+  const Eigen::Isometry3d T_true = [&]() {
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.translation() = Eigen::Vector3d(3.0, 3.0, 0.05);
+    return T;
+  }();
+  PointList scan;
+  for (const auto& p : prior) {
+    if (p.x() <= 5.2f) {
+      scan.push_back((T_true.inverse() * p.cast<double>()).cast<float>());
+    }
+  }
+
+  // Hint placed midway between the two rooms at (5.75, 3.0) so both rooms are equidistant (~2.75m)!
+  Eigen::Isometry3d hint = Eigen::Isometry3d::Identity();
+  hint.translation() = Eigen::Vector3d(5.75, 3.0, 0.05);
+
+  const MatchResult res = matcher.matchAroundHint(scan, hint, /*full_yaw_sweep=*/false);
+  EXPECT_EQ(res.confidence, MatchConfidence::GREEN) << res.summary;
+  EXPECT_EQ(res.summary.rfind("GREEN ", 0), 0u) << res.summary;
+  EXPECT_GT(res.inlier_ratio, 0.95);
+  EXPECT_LT(res.rmse_m, 0.04);
+  EXPECT_LT((res.pose_map.translation().head<2>() - Eigen::Vector2d(3.0, 3.0)).norm(), 0.06);
+}
+
+TEST(LowBandMatcherTest, TrueSymmetricEqualSharpnessAliasDowngradesToYellowWithoutGreenPrefix) {
+  // Two IDENTICAL crisp rooms separated by 4.5m -> true symmetric ambiguity!
+  PointList prior;
+  auto addRoom = [&](float ox) {
+    auto addWall = [&](float x0, float y0, float x1, float y1) {
+      const float len = std::hypot(x1 - x0, y1 - y0);
+      const int steps = std::max(2, static_cast<int>(len / 0.06f));
+      for (int i = 0; i <= steps; ++i) {
+        const float t = static_cast<float>(i) / steps;
+        const float x = ox + x0 + t * (x1 - x0);
+        const float y = y0 + t * (y1 - y0);
+        for (float z = 0.12f; z <= 0.70f; z += 0.07f) {
+          prior.emplace_back(x, y, z);
+        }
+      }
+    };
+    addWall(0.0f, 1.0f, 3.0f, 1.0f);
+    addWall(3.0f, 1.0f, 3.0f, 4.0f);
+    addWall(3.0f, 4.0f, 0.0f, 4.0f);
+    addWall(0.0f, 4.0f, 0.0f, 1.0f);
+    addWall(0.8f, 1.8f, 1.8f, 1.8f);
+    addWall(1.8f, 1.8f, 1.8f, 2.8f);
+  };
+  addRoom(1.0f);
+  addRoom(5.5f);
+
+  LowBandMatcher matcher;
+  MatcherConfig cfg;
+  cfg.arena_length_m = 10.0f;
+  cfg.arena_width_m = 5.0f;
+  cfg.match_z_min_m = 0.08f;
+  cfg.match_z_max_m = 0.80f;
+  cfg.search_radius_m = 3.2f;
+  matcher.setConfig(cfg);
+  ASSERT_TRUE(matcher.loadPriorCloud(prior));
+
+  Eigen::Isometry3d T_room1 = Eigen::Isometry3d::Identity();
+  T_room1.translation() = Eigen::Vector3d(2.5, 2.5, 0.05);
+  PointList scan;
+  for (const auto& p : prior) {
+    if (p.x() <= 4.2f) {
+      scan.push_back((T_room1.inverse() * p.cast<double>()).cast<float>());
+    }
+  }
+
+  // Equidistant hint midway between Room 1 (2.5, 2.5) and Room 2 (7.0, 2.5)
+  Eigen::Isometry3d hint = Eigen::Isometry3d::Identity();
+  hint.translation() = Eigen::Vector3d(4.75, 2.5, 0.05);
+
+  const MatchResult res = matcher.matchAroundHint(scan, hint, /*full_yaw_sweep=*/false);
+  EXPECT_EQ(res.confidence, MatchConfidence::YELLOW) << res.summary;
+  EXPECT_EQ(res.summary.rfind("YELLOW ", 0), 0u)
+      << "YELLOW match summary must NEVER retain stale 'GREEN ' prefix: " << res.summary;
+  EXPECT_EQ(res.summary.find("GREEN "), std::string::npos) << res.summary;
+  EXPECT_NE(res.summary.find("ambiguous-peak"), std::string::npos) << res.summary;
+}
+
+TEST(LowBandMatcherTest, ZDecoupledHorizontalEigenCheckDoesNotFalselyTruncateSparseValidWalls) {
+  // Sparse L-corner prior (two perpendicular walls): only ~48 source points -> H_xx ~ 18, H_yy ~ 16,
+  // well below kZPriorWeight=50.0! Old 4x4 eigensolve with H(2,2)+=50 falsely flagged degenerate_truncated!
+  PointList prior;
+  for (float x = 0.0f; x <= 4.0f; x += 0.05f) {
+    for (float z = 0.12f; z <= 0.60f; z += 0.06f) {
+      prior.emplace_back(x, 0.0f, z);
+    }
+  }
+  for (float y = 0.0f; y <= 4.0f; y += 0.05f) {
+    for (float z = 0.12f; z <= 0.60f; z += 0.06f) {
+      prior.emplace_back(0.0f, y, z);
+    }
+  }
+
+  LowBandMatcher matcher;
+  MatcherConfig cfg;
+  cfg.voxel_size_m = 0.08f;
+  cfg.degeneracy_eigen_ratio = 0.10f;  // Strict threshold: would trivially trip if Hzz=50 polluted lmax!
+  matcher.setConfig(cfg);
+  ASSERT_TRUE(matcher.loadPriorCloud(prior));
+
+  // Sparse scan: 24 points on y=0 wall + 24 points on x=0 wall (48 points total >= 35 GREEN min!)
+  const Eigen::Isometry3d T_true = [&]() {
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.translation() = Eigen::Vector3d(2.0, 2.0, 0.05);
+    return T;
+  }();
+  PointList scan;
+  for (int i = 0; i < 12; ++i) {
+    const float u = 0.5f + 0.25f * i;
+    scan.push_back((T_true.inverse() * Eigen::Vector3d(u, 0.0, 0.22)).cast<float>());
+    scan.push_back((T_true.inverse() * Eigen::Vector3d(u, 0.0, 0.42)).cast<float>());
+    scan.push_back((T_true.inverse() * Eigen::Vector3d(0.0, u, 0.22)).cast<float>());
+    scan.push_back((T_true.inverse() * Eigen::Vector3d(0.0, u, 0.42)).cast<float>());
+  }
+
+  Eigen::Isometry3d init = T_true;
+  init.translation().x() += 0.10;
+  init.translation().y() -= 0.08;
+  const MatchResult res = matcher.refineLocal(scan, init);
+  EXPECT_FALSE(res.degenerate_truncated) << "Z prior polluted horizontal 3x3 eigensolve: " << res.summary;
+  EXPECT_EQ(res.confidence, MatchConfidence::GREEN) << res.summary;
+  EXPECT_GE(res.inlier_count, 35);
+  EXPECT_LT((res.pose_map.translation().head<2>() - Eigen::Vector2d(2.0, 2.0)).norm(), 0.05);
+
+  // Also verify < 35 inliers NEVER gets GREEN
+  PointList tiny_scan(scan.begin(), scan.begin() + 20);
+  const MatchResult tiny_res = matcher.refineLocal(tiny_scan, T_true);
+  EXPECT_NE(tiny_res.confidence, MatchConfidence::GREEN) << tiny_res.summary;
+}
+
+TEST(MidMatchRelocalizerTest, YellowDoesNotClearEpochResetAndBlackoutReturnUsesBoundedRadius) {
+  MidMatchRelocConfig cfg;
+  cfg.enabled = true;
+  cfg.cooldown_s = 6.0;
+  cfg.search_radius_m = 4.0;
+  MidMatchRelocalizer reloc(cfg);
+
+  // 1. Weak single YELLOW frame (is_red=false, is_green=false) must NOT clear pending epoch_reset!
+  reloc.onEpochReset(10.0);
+  reloc.onSoftMatchObservation(10.5, /*is_red=*/false, /*has_prior=*/true, /*paused=*/false, /*is_green=*/false);
+  std::string reason;
+  double radius = 0.0;
+  EXPECT_TRUE(reloc.consumeTrigger(10.6, &reason, &radius));
+  EXPECT_EQ(reason, "epoch_reset");
+
+  // 2. Confirmed GREEN match DOES clear pending epoch_reset
+  reloc.onEpochReset(20.0);
+  reloc.onSoftMatchObservation(20.5, /*is_red=*/false, /*has_prior=*/true, /*paused=*/false, /*is_green=*/true);
+  EXPECT_FALSE(reloc.consumeTrigger(20.6, &reason, &radius));
+
+  // 3. Blackout return arms immediate reloc with kinematic-bounded search radius clamp(1.5 + 1.2*dur, 2.5, 5.5)
+  reloc.onBlackoutReturn(22.0, 2.0);  // 1.5 + 2.4 = 3.9m, fires immediately despite 6s cooldown!
+  EXPECT_TRUE(reloc.consumeTrigger(22.1, &reason, &radius));
+  EXPECT_EQ(reason, "blackout_return");
+  EXPECT_NEAR(radius, 3.9, 1e-4);
+
+  // Extreme blackout duration clamps radius to 5.5m
+  reloc.onBlackoutReturn(24.0, 10.0);
+  EXPECT_TRUE(reloc.consumeTrigger(24.1, &reason, &radius));
+  EXPECT_NEAR(radius, 5.5, 1e-4);
+}
