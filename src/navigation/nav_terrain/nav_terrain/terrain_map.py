@@ -19,17 +19,20 @@ import numpy as np
 from nav_terrain._msgpack import packb, unpackb
 
 # ----------------------------------------------------------------------------- labels
-FLAT, OBSTACLE, SLOPE, STEP_L1, STEP_L2, FLY_SLOPE, STEP_HIGH, TUNNEL, UNDULATION = range(9)
+FLAT, OBSTACLE, SLOPE, STEP_L1, STEP_L2, FLY_SLOPE, STEP_HIGH, TUNNEL, UNDULATION, HARD_FORBIDDEN = range(10)
 UNKNOWN = 255  # No surface observation; distinct from an observed obstacle.
 LABELS = {
     FLAT: 'flat', OBSTACLE: 'obstacle', SLOPE: 'slope', STEP_L1: 'step_l1', STEP_L2: 'step_l2',
     FLY_SLOPE: 'fly_slope', STEP_HIGH: 'step_high', TUNNEL: 'tunnel', UNDULATION: 'undulation',
+    HARD_FORBIDDEN: 'hard_forbidden',
     UNKNOWN: 'unknown',
 }
 LABEL_IDS = {v: k for k, v in LABELS.items()}
 DIRECTIONAL = {SLOPE, STEP_L1, STEP_L2, FLY_SLOPE, STEP_HIGH, TUNNEL, UNDULATION}
+PASSABLE_LABELS = {FLAT, SLOPE, STEP_L1, STEP_L2, FLY_SLOPE, TUNNEL, UNDULATION}
+BLOCKED_LABELS = {OBSTACLE, HARD_FORBIDDEN, UNKNOWN}
 FIRST_DIRECTIONAL = SLOPE
-LABEL_COUNT = UNDULATION + 1  # Contiguous physical labels; UNKNOWN is a separate sentinel.
+LABEL_COUNT = HARD_FORBIDDEN + 1  # Contiguous physical labels; UNKNOWN is a separate sentinel.
 
 
 def is_directional(label):

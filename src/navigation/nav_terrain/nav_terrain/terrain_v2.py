@@ -27,7 +27,7 @@ import numpy as np
 from scipy import ndimage
 
 from nav_terrain.terrain_map import (
-    FLAT, OBSTACLE, SLOPE, TUNNEL, UNKNOWN, LABELS, TerrainMap, decode_angle,
+    FLAT, HARD_FORBIDDEN, OBSTACLE, SLOPE, TUNNEL, UNKNOWN, LABELS, TerrainMap, decode_angle,
 )
 
 MAGIC = b'PNAVTRN2'
@@ -35,14 +35,15 @@ HEADER_STRUCT = struct.Struct('<8sIIIffff')
 
 V2_COLORS = {
     0: (76, 175, 80),     # FLAT
-    1: (244, 67, 54),     # OBSTACLE / WALL
-    2: (255, 152, 0),     # SLOPE
+    1: (244, 67, 54),     # OBSTACLE / PHYSICAL WALL
+    2: (255, 152, 0),     # SLOPE / FORTRESS RAMP
     3: (255, 235, 59),    # STEP_L1
     4: (156, 39, 176),    # STEP_L2
     5: (0, 188, 212),     # FLY_SLOPE
     6: (0, 242, 255),     # STEP_HIGH
     7: (63, 81, 181),     # TUNNEL
     8: (233, 30, 99),     # UNDULATION
+    HARD_FORBIDDEN: (186, 28, 110),  # HARD_FORBIDDEN (never ray-cleared)
     UNKNOWN: (128, 128, 128),
 }
 
@@ -237,7 +238,8 @@ def write_prior_low_pcd_from_mesh(
     if len(tri) == 0:
         return 0
     a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
-    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    cross = np.cross(b - a, c - a)
+    area = 0.5 * np.linalg.norm(cross, axis=1)
     total = float(area.sum())
     if total <= 0.0:
         return 0
@@ -248,9 +250,9 @@ def write_prior_low_pcd_from_mesh(
     flip = (u + v) > 1.0
     u[flip], v[flip] = 1.0 - u[flip], 1.0 - v[flip]
     pts = a[idx] + u[:, None] * (b[idx] - a[idx]) + v[:, None] * (c[idx] - a[idx])
-    pts = pts[(pts[:, 2] >= z_min) & (pts[:, 2] <= z_max)]
-    if len(pts) == 0:
-        return 0
+    normals = cross[idx]
+    n_norm = np.linalg.norm(normals, axis=1, keepdims=True)
+    nz_abs = np.abs(np.divide(normals[:, 2], n_norm[:, 0], out=np.ones(len(pts)), where=n_norm[:, 0] > 1e-12))
 
     if isinstance(source_transform, dict):
         pts = _apply_se2_points(
@@ -266,6 +268,39 @@ def write_prior_low_pcd_from_mesh(
         tx, ty, yaw_deg = inferred
         if abs(tx) > 1e-6 or abs(ty) > 1e-6 or abs(yaw_deg) > 1e-6:
             pts = _apply_se2_points(pts, tx, ty, yaw_deg)
+
+    if target_tmap is not None and target_tmap.elevation is not None:
+        from nav_terrain.terrain_map import FLY_SLOPE, STEP_L1, STEP_L2, UNDULATION
+        elev = np.asarray(target_tmap.elevation, dtype=np.float64)
+        lab = np.asarray(target_tmap.terrain, dtype=np.uint8)
+        flat_vals = elev[(lab == FLAT) & np.isfinite(elev)]
+        z_floor = float(np.median(flat_vals)) if flat_vals.size >= 10 else 0.0
+        ox, oy = float(target_tmap.origin[0]), float(target_tmap.origin[1])
+        res = float(target_tmap.resolution)
+        h, w = lab.shape
+        passable_2d = np.isin(
+            lab, [FLAT, SLOPE, TUNNEL, STEP_L1, STEP_L2, FLY_SLOPE, UNDULATION]
+        ) & np.isfinite(elev)
+        z_ground_2d = np.full((h, w), z_floor, dtype=np.float64)
+        if passable_2d.any():
+            _, (ir, ic) = ndimage.distance_transform_edt(~passable_2d, return_indices=True)
+            z_ground_2d = elev[ir, ic]
+        cc = np.floor((pts[:, 0] - ox) / res).astype(np.int64)
+        rr = np.floor((pts[:, 1] - oy) / res).astype(np.int64)
+        inb = (cc >= 0) & (cc < w) & (rr >= 0) & (rr < h)
+        z_ref = np.full(len(pts), z_floor, dtype=np.float64)
+        if inb.any():
+            z_ref[inb] = z_ground_2d[rr[inb], cc[inb]]
+        z_rel = pts[:, 2] - z_ref
+        # Strip flat horizontal floor sheets (<10 deg incline, nz_abs > 0.985) below z_min,
+        # while keeping ALL vertical walls, perimeter fences, step risers, and sloped features!
+        keep = (z_rel >= float(z_min)) & (z_rel <= float(z_max))
+        keep &= ~((nz_abs > 0.985) & (z_rel < max(0.08, float(z_min))))
+        pts = pts[keep]
+    else:
+        pts = pts[(pts[:, 2] >= z_min) & (pts[:, 2] <= z_max)]
+    if len(pts) == 0:
+        return 0
 
     keys = np.floor(pts / voxel).astype(np.int64)
     _, inv = np.unique(keys, axis=0, return_inverse=True)
@@ -362,7 +397,7 @@ def write_prior_low_pcd_from_pcd(
 def write_prior_low_pcd_from_terrain(path: Path, tmap: TerrainMap) -> int:
     """Fallback synthesizer when no 3D STEP/STL mesh source is available."""
     label = np.asarray(tmap.terrain, dtype=np.uint8)
-    obs = (label == OBSTACLE)
+    obs = (label == OBSTACLE) | (label == HARD_FORBIDDEN)
     # Keep obstacle boundary cells (real vertical wall faces) to match LiDAR wall returns cleanly
     eroded = ndimage.binary_erosion(obs, structure=np.ones((3, 3), dtype=bool), border_value=1)
     wall_edges = obs & (~eroded)
@@ -452,6 +487,7 @@ def write_terrain_bin(
         'tunnel_trigger_cells': int(np.count_nonzero(trigger)),
         'slope_cells': int(np.count_nonzero(label == SLOPE)),
         'obstacle_cells': int(np.count_nonzero(label == OBSTACLE)),
+        'hard_forbidden_cells': int(np.count_nonzero(label == HARD_FORBIDDEN)),
         'flat_cells': int(np.count_nonzero(label == FLAT)),
         'unknown_cells': int(np.count_nonzero(label == UNKNOWN)),
         'labels': {str(k): v for k, v in LABELS.items()},

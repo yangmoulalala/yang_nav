@@ -13,7 +13,7 @@ Python 模块安装到 ROS 工作区环境。`terrain_map.TerrainMap` 读写地�
 
 | 输入 | 格式 | 坐标系 | 说明 |
 |---|---|---|---|
-| 官方场地模型 | `.stl`（二进制 / ASCII）、`.step` / `.stp`、`.npz`（V, F） | 场地（field） | 精度最高。STEP 单位 mm，按“STEP 原点偏移”（默认 `0, 1624.3, -1941` mm，RMUC2027）换算到米；首次镶嵌结果缓存在 `~/.cache/nav_terrain` |
+| 官方场地模型 | `.stl`、`.step` / `.stp`、`.blend` / `.glb` / `.obj` / `.dae` / `.fbx`、`.npz`（V, F） | 场地（field）或 `cad_map_builder` 导出为地图（map） | 精度最高。STEP 单位 mm，按“STEP 原点偏移”换算到米；`.blend`/`.glb` 由无头 Blender 提取并缓存于 `~/.cache/nav_terrain`；支持 `mesh_io.add_perimeter_walls` 补齐缺失的四周围挡 |
 | 先验点云 | 建图目录（`keyframes.txt` + `clouds/*.pcd`，推荐）或单个 `.pcd` | 地图（map） | 先生成高程图再分割，精度低于模型。降采样后的 `map.pcd` 点太少，请选建图目录 |
 | 标注工程 | `.surf.npz` | 与来源一致 | 本工具保存的工程，继续编辑 |
 | 配准初值（可选） | `terrain.json` 中的 `registration` | map → field | 点云配准到模型时作为 ICP 初值 |
@@ -56,7 +56,7 @@ Python 模块安装到 ROS 工作区环境。`terrain_map.TerrainMap` 读写地�
 | 文件 | 内容 |
 |---|---|
 | `terrain.bin` | **v2 车端 C++ 主文件（`PNAVTRN2`，零外部依赖）**：36 字节文件头 + `label(u8)`、`tunnel_trigger(u8)`、`z_ground(f32)`、`clearance(f32)`、`dir_rad(f32)`，由 `sentry_nav_core` 与 `pnav_localization` 直接加载 |
-| `prior_low.pcd` | 与 `terrain.bin` 严格同坐标系（同步应用 `set_origin` 变换并剔除地面点）的低空墙体先验点云，供 `pnav_localization` 匹配 |
+| `prior_low.pcd` | 与 `terrain.bin` 严格同坐标系（同步应用 `set_origin` 变换并按最近可通行地面 `z_ground_2d` 曲面剥离平地/拱地/堡垒坡面）的低空墙体先验点云，供 `pnav_localization` 匹配 |
 | `terrain.msgpack` | 合成后的标注地图（terrain / direction / elevation / clearance），可用 `terrain_export.py` 换参数重新导出 |
 | `nav_map.pgm` / `.yaml` | 兼容占用图（raw 模式）：像素 0 = 空闲，1–99 = 代价，100 = 障碍，255 = 未知 |
 | `speed_mask.pgm` / `.yaml` | 限速百分比（raw 模式）：默认隧道 35、坡道 60、起伏路段 50，其余 0 = 不限速 |
@@ -79,7 +79,8 @@ Python 模块安装到 ROS 工作区环境。`terrain_map.TerrainMap` 读写地�
 | 6 | 高台阶 400 mm | ✓ |
 | 8 | 起伏路段（峰峰距 240 mm，高 70 mm） | ✓ |
 | 7 | 隧道 / 限高 | ✓ |
-| 1 | 障碍 | |
+| 1 | 物理障碍（实体墙体 · 雷达穿透可清） | |
+| 9 | 硬禁区（台阶 / 悬崖 / 波浪 / 规则禁区 · 永不穿透） | |
 
 编号 5（fly_slope）保留。选「未标注」可清除类型。
 

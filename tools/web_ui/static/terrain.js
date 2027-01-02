@@ -778,7 +778,15 @@
   });
   element('patch-unmarked').addEventListener('change', patchList);
   element('patch-type').addEventListener('change', (event) => {
-    if (event.target.value !== '') run('annotate', {type: Number(event.target.value)});
+    if (event.target.value === '') return;
+    const t = Number(event.target.value);
+    if (t === 1 || t === 9) {
+      run('annotate', {type: t, passable: false});
+    } else if (t === 0 || t === 2 || t === 7) {
+      run('annotate', {type: t, passable: true});
+    } else {
+      run('annotate', {type: t});
+    }
   });
   element('patch-passable').addEventListener('change', (event) => {
     if (event.target.value !== '') run('annotate', {passable: event.target.value === 'true'});
@@ -1018,7 +1026,7 @@
     if (!proceed) return;
     const mapForm = element('terrain-open-map');
     if (mapForm) mapForm.elements.source.value = src;
-    run('open', { source: src, target: 'map', discard, params: {} }, true);
+    run('open', { source: src, discard, params: {} }, true);
   });
 
   document.addEventListener('terrain-map-source', (event) => {
@@ -1041,7 +1049,7 @@
       if (doOpen) {
         const { proceed, discard } = await confirmDiscardIfDirty('map');
         if (!proceed) { await run(); return; }
-        await run('open', { source: src, target: 'map', discard, params: {} }, true);
+        await run('open', { source: src, discard, params: {} }, true);
       } else {
         await run('switch', {frame: 'map'}, true);
       }

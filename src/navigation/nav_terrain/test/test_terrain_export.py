@@ -354,3 +354,156 @@ def test_write_prior_low_pcd_uses_nearest_passable_ground_for_obstacle_cells(tmp
     kept = read_pcd(out_pcd)
     zs = sorted(round(float(z), 3) for z in kept[:, 2])
     assert zs == [0.22, 0.50, 0.55], f'Expected low wall z=0.22 kept and both floors stripped, got {zs}'
+
+
+def test_hard_forbidden_roundtrip_and_export(tmp_path):
+    from nav_terrain.terrain_map import HARD_FORBIDDEN
+    from nav_terrain.terrain_v2 import read_terrain_bin
+
+    m = TerrainMap.blank(10, 8, 0.10, (0.0, 0.0))
+    m.elevation = np.zeros((8, 10), np.float32)
+    m.terrain[2:5, 3:6] = HARD_FORBIDDEN
+    m.terrain[:, 0] = OBSTACLE
+
+    meta, _ = tx.export(m, tmp_path / 'pkg', tx.ExportConfig(), source='hard_test')
+    assert meta['hard_forbidden_cells'] == 9
+    assert meta['label_cells']['hard_forbidden'] == 9
+    assert meta['label_cells']['obstacle'] == 8
+
+    loaded = TerrainMap.load(tmp_path / 'pkg' / 'terrain.msgpack')
+    assert int(np.count_nonzero(loaded.terrain == HARD_FORBIDDEN)) == 9
+
+    tb = read_terrain_bin(tmp_path / 'pkg' / 'terrain.bin')
+    assert int(np.count_nonzero(tb['label'] == HARD_FORBIDDEN)) == 9
+    with np.load(tmp_path / 'pkg' / 'ground_z.npz') as gz:
+        assert np.isnan(gz['ground_z'][2:5, 3:6]).all()
+        assert np.isfinite(gz['ground_z'][0, 5])
+
+
+def test_add_perimeter_walls_and_curved_mesh_prior(tmp_path):
+    from nav_terrain.mesh_io import add_perimeter_walls
+    from nav_terrain.point_cloud import read_pcd
+    from nav_terrain.terrain_v2 import write_prior_low_pcd_from_mesh
+
+    # Bare gently-arched floor mesh with NO outer walls (like official RMUC STEP)
+    verts, faces = [], []
+    nx, ny = 20, 10
+    xs = np.linspace(0.0, 4.0, nx)
+    ys = np.linspace(0.0, 2.0, ny)
+    for j, y in enumerate(ys):
+        for i, x in enumerate(xs):
+            # Gentle arch: z = 0.12m at edges, 0.30m in center
+            z = 0.12 + 0.18 * math.sin(math.pi * x / 4.0)
+            verts.append([x, y, z])
+    for j in range(ny - 1):
+        for i in range(nx - 1):
+            a = j * nx + i
+            b = a + 1
+            c = a + nx + 1
+            d = a + nx
+            faces.append([a, b, c])
+            faces.append([a, c, d])
+    tri = np.asarray(verts, np.float64)[np.asarray(faces, np.int32)]
+
+    tri_walled = add_perimeter_walls(tri, bounds=(0.0, 4.0, 0.0, 2.0), wall_height=0.50, wall_thickness=0.06, z_base=0.12)
+    assert len(tri_walled) == len(tri) + 4 * 12
+
+    # Save as npz and export curved-surface-aware prior_low.pcd
+    mesh_npz = tmp_path / 'arched_walled.npz'
+    V = tri_walled.reshape(-1, 3)
+    F = np.arange(len(V), dtype=np.int32).reshape(-1, 3)
+    np.savez(mesh_npz, V=V, F=F)
+
+    m = TerrainMap.blank(44, 24, 0.10, (-0.2, -0.2))
+    m.terrain[:, :] = FLAT
+    m.elevation = np.zeros((24, 44), np.float32)
+    for c in range(44):
+        xc = -0.2 + (c + 0.5) * 0.10
+        m.elevation[:, c] = 0.12 + 0.18 * math.sin(math.pi * np.clip(xc, 0.0, 4.0) / 4.0)
+
+    out_pcd = tmp_path / 'prior_low.pcd'
+    n = write_prior_low_pcd_from_mesh(out_pcd, mesh_npz, z_min=0.06, z_max=1.20, spacing=0.04, voxel=0.05, target_tmap=m)
+    assert n > 100
+    pts = read_pcd(out_pcd)
+    # Interior arched floor (x in [0.4, 3.6], y in [0.4, 1.6]) must be completely stripped!
+    interior = (pts[:, 0] > 0.4) & (pts[:, 0] < 3.6) & (pts[:, 1] > 0.4) & (pts[:, 1] < 1.6)
+    assert int(np.count_nonzero(interior)) == 0, f'Arched floor leaked {int(np.count_nonzero(interior))} pts into prior_low.pcd'
+    # Perimeter walls must be present along all 4 sides
+    assert np.any(pts[:, 0] < 0.05) and np.any(pts[:, 0] > 3.95)
+    assert np.any(pts[:, 1] < 0.05) and np.any(pts[:, 1] > 1.95)
+
+
+def test_cad_auto_terrain_classifies_slope_step_wave_tunnel_and_wall():
+    import sys
+    repo = Path(__file__).resolve().parents[4]
+    sys.path.insert(0, str(repo / 'tools' / 'cad_map'))
+    from cad_map_builder import build_auto_terrain_map
+    from nav_terrain.terrain_map import HARD_FORBIDDEN
+
+    tris = []
+
+    def add_quad(p0, p1, p2, p3):
+        tris.append([p0, p1, p2])
+        tris.append([p0, p2, p3])
+
+    def add_box(x0, x1, y0, y1, z0, z1):
+        c000 = [x0, y0, z0]; c100 = [x1, y0, z0]; c110 = [x1, y1, z0]; c010 = [x0, y1, z0]
+        c001 = [x0, y0, z1]; c101 = [x1, y0, z1]; c111 = [x1, y1, z1]; c011 = [x0, y1, z1]
+        for a, b, c, d in [
+            (c001, c101, c111, c011), (c000, c010, c110, c100),
+            (c000, c100, c101, c001), (c110, c010, c011, c111),
+            (c010, c000, c001, c011), (c100, c110, c111, c101),
+        ]:
+            add_quad(a, b, c, d)
+
+    # 1. Main flat floor [0, 8] x [0, 6] at z = 0
+    add_quad([0, 0, 0], [8, 0, 0], [8, 6, 0], [0, 6, 0])
+
+    # 2. Smooth 16.7 deg ramp at x in [1.0, 2.0], y in [1.0, 2.5], rising z=0 -> 0.30m,
+    #    leading to flat plateau x in [2.0, 3.0], y in [1.0, 2.5], z=0.30m
+    add_quad([1.0, 1.0, 0.0], [2.0, 1.0, 0.30], [2.0, 2.5, 0.30], [1.0, 2.5, 0.0])
+    add_quad([2.0, 1.0, 0.30], [3.0, 1.0, 0.30], [3.0, 2.5, 0.30], [2.0, 2.5, 0.30])
+
+    # 3. Un-ramped 0.20m step podium at x in [4.2, 5.2], y in [1.0, 2.2] -> must be HARD_FORBIDDEN
+    add_box(4.2, 5.2, 1.0, 2.2, 0.0, 0.20)
+
+    # 4. Tall 0.55m physical wall at x in [6.2, 6.5], y in [1.0, 2.5] -> must be OBSTACLE (ray-clearable)
+    add_box(6.2, 6.5, 1.0, 2.5, 0.0, 0.55)
+
+    # 5. 250mm tunnel roof at x in [1.0, 2.2], y in [4.0, 5.0], z=0.25..0.45 -> must be TUNNEL
+    add_box(1.0, 2.2, 4.0, 5.0, 0.25, 0.45)
+
+    # 6. Wave / undulation strip at x in [4.0, 6.4], y in [3.8, 5.2]: alternating 0.08m ridges every 0.4m -> HARD_FORBIDDEN
+    xs = np.linspace(4.0, 6.4, 25)
+    ys = np.linspace(3.8, 5.2, 8)
+    for j in range(len(ys) - 1):
+        for i in range(len(xs) - 1):
+            def wz(x):
+                return 0.04 + 0.04 * math.sin(2.0 * math.pi * (x - 4.0) / 0.40)
+            p0 = [xs[i], ys[j], wz(xs[i])]
+            p1 = [xs[i + 1], ys[j], wz(xs[i + 1])]
+            p2 = [xs[i + 1], ys[j + 1], wz(xs[i + 1])]
+            p3 = [xs[i], ys[j + 1], wz(xs[i])]
+            add_quad(p0, p1, p2, p3)
+
+    tri = np.asarray(tris, dtype=np.float64)
+    tmap, _ = build_auto_terrain_map(
+        tri, resolution=0.05, min_clear=0.20,
+        allow_steps=False, allow_undulation=False,
+        arena_bounds=(0.05, 7.95, 0.05, 5.95),
+    )
+
+    def label_at(x, y):
+        c, r = tmap.cell_of(x, y)
+        return int(tmap.terrain[r, c])
+
+    assert label_at(0.5, 0.5) == FLAT
+    assert label_at(1.5, 1.75) == SLOPE          # smooth ramp
+    assert label_at(2.5, 1.75) == FLAT           # ramped plateau (fortress top)
+    assert label_at(4.7, 1.6) == HARD_FORBIDDEN  # 20cm un-ramped step -> HARD_FORBIDDEN
+    assert label_at(6.35, 1.75) == OBSTACLE      # 55cm physical wall -> ray-clearable OBSTACLE
+    assert label_at(1.6, 4.5) == TUNNEL          # 250mm tunnel -> TUNNEL
+    # Wave strip interior must be HARD_FORBIDDEN
+    assert label_at(5.0, 4.5) == HARD_FORBIDDEN
+
+

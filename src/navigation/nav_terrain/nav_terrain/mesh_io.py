@@ -11,13 +11,17 @@ on it to tell floors (up-facing) from ceilings.
 """
 import hashlib
 import os
+import shutil
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 import numpy as np
 
 STEP_SUFFIXES = ('.step', '.stp')
-SUFFIXES = ('.stl', '.npz') + STEP_SUFFIXES
+BLENDER_SUFFIXES = ('.blend', '.glb', '.gltf', '.obj', '.dae', '.fbx')
+SUFFIXES = ('.stl', '.npz') + STEP_SUFFIXES + BLENDER_SUFFIXES
 
 
 def _check_lfs(data, path):
@@ -78,10 +82,12 @@ def tessellate_step(path, deflection_mm=10.0, angular_rad=0.5, log=print):
     BRepMesh_IncrementalMesh(shape, deflection_mm, False, angular_rad, True)
     Vs, Fs, nv = [], [], 0
     ex = TopExp_Explorer(shape, TopAbs_FACE)
+    _to_face = getattr(TopoDS, 'Face_s', None) or TopoDS.Face
+    _triangulation = getattr(BRep_Tool, 'Triangulation_s', None) or BRep_Tool.Triangulation
     while ex.More():
-        f = TopoDS.Face_s(ex.Current())
+        f = _to_face(ex.Current())
         loc = TopLoc_Location()
-        tri = BRep_Tool.Triangulation_s(f, loc)
+        tri = _triangulation(f, loc)
         if tri is not None and tri.NbTriangles():
             tr = loc.Transformation()
             n, m = tri.NbNodes(), tri.NbTriangles()
@@ -121,6 +127,153 @@ def load_step(path, offset_mm=(0.0, 0.0, 0.0), deflection_mm=10.0, log=print):
     return V[F]
 
 
+def _find_blender() -> str | None:
+    for cand in (shutil.which('blender'), '/snap/bin/blender', '/usr/bin/blender'):
+        if cand and Path(cand).is_file():
+            return str(cand)
+    return None
+
+
+def _blender_cache_path(path: Path) -> Path:
+    p = Path(path).resolve()
+    st = p.stat()
+    key = '%s|%d|%d|blender_v1' % (p, st.st_size, int(st.st_mtime))
+    root = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'nav_terrain'
+    return root / ('%s_%s.npz' % (p.stem, hashlib.sha1(key.encode()).hexdigest()[:16]))
+
+
+def load_blender_mesh(path, log=print):
+    """Load .blend / .glb / .gltf / .obj / .dae / .fbx via headless Blender -> triangles (M, 3, 3) float64 metres."""
+    path = Path(path)
+    cache = _blender_cache_path(path)
+    if cache.is_file():
+        d = np.load(cache)
+        log('Blender mesh from cache %s (%d triangles)' % (cache, len(d['F'])))
+        return d['V'].astype(np.float64)[d['F']]
+
+    blender = _find_blender()
+    if not blender:
+        raise ImportError(f'reading {path.suffix} requires Blender (not found on PATH or /snap/bin/blender)')
+
+    t0 = time.time()
+    suffix = path.suffix.lower()
+    with tempfile.TemporaryDirectory(prefix='nav_blend_') as tmpdir:
+        out_npz = Path(tmpdir) / 'mesh.npz'
+        script = Path(tmpdir) / 'export_tris.py'
+        script.write_text(
+            "import bpy, sys, numpy as np\n"
+            "src = sys.argv[-2]\n"
+            "dst = sys.argv[-1]\n"
+            "suf = src.lower()\n"
+            "if not suf.endswith('.blend'):\n"
+            "    bpy.ops.wm.read_factory_settings(use_empty=True)\n"
+            "    if suf.endswith(('.glb', '.gltf')):\n"
+            "        bpy.ops.import_scene.gltf(filepath=src)\n"
+            "    elif suf.endswith('.obj'):\n"
+            "        bpy.ops.wm.obj_import(filepath=src)\n"
+            "    elif suf.endswith('.fbx'):\n"
+            "        bpy.ops.import_scene.fbx(filepath=src)\n"
+            "    elif suf.endswith('.dae'):\n"
+            "        bpy.ops.wm.collada_import(filepath=src)\n"
+            "depsgraph = bpy.context.evaluated_depsgraph_get()\n"
+            "Vs, Fs, nv = [], [], 0\n"
+            "for obj in bpy.context.scene.objects:\n"
+            "    if obj.type != 'MESH' or obj.hide_viewport:\n"
+            "        continue\n"
+            "    eval_obj = obj.evaluated_get(depsgraph)\n"
+            "    mesh = eval_obj.to_mesh()\n"
+            "    if mesh is None:\n"
+            "        continue\n"
+            "    try:\n"
+            "        mesh.transform(eval_obj.matrix_world)\n"
+            "        mesh.calc_loop_triangles()\n"
+            "        if not mesh.loop_triangles:\n"
+            "            continue\n"
+            "        n_v = len(mesh.vertices)\n"
+            "        v_arr = np.empty(n_v * 3, dtype=np.float32)\n"
+            "        mesh.vertices.foreach_get('co', v_arr)\n"
+            "        v_arr = v_arr.reshape(n_v, 3)\n"
+            "        n_t = len(mesh.loop_triangles)\n"
+            "        f_arr = np.empty(n_t * 3, dtype=np.int32)\n"
+            "        mesh.loop_triangles.foreach_get('vertices', f_arr)\n"
+            "        f_arr = f_arr.reshape(n_t, 3) + nv\n"
+            "        Vs.append(v_arr)\n"
+            "        Fs.append(f_arr)\n"
+            "        nv += n_v\n"
+            "    finally:\n"
+            "        eval_obj.to_mesh_clear()\n"
+            "if not Fs:\n"
+            "    raise RuntimeError('no mesh triangles extracted from ' + src)\n"
+            "V = np.concatenate(Vs, axis=0)\n"
+            "F = np.concatenate(Fs, axis=0)\n"
+            "np.savez_compressed(dst, V=V, F=F)\n"
+            "print(f'EXPORTED_TRIS={len(F)} VERTS={len(V)}')\n",
+            encoding='utf-8',
+        )
+        cmd = [blender, '--background']
+        if suffix == '.blend':
+            cmd.append(str(path))
+        cmd.extend(['--python', str(script), '--', str(path), str(out_npz)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0 or not out_npz.is_file():
+            raise RuntimeError(f'Blender failed on {path.name}: {proc.stderr[-600:] or proc.stdout[-600:]}')
+        d = np.load(out_npz)
+        V, F = d['V'], d['F']
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp_cache = cache.with_name(cache.stem + '.tmp.npz')
+        np.savez_compressed(tmp_cache, V=V, F=F)
+        tmp_cache.replace(cache)
+    log('Blender extracted %d triangles from %s in %.1f s' % (len(F), path.name, time.time() - t0))
+    return V.astype(np.float64)[F]
+
+
+def add_perimeter_walls(tri, bounds=None, wall_height=0.50, wall_thickness=0.06, z_base=None):
+    """Append solid outward-winding perimeter guardrail boxes around the arena XY bounds.
+
+    Useful when official CAD models omit the 4 outer arena fences so prior_low.pcd, map_full.pcd,
+    and terrain.bin include accurate physical outer walls for LiDAR matching & obstacle maps.
+    """
+    tri = np.asarray(tri, dtype=np.float64)
+    if len(tri) == 0:
+        return tri
+    if bounds is None:
+        xmin, xmax = float(tri[:, :, 0].min()), float(tri[:, :, 0].max())
+        ymin, ymax = float(tri[:, :, 1].min()), float(tri[:, :, 1].max())
+    else:
+        xmin, xmax, ymin, ymax = [float(v) for v in bounds]
+    if z_base is None:
+        z_base = float(np.percentile(tri[:, :, 2], 1.0))
+    else:
+        z_base = float(z_base)
+    z0 = z_base - 0.02
+    z1 = z_base + float(wall_height)
+    t = max(0.02, float(wall_thickness))
+
+    boxes = [
+        (xmin - t, xmax + t, ymin - t, ymin, z0, z1),  # South (-Y)
+        (xmin - t, xmax + t, ymax, ymax + t, z0, z1),  # North (+Y)
+        (xmin - t, xmin, ymin, ymax, z0, z1),          # West  (-X)
+        (xmax, xmax + t, ymin, ymax, z0, z1),          # East  (+X)
+    ]
+    wall_tris = []
+    for x0, x1, y0, y1, zb, zt in boxes:
+        # 8 corners of axis-aligned box with outward-facing CCW winding
+        c000 = [x0, y0, zb]; c100 = [x1, y0, zb]; c110 = [x1, y1, zb]; c010 = [x0, y1, zb]
+        c001 = [x0, y0, zt]; c101 = [x1, y0, zt]; c111 = [x1, y1, zt]; c011 = [x0, y1, zt]
+        quads = [
+            (c001, c101, c111, c011),  # +Z top
+            (c000, c010, c110, c100),  # -Z bottom
+            (c000, c100, c101, c001),  # -Y face
+            (c110, c010, c011, c111),  # +Y face
+            (c010, c000, c001, c011),  # -X face
+            (c100, c110, c111, c101),  # +X face
+        ]
+        for a, b, c, d in quads:
+            wall_tris.append([a, b, c])
+            wall_tris.append([a, c, d])
+    return np.concatenate([tri, np.asarray(wall_tris, dtype=np.float64)], axis=0)
+
+
 def load_mesh(path, step_offset_mm=(0.0, 0.0, 0.0), step_deflection_mm=10.0, log=print):
     """Any supported field model -> triangles (M, 3, 3) float64 in metres."""
     path = Path(path)
@@ -131,4 +284,6 @@ def load_mesh(path, step_offset_mm=(0.0, 0.0, 0.0), step_deflection_mm=10.0, log
         return load_npz(path)
     if suf in STEP_SUFFIXES:
         return load_step(path, step_offset_mm, step_deflection_mm, log)
+    if suf in BLENDER_SUFFIXES:
+        return load_blender_mesh(path, log=log)
     raise ValueError('unsupported field model %s (expected %s)' % (path, ', '.join(SUFFIXES)))

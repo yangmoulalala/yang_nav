@@ -119,7 +119,7 @@ function zhGrade(g) { return GRADE_ZH[g] || g || '等待匹配'; }
 // ---- 核心状态与地图缓存 ----
 let lastState = null;
 let priorPoints = [];
-let terrainOverlay = { length_m: 8.0, width_m: 12.0, tunnel_pts: [], trigger_pts: [] };
+let terrainOverlay = { length_m: 8.0, width_m: 12.0, tunnel_pts: [], trigger_pts: [], slope_pts: [], hard_pts: [] };
 let selectableMaps = [];
 let allConfigs = {};
 let posePickMode = false;
@@ -181,7 +181,7 @@ async function loadMapVisuals() {
       apiGet('/api/v2/terrain_overlay'),
     ]);
     priorPoints = p.points || [];
-    terrainOverlay = Object.assign({ length_m: 8.0, width_m: 12.0, tunnel_pts: [], trigger_pts: [] }, ov);
+    terrainOverlay = Object.assign({ length_m: 8.0, width_m: 12.0, tunnel_pts: [], trigger_pts: [], slope_pts: [], hard_pts: [] }, ov);
     recomputeStaticBounds();
     if (element('st-len') && Number.isFinite(Number(terrainOverlay.length_m))) {
       element('st-len').value = Number(terrainOverlay.length_m).toFixed(1);
@@ -440,6 +440,8 @@ function recomputeStaticBounds() {
   includePts(priorPoints);
   includePts(terrainOverlay.tunnel_pts);
   includePts(terrainOverlay.trigger_pts);
+  includePts(terrainOverlay.slope_pts);
+  includePts(terrainOverlay.hard_pts);
   cachedStaticBounds = [minX, maxX, minY, maxY];
 }
 
@@ -636,6 +638,13 @@ function drawOverviewMap(state) {
   const yawB = Number.isFinite(Number(navPos.yaw_base)) ? Number(navPos.yaw_base) : yawG;
 
   if (!isNoPriorMode()) {
+    // 0. 斜坡 / 堡垒缓坡（淡金色半透明，表明可通行且进入时自动停旋对齐）
+    ctx.fillStyle = '#eab30844';
+    for (const pt of (terrainOverlay.slope_pts || [])) {
+      const [px, py, s] = worldToCanvas(pt[0], pt[1], w, h);
+      const sz = Math.max(3, 0.12 * s);
+      ctx.fillRect(px - sz / 2, py - sz / 2, sz, sz);
+    }
     // 1. 矮洞提前缩头触发框（淡紫色半透明）
     ctx.fillStyle = '#a855f733';
     for (const pt of (terrainOverlay.trigger_pts || [])) {
@@ -652,13 +661,22 @@ function drawOverviewMap(state) {
     }
   }
 
-  // 3. 实时障碍地图：融合静态/墙体障碍（深红） + 动态实时障碍（亮红）
+  // 3. 实时障碍地图：硬禁区（深紫红，永不穿透） + 物理墙体（深红，穿透可清） + 实时动态障碍（亮红）
   const obsStatic = nav.obs_static || [];
+  const obsHard = Array.isArray(nav.obs_hard)
+    ? nav.obs_hard
+    : (!isNoPriorMode() ? (terrainOverlay.hard_pts || []) : []);
   const obsDyn = nav.obs_dyn || [];
   ctx.fillStyle = '#b91c1c99';
   for (const pt of obsStatic) {
     const [px, py, s] = worldToCanvas(pt[0], pt[1], w, h);
     const sz = Math.max(3, 0.10 * s);
+    ctx.fillRect(px - sz / 2, py - sz / 2, sz, sz);
+  }
+  ctx.fillStyle = '#be185ddd';
+  for (const pt of obsHard) {
+    const [px, py, s] = worldToCanvas(pt[0], pt[1], w, h);
+    const sz = Math.max(3.5, 0.11 * s);
     ctx.fillRect(px - sz / 2, py - sz / 2, sz, sz);
   }
   ctx.fillStyle = '#ef4444ee';
@@ -668,7 +686,11 @@ function drawOverviewMap(state) {
     ctx.fillRect(px - sz / 2, py - sz / 2, sz, sz);
   }
   const obsPill = element('obs-pts-pill');
-  if (obsPill) obsPill.textContent = `静态障碍 ${obsStatic.length} / 动态障碍 ${obsDyn.length}`;
+  if (obsPill) {
+    obsPill.textContent = obsHard.length > 0
+      ? `墙体 ${obsStatic.length} / 硬禁 ${obsHard.length} / 动态 ${obsDyn.length}`
+      : `静态障碍 ${obsStatic.length} / 动态障碍 ${obsDyn.length}`;
+  }
 
   // 4. 全局规划路径（蓝色）
   if (Array.isArray(nav.path) && nav.path.length > 1) {

@@ -464,8 +464,8 @@ def check_map_frame_alignment(
     obs_miss_ratio = 0.0
     if label_grid is not None and label_grid.ndim == 2 and res > 1e-4 and len(sample_xy) >= 40:
         h, w = label_grid.shape
-        # Obstacle/wall or valid non-flat boundary cells within +/-0.40m neighborhood
-        wall_mask = (label_grid == 1) | (label_grid == 7)
+        # Obstacle/wall/hard-forbidden or tunnel boundary cells within +/-0.45m neighborhood
+        wall_mask = (label_grid == 1) | (label_grid == 7) | (label_grid == 9)
         if int(np.count_nonzero(wall_mask)) >= 20:
             from scipy import ndimage
             dil_r = max(2, int(round(0.45 / res)))
@@ -606,6 +606,8 @@ def load_terrain_overlay() -> dict:
         'terrain_file': arena['terrain_file'],
         'tunnel_pts': [],
         'trigger_pts': [],
+        'slope_pts': [],
+        'hard_pts': [],
     }
     if not _is_under_workspace(tpath) or not tpath.is_file():
         return out
@@ -646,12 +648,26 @@ def load_terrain_overlay() -> dict:
             [round(float(ox + (c + 0.5) * res), 2), round(float(oy + (r + 0.5) * res), 2)]
             for r, c in zip(tr[::step], tc[::step])
         ]
-    gr, gc = np.where((trigger > 0) & (label != 7) & (label != 1))
+    gr, gc = np.where((trigger > 0) & (label != 7) & (label != 1) & (label != 9))
     if len(gr) > 0:
         step = max(1, len(gr) // 450)
         out['trigger_pts'] = [
             [round(float(ox + (c + 0.5) * res), 2), round(float(oy + (r + 0.5) * res), 2)]
             for r, c in zip(gr[::step], gc[::step])
+        ]
+    sr, sc = np.where(label == 2)
+    if len(sr) > 0:
+        step = max(1, len(sr) // 450)
+        out['slope_pts'] = [
+            [round(float(ox + (c + 0.5) * res), 2), round(float(oy + (r + 0.5) * res), 2)]
+            for r, c in zip(sr[::step], sc[::step])
+        ]
+    hr, hc = np.where(label == 9)
+    if len(hr) > 0:
+        step = max(1, len(hr) // 500)
+        out['hard_pts'] = [
+            [round(float(ox + (c + 0.5) * res), 2), round(float(oy + (r + 0.5) * res), 2)]
+            for r, c in zip(hr[::step], hc[::step])
         ]
     if len(_OVERLAY_CACHE) > 16:
         _OVERLAY_CACHE.clear()

@@ -34,11 +34,12 @@ import numpy as np
 from scipy import ndimage, sparse
 from scipy.sparse import csgraph
 
-from nav_terrain.terrain_map import (DIRECTIONAL, FIRST_DIRECTIONAL, LABEL_COUNT, LABEL_IDS, LABELS, OBSTACLE, UNKNOWN,
-                         TerrainMap, decode_angle, is_directional)
+from nav_terrain.terrain_map import (DIRECTIONAL, FIRST_DIRECTIONAL, HARD_FORBIDDEN, LABEL_COUNT, LABEL_IDS, LABELS,
+                         OBSTACLE, UNKNOWN, TerrainMap, decode_angle, is_directional)
 
 COLORS = {0: (76, 175, 80), 1: (244, 67, 54), 2: (255, 152, 0), 3: (255, 235, 59), 4: (156, 39, 176),
           5: (0, 188, 212), 6: (0, 242, 255), 7: (63, 81, 181), 8: (233, 30, 99),
+          HARD_FORBIDDEN: (186, 28, 110),
           UNKNOWN: (128, 128, 128)}
 
 
@@ -101,7 +102,8 @@ def inflate_direction(terrain, direction, resolution, full, cutoff, decay, cap):
         enc = np.clip(np.minimum(mx, cap) * 255.0, 0, 255).astype(np.uint8)
         has = enc > 0
         support[has] |= np.uint8(1 << (lab - FIRST_DIRECTIONAL))
-        take = has & (terrain != OBSTACLE) & (terrain != UNKNOWN) & ~np.isin(terrain, list(DIRECTIONAL)) & (lab > won)
+        take = (has & (terrain != OBSTACLE) & (terrain != HARD_FORBIDDEN) & (terrain != UNKNOWN)
+                & ~np.isin(terrain, list(DIRECTIONAL)) & (lab > won))
         a = np.arctan2(sy, sx)
         a = np.where(a < 0, a + 2 * math.pi, a)
         angle[take] = (a[take] / (2 * math.pi) * 255.0).astype(np.uint8)
@@ -110,7 +112,7 @@ def inflate_direction(terrain, direction, resolution, full, cutoff, decay, cap):
         won[take] = lab
     body = np.isin(terrain, list(DIRECTIONAL))
     angle[body], mag[body], label[body] = direction[body], 255, terrain[body]
-    blocked = (terrain == OBSTACLE) | (terrain == UNKNOWN)
+    blocked = (terrain == OBSTACLE) | (terrain == HARD_FORBIDDEN) | (terrain == UNKNOWN)
     angle[blocked] = mag[blocked] = 0
     label[blocked] = terrain[blocked]
     overlap = int(np.count_nonzero(support & (support - 1)))
@@ -298,13 +300,13 @@ def export(m, out, cfg, *, source, metadata=None):
             write_prior_low_pcd_from_terrain(prior_pcd_out, m)
     if m.elevation is not None:
         ground = m.elevation.copy()
-        ground[(m.terrain == OBSTACLE) | (m.terrain == UNKNOWN)] = np.nan
+        ground[(m.terrain == OBSTACLE) | (m.terrain == HARD_FORBIDDEN) | (m.terrain == UNKNOWN)] = np.nan
         np.savez_compressed(out / 'ground_z.npz', ground_z=ground,
                             clearance=(m.clearance if m.clearance is not None
                                        else np.full(ground.shape, np.inf, np.float32)),
                             resolution=m.resolution, origin=np.asarray(m.origin))
     res = m.resolution
-    obstacle = m.terrain == OBSTACLE
+    obstacle = (m.terrain == OBSTACLE) | (m.terrain == HARD_FORBIDDEN)
     cost = inflate_cost(obstacle, res, cfg.full_cost_radius, cfg.cutoff_radius, cfg.decay_rate)
     # Nav2 cost 0..100 percent: obstacle = 100 (lethal); band scaled to <= max_band_cost
     occ = np.where(obstacle, 100.0, cost.astype(float) / 255.0 * cfg.max_band_cost)
@@ -342,6 +344,7 @@ def export(m, out, cfg, *, source, metadata=None):
                       'max_band_cost': cfg.max_band_cost, 'terrain_cost': cfg.terrain_cost},
         'speed_limits': cfg.speed_limits, 'direction_overlap_cells': overlap,
         'unknown_cells': int(np.count_nonzero(m.terrain == UNKNOWN)),
+        'hard_forbidden_cells': int(np.count_nonzero(m.terrain == HARD_FORBIDDEN)),
         'nav_map_mode': 'raw',
         # map -> field registration from surface_studio (tools/nav_regress/goal.py converts world goals with it)
         'registration': m.extra.get('registration'),

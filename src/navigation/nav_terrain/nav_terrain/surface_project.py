@@ -27,8 +27,8 @@ from nav_terrain.project_archive import FORMAT, load_project, save_project
 from nav_terrain.project_history import ProjectHistory
 from nav_terrain.registration import FieldProjection, extend_to_reference, icp, matrix_rpy
 from nav_terrain import surface_seg as ss
-from nav_terrain.terrain_map import (OBSTACLE, UNKNOWN, SLOPE, STEP_HIGH, STEP_L1, STEP_L2, TUNNEL, UNDULATION,
-                         DIRECTIONAL, TerrainMap, encode_angle)
+from nav_terrain.terrain_map import (HARD_FORBIDDEN, OBSTACLE, UNKNOWN, SLOPE, STEP_HIGH, STEP_L1, STEP_L2, TUNNEL,
+                         UNDULATION, DIRECTIONAL, TerrainMap, encode_angle)
 
 UNSET = -1
 
@@ -660,8 +660,9 @@ class Project:
     def terrain_map(self):
         typ, dcode, pas = self.label_grids()
         valid = self._valid()
-        terrain = np.where(typ >= 0, typ, OBSTACLE).astype(np.uint8)      # not annotated = not passable
-        terrain[~pas & valid] = OBSTACLE
+        terrain = np.where(typ >= 0, typ, OBSTACLE).astype(np.uint8)      # not annotated = physical obstacle
+        terrain[~pas & valid & (typ != HARD_FORBIDDEN)] = OBSTACLE
+        terrain[valid & (typ == HARD_FORBIDDEN)] = HARD_FORBIDDEN          # explicit non-erasable hard forbidden
         terrain[~valid] = UNKNOWN
         direction = np.where(np.isin(terrain, list(DIRECTIONAL)), dcode, 0).astype(np.uint8)
         m = TerrainMap(terrain, direction, self.surf.resolution, tuple(self.surf.origin),
@@ -679,7 +680,9 @@ class Project:
         if isinstance(self.source_transform, dict):
             m.extra['source_transform'] = dict(self.source_transform)
         return m, {'unannotated_cells': int((valid & (typ < 0)).sum()),
-                    'blocked_cells': int((valid & ~pas).sum()), 'no_data_cells': int((~valid).sum()),
+                    'blocked_cells': int((valid & ((~pas) | (typ == HARD_FORBIDDEN))).sum()),
+                    'hard_forbidden_cells': int((valid & (typ == HARD_FORBIDDEN)).sum()),
+                    'no_data_cells': int((~valid).sum()),
                     'unknown_cells': int((~valid).sum()), 'reference_filled_cells': int(self.reference_fill.sum())}
 
     def export(self, out, cfg=None):

@@ -248,7 +248,7 @@
                 <input type="checkbox" id="sw-mid-reloc" onchange="pushSwitches()">
               </div>
               <div class="switch-row">
-                <div><strong>实体先验障碍听实时穿透扫描</strong><div class="muted">临时释放已搬走的平地障碍；不擦除悬崖与虚拟禁区</div></div>
+                <div><strong>实体先验障碍听实时穿透扫描</strong><div class="muted">雷达穿透空旷处即清除先验物理墙体；永不清除台阶/悬崖/波浪/规则硬禁区</div></div>
                 <input type="checkbox" id="sw-free-prior-clear" onchange="pushSwitches()">
               </div>
             </div>
@@ -273,7 +273,9 @@
             <small>
               <span style="color:#a855f7">■ 缩头触发区</span>　
               <span style="color:#f59e0b">■ 250mm 矮洞</span>　
-              <span style="color:#b91c1c">■ 静态障碍</span>　
+              <span style="color:#eab308">■ 斜坡/堡垒</span>　
+              <span style="color:#be185d">■ 硬禁区</span>　
+              <span style="color:#b91c1c">■ 物理墙体</span>　
               <span style="color:#ef4444">■ 动态障碍</span>　
               <span style="color:#38bdf8">— 规划路径</span>
             </small>
